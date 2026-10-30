@@ -19,6 +19,13 @@ fastgguf gpu      list GPUs / check OpenCL support
 fastgguf selftest
 ```
 
+- [What is ported](#what-is-ported)
+- [Benchmark](#benchmark)
+- [Supported models](#supported-models)
+- [Supported CPUs](#supported-cpus)
+- [Supported GPUs](#supported-gpus)
+- [Build](#build) · [Settings](#settings) · [Layout](#layout)
+
 ## What is ported
 
 | Part | Status |
@@ -27,7 +34,7 @@ fastgguf selftest
 | All quant types: F32 F16 BF16 Q4_0 Q4_1 Q5_0 Q5_1 Q8_0 Q2_K Q3_K Q4_K Q5_K Q6_K IQ4_NL IQ4_XS | done |
 | CPU kernels: AVX2, AVX-VNNI, AVX-512 VNNI — all in one binary, the best one picked at start-up | done |
 | Q4_K / Q4_0 8-row repacked kernels | done |
-| Gemma 2/3/3n/4, Qwen2/3, Qwen3 MoE, Llama/Mistral forward pass | done |
+| Gemma 3/4, Qwen2/3, Qwen3 MoE, Llama/Mistral forward pass (see [Supported models](#supported-models)) | done |
 | Tokenizer (SPM + BPE), chat templates, sampler, terminal chat | done |
 | TurboQuant KV cache (`FASTGGUF_KV=turbo…`) | done |
 | Batched prompt reading: int8 GEMM for Q4_K/Q6_K/Q4_0/Q4_1/Q5_0/Q5_1 (+ Q8_0 with VNNI), tiles for the rest | done |
@@ -45,11 +52,7 @@ On `gemma-3-1b-it.Q2_K.gguf`, against the C release, on an Intel i5-1135G7 with 
   (131 tensors, 554 MB);
 - with AVX the results differ only in float rounding.
 
-Speed on that machine, CPU only, 8 threads (prompt / generation, tok/s, three runs each):
-C 47–56 / 21–24, Rust 52–67 / 21–25 — prompt reading is faster than C, generation the same.
-On one thread Rust generates ~8% slower. With the GPU both versions run at ~15 / 9: the MX450 is
-a small GPU and this model's IQ4_NL/Q3_K weights partly stay on the CPU, so every layer goes back
-and forth. Use `FASTGGUF_GPU=off` when the CPU is faster.
+Speed is in [Benchmark](#benchmark).
 
 What made the kernels fast (worth knowing before changing `simd.rs`):
 
@@ -66,6 +69,105 @@ What made the kernels fast (worth knowing before changing `simd.rs`):
 
 Differences from the C server: requests are parsed with a real JSON parser (`content` may also be
 a list of text parts), and a streamed reply never splits a UTF-8 character across two chunks.
+
+## Benchmark
+
+C (v0.10.0 release) and Rust on the same laptop and the same GGUF files, measured 2026-10-30:
+
+- **CPU:** Intel Core i5-1135G7 — 4 cores / 8 threads, AVX-512 VNNI kernels
+- **RAM:** 16 GB DDR4-3200
+- **GPU:** NVIDIA GeForce MX450, 2 GB
+- **OS:** Windows 11
+
+`fastgguf chat model.gguf 2048 --temp 0 --max-tokens 64` with a ~290-token prompt, 8 threads.
+C and Rust took turns, 3 runs each, best run kept. Tokens per second, faster one in bold.
+Raw data, every run: [`docs/benchmark-rust.json`](../docs/benchmark-rust.json).
+
+| Model | Weights | File | Device | Prompt C / Rust | Generation C / Rust |
+|---|---|---|---|---|---|
+| Llama 3.2 1B Instruct | Q4_K_M | 0.81 GB | CPU | **283** / 147 | **35.5** / 26.1 |
+| Llama 3.2 1B Instruct | Q4_K_M | 0.81 GB | GPU (MX450) | 6.5 / **6.9** | **5.4** / 5.3 |
+| Gemma 3 1B it | Q2_K | 0.69 GB | CPU | **57.7** / 55.0 | **22.0** / 21.3 |
+| Gemma 3 1B it | Q2_K | 0.69 GB | GPU (MX450) | 12.8 / **13.7** | 7.6 / **7.7** |
+
+What the numbers say:
+
+- **Q2_K / Q3_K (Gemma 3 1B):** Rust and C are even; the gaps are smaller than the run-to-run noise
+  (prompt varied 40–58 tok/s between runs).
+- **Q4_K_M (Llama 3.2 1B): Rust is slower** — about 27 % in generation and about 45 % in prompt
+  reading. This held in every run (C 35–36 vs Rust 24–26 tok/s), so it is a real gap in the Rust
+  Q4_K path, not noise. Q4_K_M files are the most common, so this is the first thing to fix.
+- **The MX450 is slower than the CPU** for both engines and both models (5–8 vs 21–36 tok/s): it is a
+  small GPU on a narrow memory bus. For Gemma it is worse still: its Q2_K / Q3_K weights stay on
+  the CPU, so data goes back and forth for every layer. On a laptop like this, use `FASTGGUF_GPU=off`. A desktop GPU with fast
+  VRAM is a different story (not measured here).
+
+For many models on a cloud CPU against llama.cpp, see the C version's
+[Speed section](../README.md#speed). To measure your own machine:
+
+```sh
+python tools/bench.py --bin RUST/target/release/fastgguf --gguf path/to/model.gguf
+```
+
+## Supported models
+
+The same models as the C version. The architecture name inside the GGUF file decides the code
+path (`fastgguf inspect model.gguf` shows it).
+
+| Architecture in file | Model families | Notes |
+|---|---|---|
+| `llama` | Llama 2, Llama 3 / 3.1 / 3.2 / 3.3, Mistral 7B, TinyLlama, SmolLM2 and other Llama-architecture fine-tunes | Llama 3 or Mistral `[INST]` chat template, picked automatically |
+| `mistral` | Mistral models exported with this name | same path as `llama` |
+| `qwen2` | Qwen2, Qwen2.5 (incl. Coder / Math) | ChatML template |
+| `qwen3` | Qwen3 dense (0.6B – 32B) | q/k norm |
+| `qwen3moe` | Qwen3 MoE (30B-A3B, 235B-A22B) | experts read from disk only when the router picks them |
+| `gemma3` | Gemma 3 (1B – 27B), text only | sliding-window attention, RoPE scaling |
+| `gemma4` | Gemma 4 | per-layer embeddings, shared KV layers |
+
+Any other architecture prints a warning and is tried with the Llama path; that usually does not
+work. **Not supported:** Gemma 1/2/3n, Phi, DeepSeek V2/V3, Qwen2 MoE (shared experts), GPT-OSS,
+vision projectors, embedding models.
+
+Weight types: F32 F16 BF16 Q4_0 Q4_1 Q5_0 Q5_1 Q8_0 Q2_K Q3_K Q4_K Q5_K Q6_K IQ4_NL IQ4_XS on the
+CPU. On the GPU everything except Q2_K, Q3_K and IQ4_XS; layers with those types stay on the CPU.
+**Q4_K_M** files are the best size/quality balance.
+
+## Supported CPUs
+
+One binary carries four kernel sets and picks the best one at start-up; the first line of
+`chat` / `serve` shows which (`CPU kernels: AVX-512 VNNI (runtime detected)`).
+
+| CPU | Kernel set | Speed |
+|---|---|---|
+| Intel Ice Lake / Tiger Lake (11th gen mobile) / Sapphire Rapids and newer Xeons, AMD Zen 4 / Zen 5 | AVX-512 VNNI | ★★★+ |
+| Intel 12th gen and newer (Alder Lake, Raptor Lake, Meteor Lake, Arrow Lake) | AVX-VNNI | ★★★+ |
+| Intel Haswell (4th gen, 2013) and newer, AMD Zen 1–3 (Ryzen 1000–5000, EPYC) — any x86-64 with AVX2 + FMA + F16C | AVX2 | ★★★ |
+| Older x86-64 (Sandy / Ivy Bridge, AMD FX, Atom, Celeron) | generic (portable Rust) | ★ |
+| ARM: Apple Silicon (M1–M4), Snapdragon X, Raspberry Pi 4/5 | generic — no NEON kernels yet (not tested) | ★ |
+
+`FASTGGUF_CPU=generic|avx2|avxvnni|avx512` forces a set; asking for one the CPU lacks falls back
+to the best it has. All cores are used (`RAYON_NUM_THREADS` changes that). Generation speed is
+limited mostly by memory bandwidth, so faster RAM helps as much as a faster CPU.
+
+## Supported GPUs
+
+The GPU is used through **OpenCL**, which comes with normal graphics drivers — no CUDA toolkit or
+ROCm SDK. `OpenCL.dll` / `libOpenCL.so` is loaded at run time; without it the program runs on the
+CPU. `fastgguf gpu` lists what it finds.
+
+| GPU | Status |
+|---|---|
+| **NVIDIA** GeForce / RTX / Quadro / MX with a current driver | used automatically (checked: GeForce MX450) |
+| **AMD** Radeon RX (Adrenalin on Windows, ROCm or Mesa rusticl on Linux) | used automatically |
+| **Intel** Arc (discrete) | used automatically |
+| Intel / AMD **integrated** (Iris Xe, UHD, Radeon 680M / 780M) | only with `FASTGGUF_GPU=on` — skipped by default because it shares RAM with the CPU |
+| Apple GPUs (Metal) | not supported — runs on the CPU |
+
+The discrete GPU with the most memory is chosen (`FASTGGUF_GPU_DEVICE=<n>` picks another). Before
+use it runs a self-check against the CPU; if that fails, fastgguf stays on the CPU. A model larger
+than VRAM is split: the first layers on the GPU, the rest on the CPU.
+
+A small GPU is not always faster than the CPU — see [Benchmark](#benchmark).
 
 ## Build
 
