@@ -12,6 +12,7 @@ AVX2 / AVX-VNNI / AVX-512 VNNI kernels.
 ```
 fastgguf chat     model.gguf [ctx] [--temp 1.0] [--top-k 64] [--top-p 0.95]
                   [--repeat-penalty 1.0] [--repeat-last-n 64] [--max-tokens 512] [--seed N]
+                  [--spec 7]
 fastgguf serve    model.gguf [model2.gguf ... up to 4] [port 8080] [ctx 4096]
 fastgguf inspect  model.gguf
 fastgguf dump     model.gguf
@@ -41,6 +42,7 @@ fastgguf selftest
 | `serve`: web UI, `/v1/chat/completions` (stream + non-stream), `/v1/models`, up to 4 models, parallel / chain / loop modes, prompt-cache reuse, `FASTGGUF_API_KEY` | done |
 | GPU (OpenCL, loaded at run time): F32 F16 BF16 Q4_0 Q4_1 Q5_0 Q5_1 Q8_0 Q4_K Q5_K Q6_K IQ4_NL, self-check before use, models larger than VRAM split between GPU and CPU, `gpu` command | done |
 | `selftest`: every kernel on every kernel set the CPU has | done |
+| Several tokens per step: speculative decoding from the conversation (prompt lookup), in chat and the server ([details](../README.md#several-tokens-per-step-speculative-decoding)) | done — same replies as token by token |
 
 ### How it was checked
 
@@ -206,6 +208,8 @@ Build from PowerShell or cmd, not Git Bash: Git Bash's `link` command hides the 
 | `FASTGGUF_CPU=generic` / `avx2` / `avxvnni` / `avx512` | force a CPU kernel set |
 | `FASTGGUF_REPACK=0` | do not re-arrange Q4_K / Q4_0 weights |
 | `FASTGGUF_BATCH=0` | read prompts token by token (same results, slower) |
+| `FASTGGUF_SPEC=<n>` / `0` | most tokens guessed per step (default 7 on the CPU, off on the GPU) / token by token |
+| `FASTGGUF_SPEC_DEBUG=1` | print step times and how often guesses were right |
 | `FASTGGUF_API_KEY=<key>` | the server requires `Authorization: Bearer <key>` |
 | `RAYON_NUM_THREADS=<n>` | number of threads |
 
@@ -219,7 +223,8 @@ src/quant.rs      types, fp16, dequantization, portable dot kernels
 src/simd.rs       AVX2 / AVX-VNNI / AVX-512 kernels (one template, built 3 times) + CPU detection
 src/repack.rs     Q4_K / Q4_0 8-row layout
 src/matvec.rs     multi-threaded matrix × vector
-src/batch.rs      prompt batches: matrix × matrix (GEMM)
+src/batch.rs      prompt batches: matrix × matrix (GEMM), and a few tokens with the single-token kernels
+src/spec.rs       several tokens per step: guesses from the conversation, checked in one batch
 src/gpu.rs        OpenCL: runtime loading, kernels, upload, self-check
 src/server.rs     HTTP server, OpenAI API, web UI
 src/json.rs       JSON reader / string escaping

@@ -102,6 +102,9 @@ pub struct Model {
 
     // tokens resident in the cache (prefix reuse between requests)
     pub seq_ids: Vec<i32>,
+    // 1 + the highest position written since the cache was last started from position 0: speculative
+    // drafts write past seq_ids, and in a sliding-window ring buffer those writes replace old entries
+    kv_end: usize,
 
     // buffers allocated once
     x: Vec<f32>,
@@ -119,6 +122,8 @@ pub struct Model {
     ple_t: Vec<f32>,
     ple_t2: Vec<f32>,
     pub logits: Vec<f32>,
+    /// forward_verify: logits of every token of the batch, n_vocab each
+    pub vlogits: Vec<f32>,
     moe_probs: Vec<f32>,
     moe_h: Vec<f32>,
     bb: Option<Box<BatchBufs>>,
@@ -493,6 +498,7 @@ impl Model {
             cache_kq,
             cache_vq,
             seq_ids: Vec::with_capacity(n_ctx),
+            kv_end: 0,
             x: vec![0.0; n_embd],
             cur: vec![0.0; n_embd],
             q: vec![0.0; max_q.max(1)],
@@ -508,6 +514,7 @@ impl Model {
             ple_t: vec![0.0; n_ple],
             ple_t2: vec![0.0; if n_ple > 0 { n_embd } else { 0 }],
             logits: vec![0.0; n_vocab],
+            vlogits: Vec::new(),
             moe_probs: vec![0.0; n_expert],
             moe_h: vec![0.0; n_expert_used * ff_exp],
             bb: None,
@@ -638,6 +645,7 @@ impl Model {
 
     /// one token at position pos through the whole model; the result is in self.logits
     pub fn forward(&mut self, token: i32, pos: usize) -> Result<(), String> {
+        self.note_write(pos, 1);
         let (n_embd, n_ple, eps) = (self.n_embd, self.n_ple, self.norm_eps);
         let tensors = &self.g.tensors;
 
@@ -856,7 +864,7 @@ impl Model {
         let mut res = Ok(());
         for (ci, chunk) in tokens.chunks(FG_BATCH).enumerate() {
             let last = (ci + 1) * FG_BATCH >= tokens.len();
-            res = self.forward_chunk(&mut bb, chunk, pos0 + ci * FG_BATCH, last);
+            res = self.forward_chunk(&mut bb, chunk, pos0 + ci * FG_BATCH, if last { Logits::Last } else { Logits::None });
             if res.is_err() {
                 break;
             }
@@ -865,9 +873,49 @@ impl Model {
         res
     }
 
-    /// one batch of nb tokens at positions pos0..pos0+nb-1 (logits of the last one if want_logits)
-    fn forward_chunk(&mut self, bb: &mut BatchBufs, toks: &[i32], pos0: usize, want_logits: bool) -> Result<(), String> {
+    /// whether forward_verify reads the weights once for the whole batch (the speed-up of
+    /// speculative decoding); false when it would go token by token or through the GPU
+    pub fn batch_verify_fast(&self) -> bool {
+        let off = std::env::var("FASTGGUF_BATCH").map(|v| v == "0" || v == "off").unwrap_or(false);
+        let on_gpu = crate::gpu::ready() && self.g.tensors.iter().any(|t| t.gpu.is_some());
+        !off && self.n_ple == 0 && self.n_expert == 0 && !on_gpu
+    }
+
+    /// speculative decoding: tokens at positions pos0.. (at most FG_BATCH) in one batch, with the
+    /// logits after every one of them in vlogits (row b = the prediction for position pos0+b+1).
+    /// The cache gets all of them; entries of rejected drafts are simply overwritten later
+    pub fn forward_verify(&mut self, tokens: &[i32], pos0: usize) -> Result<(), String> {
+        let (nb, nv) = (tokens.len(), self.n_vocab);
+        assert!(nb >= 1 && nb <= FG_BATCH);
+        if self.vlogits.len() < nb * nv {
+            self.vlogits.resize(nb * nv, 0.0);
+        }
+        let off = std::env::var("FASTGGUF_BATCH").map(|v| v == "0" || v == "off").unwrap_or(false);
+        if nb == 1 || off || self.n_ple > 0 {
+            for (b, &t) in tokens.iter().enumerate() {
+                self.forward(t, pos0 + b)?;
+                self.vlogits[b * nv..(b + 1) * nv].copy_from_slice(&self.logits);
+            }
+            return Ok(());
+        }
+        let mut bb = self.bb.take().unwrap_or_else(|| Box::new(BatchBufs::new(self)));
+        let res = self.forward_chunk(&mut bb, tokens, pos0, Logits::All);
+        self.bb = Some(bb);
+        res
+    }
+
+    /// cache positions pos..pos+n are about to be written
+    fn note_write(&mut self, pos: usize, n: usize) {
+        if pos == 0 {
+            self.kv_end = 0;
+        }
+        self.kv_end = self.kv_end.max(pos + n);
+    }
+
+    /// one batch of nb tokens at positions pos0..pos0+nb-1
+    fn forward_chunk(&mut self, bb: &mut BatchBufs, toks: &[i32], pos0: usize, want: Logits) -> Result<(), String> {
         let nb = toks.len();
+        self.note_write(pos0, nb);
         let (e, lq, lkv, lf) = (self.n_embd, bb.lq, bb.lkv, bb.lf);
         let eps = self.norm_eps;
         let tensors = &self.g.tensors;
@@ -1045,8 +1093,20 @@ impl Model {
             });
         }
 
-        if !want_logits {
-            return Ok(());
+        match want {
+            Logits::None => return Ok(()),
+            Logits::Last => {}
+            Logits::All => {
+                // final norm + LM head + soft-capping for every token, the head read once
+                let (nv, cp) = (self.n_vocab, self.final_softcap);
+                bb.cur[..nb * e].copy_from_slice(&bb.x[..nb * e]);
+                bb.cur[..nb * e].par_chunks_mut(e).for_each(|c| ops::rmsnorm_w(c, &self.output_norm, eps));
+                batch::matmul(&tensors[self.output], &bb.cur, e, &mut self.vlogits, nv, nb)?;
+                if cp > 0.0 {
+                    self.vlogits[..nb * nv].par_iter_mut().for_each(|v| *v = cp * (*v / cp).tanh());
+                }
+                return Ok(());
+            }
         }
         // final norm + LM head + soft-capping — only the last token's logits are needed
         self.x.copy_from_slice(&bb.x[(nb - 1) * e..nb * e]);
@@ -1072,7 +1132,7 @@ impl Model {
         if keep > 0 && self.n_swa > 0 {
             if let Some(il) = (0..self.n_kv_from_start).find(|&i| self.is_swa[i]) {
                 let oldest_needed = (keep + 1).saturating_sub(self.n_swa);
-                let oldest_resident = self.seq_ids.len().saturating_sub(self.cache_cap[il]);
+                let oldest_resident = self.seq_ids.len().max(self.kv_end).saturating_sub(self.cache_cap[il]);
                 if oldest_needed < oldest_resident {
                     keep = 0;
                 }
@@ -1080,6 +1140,14 @@ impl Model {
         }
         keep
     }
+}
+
+/// which logits forward_chunk computes
+#[derive(Clone, Copy)]
+enum Logits {
+    None,
+    Last,
+    All,
 }
 
 /// the first position a query at pos attends to

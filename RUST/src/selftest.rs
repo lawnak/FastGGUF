@@ -172,7 +172,44 @@ fn test_repack(rng: &mut Rng, fails: &mut i32) {
             format!("vs single-row kernel err={worst:.1e}"),
             fails,
         );
+
+        // a few tokens at once (speculative decoding) through the repacked kernels
+        let mut worst = 0.0f32;
+        for (l, nb) in levels().into_iter().flat_map(|l| [2usize, crate::batch::FEW].map(|nb| (l, nb))) {
+            simd::set_level(l);
+            let (ldx, ldy) = (cols + 5, rows + 3);
+            let xs: Vec<f32> = (0..nb * ldx).map(|_| rng.x()).collect();
+            let mut y = vec![0.0f32; nb * ldy];
+            crate::batch::matmul(&t, &xs, ldx, &mut y, ldy, nb).unwrap();
+            for b in 0..nb {
+                let mut r1 = vec![0.0f32; rows];
+                matvec(&t, &xs[b * ldx..b * ldx + cols], &mut r1).unwrap();
+                for r in 0..rows {
+                    worst = worst.max((y[b * ldy + r] - r1[r]).abs() / (r1[r].abs() + 1.0));
+                }
+            }
+        }
+        report(&format!("{} repacked few-token", type_name(typ)), worst < 1e-5, format!("vs matvec err={worst:.1e}"), fails);
     }
+}
+
+/// speculative decoding: the guesses copied from the conversation
+fn test_draft(fails: &mut i32) {
+    use crate::spec::find_draft;
+    let mut d = Vec::new();
+    // "1 2 3 4 5 ... 1 2" → the 2-token match continues with 3 4 5
+    let n = find_draft(&[1, 2, 3, 4, 5, 9, 1, 2], 3, &mut d);
+    let ok1 = n == 2 && d == [3, 4, 5];
+    // the longest match wins: "7 1 2" occurred once, followed by 8
+    let n = find_draft(&[1, 2, 6, 7, 1, 2, 8, 0, 7, 1, 2], 1, &mut d);
+    let ok2 = n == 3 && d == [8];
+    // a continuation that reaches the end is extended by a new lookup: 5 6 | 5 6 → 5 6 5 6 ...
+    let n = find_draft(&[5, 6, 5, 6], 4, &mut d);
+    let ok3 = n > 0 && d.len() == 4 && d.iter().all(|&t| t == 5 || t == 6);
+    // nothing repeated → no guess
+    let n = find_draft(&[1, 2, 3, 4], 4, &mut d);
+    let ok4 = n == 0 && d.is_empty();
+    report("speculative draft lookup", ok1 && ok2 && ok3 && ok4, format!("{ok1} {ok2} {ok3} {ok4}"), fails);
 }
 
 /// prompt-batch matmul (GEMM / tiles) against one matvec per token
@@ -343,6 +380,7 @@ pub fn cmd_selftest() -> i32 {
     test_kernels(&mut rng, &mut fails);
     test_repack(&mut rng, &mut fails);
     test_matmul(&mut rng, &mut fails);
+    test_draft(&mut fails);
     test_sampler(&mut fails);
     test_rope(&mut rng, &mut fails);
     test_kvq(&mut rng, &mut fails);

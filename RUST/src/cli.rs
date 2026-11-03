@@ -37,7 +37,7 @@ fn read_line() -> Option<String> {
 }
 
 /// max_tokens <= 0: no limit (until a stop token or the context is full)
-pub fn cmd_chat(path: &Path, n_ctx: usize, max_tokens: i64, smp: &mut Sampler) -> Result<(), String> {
+pub fn cmd_chat(path: &Path, n_ctx: usize, max_tokens: i64, smp: &mut Sampler, spec: Option<usize>) -> Result<(), String> {
     let g = Gguf::open(path)?;
     let tk = Tokenizer::load(&g)?;
     let mut m = Model::load(g, n_ctx)?;
@@ -64,6 +64,10 @@ pub fn cmd_chat(path: &Path, n_ctx: usize, max_tokens: i64, smp: &mut Sampler) -
         " repeat_penalty={:.2} (last {}) max_tokens={} seed={}",
         smp.repeat_penalty, smp.repeat_last_n, max_tokens, smp.rng
     );
+    let n_draft = crate::spec::draft_len(&m, spec);
+    if n_draft > 0 {
+        println!("[Spec] up to {n_draft} tokens guessed per step from the conversation (--spec 0 = off)");
+    }
     println!("Type your message, /reset for a new conversation, or /exit to quit");
 
     let mut pos = 0usize; // conversation length in the KV cache — kept between messages until /reset
@@ -111,53 +115,40 @@ pub fn cmd_chat(path: &Path, n_ctx: usize, max_tokens: i64, smp: &mut Sampler) -
             continue;
         }
         hist.extend_from_slice(&ids);
-        pos += ids.len();
         let t_prompt = t0.elapsed().as_secs_f64();
 
+        // the reply — several tokens per step when the guesses from the conversation are right
         let t1 = Instant::now();
-        let mut n_gen = 0;
         let mut u8out = Utf8Out::new();
         let mut buf = Vec::new();
-        let mut i = 0i64;
-        while max_tokens <= 0 || i < max_tokens {
-            i += 1;
-            let next = smp.sample(&tk, &mut m.logits, &hist);
-            if tk.is_stop(next) {
-                break;
-            }
+        let max = max_tokens.max(0) as usize;
+        let (end, st) = crate::spec::generate(&mut m, &tk, smp, &mut hist, max, n_draft, |t| {
             buf.clear();
-            u8out.push(&tk.token_bytes(next), &mut buf);
+            u8out.push(&tk.token_bytes(t), &mut buf);
             emit(&buf);
-            n_gen += 1;
-            if pos >= n_ctx {
-                buf.clear();
-                u8out.flush(&mut buf);
-                emit(&buf);
-                emit(b"\n[context full]");
-                break;
-            }
-            if let Err(e) = m.forward(next, pos) {
-                buf.clear();
-                u8out.flush(&mut buf);
-                emit(&buf);
-                println!("\n[ERROR in gen: {e} - conversation reset]");
-                pos = 0;
-                hist.clear();
-                break;
-            }
-            hist.push(next);
-            pos += 1;
-        }
+            true
+        });
         buf.clear();
         u8out.flush(&mut buf);
         emit(&buf);
+        pos = hist.len();
+        match end {
+            crate::spec::End::CtxFull => emit(b"\n[context full]"),
+            crate::spec::End::Error(e) => {
+                println!("\n[ERROR in gen: {e} - conversation reset]");
+                pos = 0;
+                hist.clear();
+            }
+            _ => {}
+        }
         let t_gen = t1.elapsed().as_secs_f64();
         println!(
-            "\n[prompt: {:.1}s ({:.2} tok/s) | gen: {} tok @ {:.2} tok/s]",
+            "\n[prompt: {:.1}s ({:.2} tok/s) | gen: {} tok @ {:.2} tok/s{}]",
             t_prompt,
             ids.len() as f64 / if t_prompt > 0.0 { t_prompt } else { 1.0 },
-            n_gen,
-            n_gen as f64 / if t_gen > 0.0 { t_gen } else { 1.0 }
+            st.n_gen,
+            st.n_gen as f64 / if t_gen > 0.0 { t_gen } else { 1.0 },
+            st.summary()
         );
     }
     Ok(())

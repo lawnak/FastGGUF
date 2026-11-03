@@ -25,6 +25,7 @@ mod sampler;
 mod selftest;
 mod server;
 mod simd;
+mod spec;
 mod tokenizer;
 
 use sampler::Sampler;
@@ -35,6 +36,7 @@ use std::process::ExitCode;
 const CHAT_OPTIONS_HELP: &str = "chat options: --temp 1.0 (0 = greedy)  --top-k 64 (0 = off)  --top-p 0.95
               --repeat-penalty 1.0 (1 = off)  --repeat-last-n 64
               --max-tokens 512 (0 = until stop)  --seed N
+              --spec 7 (tokens guessed per step from the conversation, 0 = off)
 ";
 
 /// Windows 11 puts a process that waits a long time into efficiency mode (EcoQoS), especially
@@ -63,7 +65,7 @@ fn no_power_throttling() {
 fn no_power_throttling() {}
 
 /// options after the model path: positional [ctx] then --temp/--top-k/...
-fn parse_chat_args(args: &[String], ctx: &mut usize, max_tokens: &mut i64, smp: &mut Sampler) -> Result<(), String> {
+fn parse_chat_args(args: &[String], ctx: &mut usize, max_tokens: &mut i64, smp: &mut Sampler, spec: &mut Option<usize>) -> Result<(), String> {
     let mut i = 0;
     while i < args.len() {
         let a = &args[i];
@@ -82,6 +84,7 @@ fn parse_chat_args(args: &[String], ctx: &mut usize, max_tokens: &mut i64, smp: 
             "--repeat-last-n" => smp.repeat_last_n = v.parse().map_err(|_| bad())?,
             "--max-tokens" => *max_tokens = v.parse().map_err(|_| bad())?,
             "--seed" => smp.rng = v.parse().map_err(|_| bad())?,
+            "--spec" => *spec = Some(v.parse().map_err(|_| bad())?),
             _ => return Err(format!("unknown option {a}")),
         }
         i += 2;
@@ -97,6 +100,7 @@ fn usage() {
   serve: fastgguf serve model1.gguf [model2.gguf ... up to 4] [port 8080] [ctx 4096]
 {CHAT_OPTIONS_HELP}  GPU: FASTGGUF_GPU=on|off|auto  FASTGGUF_GPU_DEVICE=<n>  FASTGGUF_GPU_MEM=<GB>
        FASTGGUF_GPU_LAYERS=<n>
+  SPEC: FASTGGUF_SPEC=<n>|off   tokens guessed per step (speculative decoding, default 7 on CPU)
   KV:  FASTGGUF_KV=turbo|turbo8|turbo4|turbo2   TurboQuant KV cache
   CPU: FASTGGUF_CPU=generic|avx2|avxvnni|avx512   FASTGGUF_REPACK=0   FASTGGUF_BATCH=0
        RAYON_NUM_THREADS=<n>
@@ -153,8 +157,9 @@ fn run(args: Vec<OsString>) -> Result<i32, String> {
         "chat" => {
             let (mut ctx, mut max_tokens) = (2048usize, 512i64);
             let mut smp = Sampler::default();
-            parse_chat_args(&text[3..], &mut ctx, &mut max_tokens, &mut smp)?;
-            cli::cmd_chat(&path, ctx, max_tokens, &mut smp)?;
+            let mut spec = None;
+            parse_chat_args(&text[3..], &mut ctx, &mut max_tokens, &mut smp, &mut spec)?;
+            cli::cmd_chat(&path, ctx, max_tokens, &mut smp, spec)?;
         }
         "inspect" => cli::cmd_inspect(&path)?,
         "dump" => cli::cmd_dump(&path)?,

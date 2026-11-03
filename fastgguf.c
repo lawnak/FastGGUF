@@ -2137,8 +2137,12 @@ static q8k_blk_t *g_xq8k;      // the same x as 256-element blocks, for K-quants
 // prompt batches: up to FG_BATCH tokens go through each layer together, so every weight row is
 // read from memory once per batch instead of once per token
 #define FG_BATCH 64
+// up to FG_FEW tokens (speculative decoding) take the single-token kernels instead of the GEMM:
+// unpacking the rows for the GEMM costs more than it saves for so few tokens
+#define FG_FEW 8
 static q8_blk_t *g_bxq8;       // [FG_BATCH][max_cols/32 + 1]
 static q8k_blk_t *g_bxq8k;     // [FG_BATCH][max_cols/256 + 1]
+static int32_t *g_fewbsp;      // [FG_FEW][(max_cols/256 + 1) * 4] min-term sums for repacked Q4_K
 static int g_max_cols;
 
 static void matvec_init_scratch(int max_cols) {
@@ -2151,6 +2155,7 @@ static void matvec_init_scratch(int max_cols) {
         free(g_xq8k);
         free(g_bxq8);
         free(g_bxq8k);
+        free(g_fewbsp);
     }
     g_max_cols = max_cols;
     g_scratch = (float **)malloc(nt * sizeof(float *));
@@ -2159,6 +2164,7 @@ static void matvec_init_scratch(int max_cols) {
     g_xq8k = (q8k_blk_t *)malloc(((size_t)max_cols / 256 + 1) * sizeof(q8k_blk_t));
     g_bxq8 = (q8_blk_t *)malloc((size_t)FG_BATCH * ((size_t)max_cols / 32 + 1) * sizeof(q8_blk_t));
     g_bxq8k = (q8k_blk_t *)malloc((size_t)FG_BATCH * ((size_t)max_cols / 256 + 1) * sizeof(q8k_blk_t));
+    g_fewbsp = (int32_t *)malloc((size_t)FG_FEW * ((size_t)max_cols / 256 + 1) * 4 * sizeof(int32_t));
 }
 
 // how x must be prepared for this weight type: ACT_Q8K (256-element blocks, K-quants),
@@ -2999,15 +3005,42 @@ static void gemm_q32(tensor_t *t, int cols, int64_t rows, const q8_blk_t *xq, si
 }
 #endif
 
+// a few tokens through a repacked tensor: each group of 8 rows is read from memory once and
+// multiplied with every token by the 8-row kernel while it is in cache — the same sums as matvec
+static void matmul_rp_few(tensor_t *t, const float *X, int ldx, float *Y, int ldy, int nb) {
+    int cols = (int)t->ne[0], q4k = t->type == T_Q4_K, nbk = q4k ? cols / 256 : cols / 32;
+    int64_t ng = (int64_t)t->ne[1] / 8;
+    size_t s8 = (size_t)g_max_cols / 32 + 1, sk = (size_t)g_max_cols / 256 + 1;
+    for (int b = 0; b < nb; b++) {
+        if (q4k) {
+            quantize_q8k(X + (size_t)b * ldx, g_bxq8k + b * sk, cols);
+            q4kx8_bsums(g_bxq8k + b * sk, nbk, g_fewbsp + (size_t)b * sk * 4);
+        } else {
+            quantize_q8(X + (size_t)b * ldx, g_bxq8 + b * s8, cols);
+        }
+    }
+    #pragma omp parallel for schedule(guided, 4)
+    for (int64_t g = 0; g < ng; g++) {
+        float o[8];
+        for (int b = 0; b < nb; b++) {
+            if (q4k) dot_q4Kx8((const q4kx8_t *)t->rp + (size_t)g * nbk, g_bxq8k + b * sk,
+                               g_fewbsp + (size_t)b * sk * 4, nbk, o);
+            else     dot_q40x8((const q40x8_t *)t->rp + (size_t)g * nbk, g_bxq8 + b * s8, nbk, o);
+            for (int i = 0; i < 8; i++) Y[(size_t)b * ldy + 8 * g + i] = o[i];
+        }
+    }
+}
+
 // Y[b·ldy + r] = dot(W[r], X[b·ldx ...]) for b < nb (nb ≤ FG_BATCH) — each weight row is loaded once
 // and multiplied with all nb inputs while it is still in cache (prompt processing)
 static int matmul(tensor_t *t, const float *X, int ldx, float *Y, int ldy, int nb) {
     if (nb == 1) return matvec(t, X, Y);
-    if ((t->gpu && g_gpu.state == 1) || (t->rp && nb < 8)) {
+    if (t->gpu && g_gpu.state == 1) {
         for (int b = 0; b < nb; b++)
             if (matvec(t, X + (size_t)b * ldx, Y + (size_t)b * ldy) != 0) return -1;
         return 0;
     }
+    if (t->rp && nb <= FG_FEW) { matmul_rp_few(t, X, ldx, Y, ldy, nb); return 0; }
     int cols = (int)t->ne[0];
     int64_t rows = 1;
     for (int i = 1; i < t->n_dims; i++) rows *= (int64_t)t->ne[i];
@@ -3019,12 +3052,13 @@ static int matmul(tensor_t *t, const float *X, int ldx, float *Y, int ldy, int n
     for (int b = 0; b < nb; b++)
         quantize_act(kind, X + (size_t)b * ldx, g_bxq8 + b * s8, g_bxq8k + b * sk, cols);
 #if defined(__AVX2__)
-    // Q4_K / Q6_K with a real batch: unpack each row once, int8 GEMM with dpbusd
-    if (kind == ACT_Q8K && (t->type == T_Q4_K || t->type == T_Q6_K) && nb >= GV) {
+    // Q4_K / Q6_K with a real batch: unpack each row once, int8 GEMM with dpbusd (a few tokens
+    // go to the tiles below instead)
+    if (kind == ACT_Q8K && (t->type == T_Q4_K || t->type == T_Q6_K) && nb > FG_FEW) {
         gemm_kquant(t, cols, rows, g_bxq8k, sk, Y, ldy, nb);
         return 0;
     }
-    if (kind == ACT_Q8 && gemm_q32_type(t->type) && nb >= GV) {
+    if (kind == ACT_Q8 && gemm_q32_type(t->type) && nb > FG_FEW) {
         gemm_q32(t, cols, rows, g_bxq8, s8, Y, ldy, nb);
         return 0;
     }
@@ -3039,6 +3073,34 @@ static int matmul(tensor_t *t, const float *X, int ldx, float *Y, int ldy, int n
             if (dequantize_row(t->type, raw + (uint64_t)r * stride, scr, cols) != 0) { fail = 1; continue; }
             for (int b = 0; b < nb; b++)
                 Y[(size_t)b * ldy + r] = dot_f32v(scr, X + (size_t)b * ldx, cols);
+        }
+    } else if (nb <= FG_FEW) {
+        // a few tokens (speculative decoding): row by row like matvec, with the same prefetching
+        // (the step is memory-bound), and every token multiplied while the row is in cache
+        int x4k = kind == ACT_Q8K && (t->type == T_Q4_K || t->type == T_Q6_K);
+        int x4q = kind == ACT_Q8 && (t->type == T_Q8_0 || t->type == T_Q4_0 || t->type == T_Q5_0);
+        #pragma omp parallel for schedule(guided, 32)
+        for (int64_t r = 0; r < rows; r++) {
+            const uint8_t *rb = raw + (uint64_t)r * stride;
+            prefetch_ahead(rb, stride);
+            int b = 0;
+            for (; (x4k || x4q) && b + 4 <= nb; b += 4) {
+                float o[4];
+                if (x4k) {
+                    const q8k_blk_t *yk[4] = { g_bxq8k + b * sk, g_bxq8k + (b + 1) * sk,
+                                               g_bxq8k + (b + 2) * sk, g_bxq8k + (b + 3) * sk };
+                    if (t->type == T_Q4_K) dot_q4_K_q8k_x4(rb, yk, cols / 256, o);
+                    else                   dot_q6_K_q8k_x4(rb, yk, cols / 256, o);
+                } else {
+                    const q8_blk_t *yq[4] = { g_bxq8 + b * s8, g_bxq8 + (b + 1) * s8,
+                                              g_bxq8 + (b + 2) * s8, g_bxq8 + (b + 3) * s8 };
+                    dot_q32_q8_x4(t->type, rb, yq, cols / 32, o);
+                }
+                for (int i = 0; i < 4; i++) Y[(size_t)(b + i) * ldy + r] = o[i];
+            }
+            for (; b < nb; b++)
+                Y[(size_t)b * ldy + r] = dot_row(t->type, kind, rb, g_bxq8 + b * s8, g_bxq8k + b * sk,
+                                                 X + (size_t)b * ldx, cols, &fail);
         }
     } else {
         // tiles: a block of rows × a group of inputs small enough to stay in L1, so every input is
@@ -4123,6 +4185,11 @@ typedef struct {
     // track the tokens resident in the cache (to reuse the prefix between requests)
     int *seq_ids;  // tokens at positions 0..seq_len-1
     int seq_len;
+    // 1 + the highest position written since the cache last started from position 0: speculative
+    // guesses are written past seq_len, and in a sliding-window ring buffer they replace old entries
+    int kv_end;
+    int n_gpu;     // tensors of this model in VRAM
+    float *vlogits; // forward_verify: the logits after every token of the batch, n_vocab each
 
     // buffers allocated once (zero allocations inside forward)
     float *x, *cur, *q, *k, *v, *attn_out, *ao, *f;
@@ -4533,6 +4600,7 @@ static int model_load(model_t *m, gguf_t *g, int n_ctx) {
                m->n_expert > 0 ? " (MoE experts stay on CPU)" : "",
                g_gpu.n_offloaded - n0, (g_gpu.used - used0) / 1048576.0,
                g_gpu.name, g_gpu.budget / 1048576.0);
+        m->n_gpu = g_gpu.n_offloaded - n0;
         int st = g_gpu.n_skip_type - st0, sm = g_gpu.n_skip_mem - sm0;
         if (st + sm > 0)
             printf("[gpu] %d tensors stay on CPU (%d unsupported type, %d vram full)\n",
@@ -4645,8 +4713,15 @@ static int moe_ffn(model_t *m, layer_t *L, const float *x, float *out) {
 // Forward pass — matches llama.cpp gemma4.cpp and the working Go version
 // =========================================================================
 
+// cache positions pos..pos+n-1 are about to be written
+static void note_write(model_t *m, int pos, int n) {
+    if (pos == 0) m->kv_end = 0;
+    if (pos + n > m->kv_end) m->kv_end = pos + n;
+}
+
 static float *forward(model_t *m, int token, int pos) {
     int n_embd = m->n_embd, n_ple = m->n_ple;
+    note_write(m, pos, 1);
 
     // 1. embedding (× sqrt(n_embd) for Gemma only)
     if (read_embedding(m->tok_embd, token, m->x, n_embd, m->embd_scale) != 0)
@@ -4939,10 +5014,12 @@ static int batch_alloc(model_t *m) {
     return 0;
 }
 
-// one batch of nb tokens at positions pos0..pos0+nb-1; logits for the last one when want_logits
+// one batch of nb tokens at positions pos0..pos0+nb-1. want_logits: 0 none, 1 the last token's in
+// m->logits, 2 every token's in m->vlogits (speculative decoding)
 static int forward_chunk(model_t *m, const int *toks, int nb, int pos0, int want_logits) {
     int E = m->n_embd, LQ = m->ld_q, LKV = m->ld_kv, LF = m->ld_ff;
     float *X = m->bx;
+    note_write(m, pos0, nb);
 
     for (int b = 0; b < nb; b++)
         if (read_embedding(m->tok_embd, toks[b], X + (size_t)b * E, E, m->embd_scale) != 0) return -1;
@@ -5111,6 +5188,21 @@ static int forward_chunk(model_t *m, const int *toks, int nb, int pos0, int want
     }
 
     if (!want_logits) return 0;
+    if (want_logits == 2) {
+        // final norm + LM head + softcap for every token, the head read once
+        int nv = m->n_vocab;
+        for (int b = 0; b < nb; b++) {
+            memcpy(m->bcur + (size_t)b * E, X + (size_t)b * E, E * sizeof(float));
+            rmsnorm_w(m->bcur + (size_t)b * E, m->output_norm, E, m->norm_eps);
+        }
+        if (matmul(m->output, m->bcur, E, m->vlogits, nv, nb) != 0) return -1;
+        if (m->final_softcap > 0.0f) {
+            float cp = m->final_softcap;
+            #pragma omp parallel for schedule(static)
+            for (int64_t i = 0; i < (int64_t)nb * nv; i++) m->vlogits[i] = cp * tanhf(m->vlogits[i] / cp);
+        }
+        return 0;
+    }
     // final norm + LM head + softcap — only the last token's logits are needed
     memcpy(m->x, X + (size_t)(nb - 1) * E, E * sizeof(float));
     rmsnorm_w(m->x, m->output_norm, E, m->norm_eps);
@@ -5140,6 +5232,38 @@ static float *forward_batch(model_t *m, const int *tokens, int n, int pos0) {
         if (forward_chunk(m, tokens + c, nb, pos0 + c, c + nb == n) != 0) return NULL;
     }
     return m->logits;
+}
+
+static int batch_off(void) {
+    const char *be = getenv("FASTGGUF_BATCH");
+    return be && (strcmp(be, "0") == 0 || strcmp(be, "off") == 0);
+}
+
+// whether forward_verify reads the weights once for the whole batch (the speed-up of speculative
+// decoding); not when it would go token by token or through the GPU
+static int batch_verify_fast(const model_t *m) {
+    return !batch_off() && m->n_ple == 0 && m->kvq != 2 && m->n_expert == 0 &&
+           !(m->n_gpu > 0 && g_gpu.state == 1);
+}
+
+// speculative decoding: n (≤ FG_FEW) tokens at positions pos0.. in one batch, with the logits
+// after every one of them in m->vlogits (row b = the prediction for position pos0+b+1). All of
+// them go into the cache; the entries of rejected guesses are simply overwritten later.
+static int forward_verify(model_t *m, const int *tokens, int n, int pos0) {
+    int nv = m->n_vocab;
+    if (n < 1 || n > FG_FEW) return -1;
+    if (!m->vlogits) {
+        m->vlogits = (float *)malloc((size_t)FG_FEW * nv * sizeof(float));
+        if (!m->vlogits) return -1;
+    }
+    if (n == 1 || batch_off() || m->n_ple > 0 || m->kvq == 2 || batch_alloc(m) != 0) {
+        for (int b = 0; b < n; b++) {
+            if (!forward(m, tokens[b], pos0 + b)) return -1;
+            memcpy(m->vlogits + (size_t)b * nv, m->logits, (size_t)nv * sizeof(float));
+        }
+        return 0;
+    }
+    return forward_chunk(m, tokens, n, pos0, 2);
 }
 
 // =========================================================================
@@ -5218,8 +5342,216 @@ static char **utf8_argv(int *argc) {
 }
 #endif
 
-// max_tokens <= 0 = unlimited (until a stop token or the context is full)
-static int cmd_chat(const char *path, int n_ctx, int max_tokens, sampler_t *smp) {
+// =========================================================================
+// Speculative decoding with prompt lookup: several tokens per step, no second model.
+// The next tokens are guessed by finding the last few tokens earlier in the conversation and
+// copying what followed them there (code, quotes, lists and edits repeat a lot). The guesses go
+// through the model in one batch with forward_verify, so the weights are read once for all of
+// them, and the sampler then walks the rows: each guess is kept while the token it draws matches,
+// and the first token that does not match is the step's last one. Every token is still drawn by
+// the sampler from the model's own logits, so the reply is the same as token by token (up to the
+// float rounding of the batch kernels, and with the same random draws for the same seed).
+// How many tokens to guess is decided at every step from what was measured so far in the reply:
+// the time of a step with k guesses and how often a guess after an n-token match was right. It
+// takes the k with the most tokens per second — 0 (token by token) when guessing does not pay.
+// =========================================================================
+
+#define SPEC_NGRAM_MAX 4
+#define SPEC_NGRAM_MIN 2
+#define SPEC_MAX_DRAFT (FG_FEW - 1)   // the batch stays on the few-token kernels
+#define SPEC_PRIOR 0.7                // until measured: guesses are right this often
+#define SPEC_EMA 0.15
+
+// most tokens guessed per step: FASTGGUF_SPEC=N (0 / off = token by token); flag (chat --spec N,
+// < 0 = not given) wins over the variable. Off by default where a batch is not faster (GPU, MoE,
+// Gemma 3n/4); forced on, it also runs there (for testing).
+static int spec_draft_len(const model_t *m, int flag) {
+    const char *e = getenv("FASTGGUF_SPEC");
+    int n = flag >= 0 ? flag : e ? atoi(e) : -1;
+    if (n < 0) return batch_verify_fast(m) ? SPEC_MAX_DRAFT : 0;
+    return n > SPEC_MAX_DRAFT ? SPEC_MAX_DRAFT : n;
+}
+
+// up to k tokens that followed the most recent earlier occurrence of the last n tokens of seq
+// (longest n first); a short continuation is extended by looking up again from its end.
+// Returns the number of tokens in out; *first_n = the n of the first match (0: nothing found).
+static int spec_find_draft(const int *seq, int len, int k, int *out, int *first_n) {
+    int cnt = 0;
+    *first_n = 0;
+#define SQ(i) ((i) < len ? seq[i] : out[(i) - len])   // seq followed by the guesses so far
+    while (cnt < k) {
+        int L = len + cnt, from = -1, nf = 0;
+        for (int n = SPEC_NGRAM_MAX; n >= SPEC_NGRAM_MIN && from < 0; n--) {
+            if (L < n + 1) continue;
+            // the most recent earlier occurrence (not the pattern itself at the end)
+            for (int i = L - n - 1; i >= 0; i--) {
+                int j = 0;
+                while (j < n && SQ(i + j) == SQ(L - n + j)) j++;
+                if (j == n) { from = i + n; nf = n; break; }
+            }
+        }
+        if (from < 0) break;
+        if (!*first_n) *first_n = nf;
+        int take = k - cnt < L - from ? k - cnt : L - from;
+        for (int j = 0; j < take; j++) out[cnt + j] = SQ(from + j); // reads only out[< cnt]
+        cnt += take;
+    }
+#undef SQ
+    return cnt;
+}
+
+// what guessing costs and gains, measured during the reply (times < 0 = not measured yet)
+typedef struct {
+    double t_one;                        // seconds per token-by-token step
+    double t_ver[SPEC_MAX_DRAFT + 1];    // seconds per step with k guesses
+    double acc[SPEC_NGRAM_MAX + 1];      // chance that a guess after an n-token match is right
+} spec_tuner_t;
+
+static void spec_tuner_init(spec_tuner_t *t) {
+    t->t_one = -1.0;
+    for (int k = 0; k <= SPEC_MAX_DRAFT; k++) t->t_ver[k] = -1.0;
+    for (int n = 0; n <= SPEC_NGRAM_MAX; n++) t->acc[n] = SPEC_PRIOR;
+}
+
+// estimated time of a step with k guesses: measured, or from the measured cost per guess
+static double spec_cost(const spec_tuner_t *t, int k) {
+    double t1 = t->t_one >= 0 ? t->t_one : 1.0;
+    if (k == 0) return t1;
+    if (t->t_ver[k] >= 0) return t->t_ver[k];
+    double sum = 0.0;
+    int cnt = 0;
+    for (int j = 1; j <= SPEC_MAX_DRAFT; j++)
+        if (t->t_ver[j] >= 0) { double d = (t->t_ver[j] - t1) / j; sum += d > 0 ? d : 0; cnt++; }
+    // nothing measured yet: assume a guess costs half a step
+    return t1 + k * (cnt ? sum / cnt : 0.5 * t1);
+}
+
+// the number of guesses (≤ kmax) with the most expected tokens per second
+static int spec_best_k(spec_tuner_t *t, int n, int kmax) {
+    double a = t->acc[n], best = 1.0 / spec_cost(t, 0), e = 1.0, p = 1.0;
+    int best_k = 0;
+    for (int k = 1; k <= kmax; k++) {
+        p *= a;
+        e += p;   // tokens per step: the guessed run that is right + the model's own next token
+        double r = e / spec_cost(t, k);
+        if (r > best) { best = r; best_k = k; }
+    }
+    // drift back towards the prior so that guessing is tried again later
+    if (best_k == 0) t->acc[n] += 0.02 * (SPEC_PRIOR - t->acc[n]);
+    return best_k;
+}
+
+static void spec_time(double *slot, double v) { *slot = *slot < 0 ? v : *slot + SPEC_EMA * (v - *slot); }
+
+// right: guesses kept, then one wrong guess unless all were kept
+static void spec_result(spec_tuner_t *t, int n, int right, int wrong) {
+    for (int i = 0; i < right; i++) t->acc[n] += SPEC_EMA * (1.0 - t->acc[n]);
+    if (wrong) t->acc[n] -= SPEC_EMA * t->acc[n];
+}
+
+typedef struct { int n_gen, steps, drafted, accepted; } spec_stats_t;
+enum { GEN_STOP, GEN_MAX, GEN_CTX_FULL, GEN_ABORT, GEN_ERROR };
+
+// " | spec: 113/269 guesses kept, 1.60 tok/step" — empty when nothing was guessed
+static const char *spec_summary(const spec_stats_t *st, char *buf, size_t size) {
+    buf[0] = 0;
+    if (st->steps == 0) return buf;
+    int steps = st->n_gen - st->accepted;   // every step ends with one token of the model's own
+    snprintf(buf, size, " | spec: %d/%d guesses kept, %.2f tok/step", st->accepted, st->drafted,
+             (double)st->n_gen / (steps > 0 ? steps : 1));
+    return buf;
+}
+
+// generates the reply. Before: m->logits = the logits after hist[0..*n_hist) (the cache contents,
+// hist[p] at position p; room for n_ctx). on_tok gets each reply token (not the stop token) and
+// returns 0 to stop. max <= 0: no limit. n_draft = most guesses per step (0: token by token).
+// After: *n_hist = the cache length (the reply except possibly its last token, never fed back).
+// Returns GEN_*.
+static int spec_generate(model_t *m, tok_t *tk, sampler_t *sp, int *hist, int *n_hist, int max,
+                         int n_draft, int (*on_tok)(void *ctx, int tok), void *ctx, spec_stats_t *st) {
+    int n_ctx = m->n_ctx, nv = m->n_vocab, pos = *n_hist, end = GEN_STOP;
+    int draft[SPEC_MAX_DRAFT], batch[SPEC_MAX_DRAFT + 1];
+    if (n_draft > SPEC_MAX_DRAFT) n_draft = SPEC_MAX_DRAFT;
+    memset(st, 0, sizeof(*st));
+    spec_tuner_t tu;
+    spec_tuner_init(&tu);
+    int fixed = getenv("FASTGGUF_SPEC_FIXED") != NULL; // always the full length (to measure costs)
+
+    int cur = sample_next(sp, tk, m->logits, nv, hist, pos);
+    for (;;) {
+        if (tok_is_stop(tk, cur)) { end = GEN_STOP; break; }
+        if (!on_tok(ctx, cur)) { end = GEN_ABORT; break; }
+        st->n_gen++;
+        if (max > 0 && st->n_gen >= max) { end = GEN_MAX; break; }
+        if (pos >= n_ctx) { end = GEN_CTX_FULL; break; }
+        hist[pos] = cur;
+        // guesses must fit in the context, and there is no point guessing past max_tokens
+        int kmax = n_draft;
+        if (kmax > n_ctx - pos - 1) kmax = n_ctx - pos - 1;
+        if (max > 0 && kmax > max - st->n_gen - 1) kmax = max - st->n_gen - 1;
+        int nd = 0, ng = 0;
+        if (kmax > 0) {
+            nd = spec_find_draft(hist, pos + 1, kmax, draft, &ng);
+            if (ng > 0 && !fixed) {
+                int k = spec_best_k(&tu, ng, nd);
+                if (nd > k) nd = k;
+            }
+        }
+
+        double t0 = now_sec();
+        if (nd == 0) {
+            if (!forward(m, cur, pos)) { end = GEN_ERROR; break; }
+            spec_time(&tu.t_one, now_sec() - t0);
+            pos++;
+            cur = sample_next(sp, tk, m->logits, nv, hist, pos);
+            continue;
+        }
+
+        batch[0] = cur;
+        memcpy(batch + 1, draft, (size_t)nd * sizeof(int));
+        if (forward_verify(m, batch, nd + 1, pos) != 0) { end = GEN_ERROR; break; }
+        spec_time(&tu.t_ver[nd], now_sec() - t0);
+        pos++;
+        st->steps++;
+        st->drafted += nd;
+        // row j predicts the token after batch[j]: keep guesses while they match
+        end = -1;
+        for (int j = 0; j <= nd; j++) {
+            int t = sample_next(sp, tk, m->vlogits + (size_t)j * nv, nv, hist, pos);
+            if (j == nd || t != draft[j]) {
+                spec_result(&tu, ng, j, j < nd);
+                cur = t;   // not in the cache yet: fed back by the next step
+                break;
+            }
+            // the guess was right: it is already in the cache at this position
+            if (tok_is_stop(tk, t)) { end = GEN_STOP; break; }
+            if (!on_tok(ctx, t)) { end = GEN_ABORT; break; }
+            st->n_gen++;
+            st->accepted++;
+            hist[pos++] = t;
+            if (max > 0 && st->n_gen >= max) { end = GEN_MAX; break; }
+        }
+        if (end >= 0) break;
+    }
+    *n_hist = pos;
+    if (getenv("FASTGGUF_SPEC_DEBUG")) {
+        printf("\n[spec-debug] ms/step: 1 token %.1f | +k guesses", tu.t_one * 1e3);
+        for (int k = 1; k <= SPEC_MAX_DRAFT; k++) printf(" %.1f", tu.t_ver[k] * 1e3);
+        printf(" | right after an n=%d..%d match:", SPEC_NGRAM_MIN, SPEC_NGRAM_MAX);
+        for (int n = SPEC_NGRAM_MIN; n <= SPEC_NGRAM_MAX; n++) printf(" %.2f", tu.acc[n]);
+        printf("\n");
+    }
+    return end;
+}
+
+static int chat_print_tok(void *ctx, int tok) {
+    tok_print((tok_t *)ctx, tok);
+    fflush(stdout);
+    return 1;
+}
+
+// max_tokens <= 0 = unlimited (until a stop token or the context is full); spec < 0 = default
+static int cmd_chat(const char *path, int n_ctx, int max_tokens, sampler_t *smp, int spec) {
     gguf_t g;
     if (gguf_open(&g, path) != 0) return 2;
     tok_t tk;
@@ -5238,6 +5570,9 @@ static int cmd_chat(const char *path, int n_ctx, int max_tokens, sampler_t *smp)
         printf("[Sampler] temp=%.2f top_k=%d top_p=%.2f", smp->temp, smp->top_k, smp->top_p);
     printf(" repeat_penalty=%.2f (last %d) max_tokens=%d seed=%llu\n", smp->repeat_penalty,
            smp->repeat_last_n, max_tokens, (unsigned long long)smp->rng);
+    int n_draft = spec_draft_len(m, spec);
+    if (n_draft > 0)
+        printf("[Spec] up to %d tokens guessed per step from the conversation (--spec 0 = off)\n", n_draft);
     printf("Type your message, /reset for a new conversation, or /exit to quit\n");
 
     int pos = 0; // conversation length in the KV cache — persists between messages until /reset
@@ -5289,29 +5624,18 @@ static int cmd_chat(const char *path, int n_ctx, int max_tokens, sampler_t *smp)
         if (!logits) { printf("\n[ERROR in prompt - conversation reset]\n"); pos = 0; continue; }
         double t_prompt = now_sec() - t0;
 
+        // the reply — several tokens per step when the guesses from the conversation are right
         double t1 = now_sec();
-        int n_gen = 0;
-        for (int i = 0; max_tokens <= 0 || i < max_tokens; i++) {
-            int next = sample_next(smp, &tk, logits, m->n_vocab, hist, pos);
-            if (tok_is_stop(&tk, next)) break;
-            tok_print(&tk, next);
-            fflush(stdout);
-            n_gen++;
-            if (pos >= n_ctx) { out_flush_pending(); printf("\n[context full]"); break; }
-            logits = forward(m, next, pos);
-            if (!logits) {
-                out_flush_pending();
-                printf("\n[ERROR in gen - conversation reset]\n");
-                pos = 0;
-                break;
-            }
-            hist[pos++] = next;
-        }
+        spec_stats_t st;
+        int end = spec_generate(m, &tk, smp, hist, &pos, max_tokens, n_draft, chat_print_tok, &tk, &st);
         out_flush_pending();
+        if (end == GEN_CTX_FULL) printf("\n[context full]");
+        if (end == GEN_ERROR) { printf("\n[ERROR in gen - conversation reset]\n"); pos = 0; }
         double t_gen = now_sec() - t1;
-        printf("\n[prompt: %.1fs (%.2f tok/s) | gen: %d tok @ %.2f tok/s]\n",
+        char sbuf[96];
+        printf("\n[prompt: %.1fs (%.2f tok/s) | gen: %d tok @ %.2f tok/s%s]\n",
                t_prompt, n_ids / (t_prompt > 0 ? t_prompt : 1),
-               n_gen, n_gen / (t_gen > 0 ? t_gen : 1));
+               st.n_gen, st.n_gen / (t_gen > 0 ? t_gen : 1), spec_summary(&st, sbuf, sizeof(sbuf)));
     }
     return 0;
 }
@@ -5781,7 +6105,55 @@ static int cmd_selftest(void) {
         printf("Q4_K  repacked 8-row kernel vs single: rel_err=%.2e, GEMM unpack %s %s\n", rel,
                umax == 0 ? "identical" : "DIFFERENT", ok ? "OK" : "FAIL");
         if (!ok) fails++;
+
+        // a few tokens at once (speculative decoding) through matmul on the repacked tensor
+        {
+            tensor_t t;
+            memset(&t, 0, sizeof(t));
+            t.type = T_Q4_K; t.n_dims = 2; t.ne[0] = (uint64_t)cols; t.ne[1] = (uint64_t)rows;
+            t.data = w; t.nbytes = stride * rows; t.rp = (const uint8_t *)rpk;
+            matvec_init_scratch(cols);
+            int ldx = cols + 5, ldy = rows + 3;
+            double fe = 0;
+            for (int nb = 2; nb <= FG_FEW; nb += FG_FEW - 2) {
+                float *xs = (float *)malloc((size_t)nb * ldx * sizeof(float));
+                float *ys = (float *)malloc((size_t)nb * ldy * sizeof(float));
+                for (int i = 0; i < nb * ldx; i++) xs[i] = (float)(rand() % 2000 - 1000) / 500.0f;
+                matmul(&t, xs, ldx, ys, ldy, nb);
+                for (int b = 0; b < nb; b++) {
+                    quantize_q8k(xs + (size_t)b * ldx, xk, cols);
+                    for (int r = 0; r < rows; r++) {
+                        float ref = dot_q4_K_q8k(w + (uint64_t)r * stride, xk, nbl);
+                        double e = fabs(ref - ys[(size_t)b * ldy + r]) / (fabs(ref) + 1.0);
+                        if (e > fe) fe = e;
+                    }
+                }
+                free(xs); free(ys);
+            }
+            printf("Q4_K  repacked few-token matmul vs single: rel_err=%.2e %s\n", fe, fe < 1e-5 ? "OK" : "FAIL");
+            if (fe >= 1e-5) fails++;
+        }
         free(w); free(x); free(xk); free(rpk);
+    }
+
+    // --- speculative decoding: the guesses copied from the conversation ---
+    {
+        int d[8], n, c, ok = 1;
+        static const int s1[] = { 1, 2, 3, 4, 5, 9, 1, 2 };          // the 2-token match goes on 3 4 5
+        c = spec_find_draft(s1, 8, 3, d, &n);
+        ok &= c == 3 && n == 2 && d[0] == 3 && d[1] == 4 && d[2] == 5;
+        static const int s2[] = { 1, 2, 6, 7, 1, 2, 8, 0, 7, 1, 2 };  // the longest match wins: "7 1 2" → 8
+        c = spec_find_draft(s2, 11, 1, d, &n);
+        ok &= c == 1 && n == 3 && d[0] == 8;
+        static const int s3[] = { 5, 6, 5, 6 };                      // a short continuation is extended
+        c = spec_find_draft(s3, 4, 4, d, &n);
+        ok &= c == 4 && n > 0;
+        for (int i = 0; i < c; i++) ok &= d[i] == 5 || d[i] == 6;
+        static const int s4[] = { 1, 2, 3, 4 };                      // nothing repeated: no guess
+        c = spec_find_draft(s4, 4, 4, d, &n);
+        ok &= c == 0 && n == 0;
+        printf("speculative draft lookup %s\n", ok ? "OK" : "FAIL");
+        if (!ok) fails++;
     }
 
     // --- repacked Q4_0: the same checks ---
@@ -6414,7 +6786,33 @@ typedef struct {
     tok_t  tk;
     model_t *m;
     char name[128];
+    int n_draft;   // most tokens guessed per step (speculative decoding), 0 = off
 } engine_t;
+
+// where run_engine's reply goes: the text, and SSE chunks when streaming
+typedef struct {
+    engine_t *e;
+    sock_t sock;   // SOCK_INVALID: not streaming
+    size_t cap, n;
+    char *txt;
+} engine_out_t;
+
+static int engine_tok(void *ctx, int tok) {
+    engine_out_t *o = (engine_out_t *)ctx;
+    char tbuf[512], ebuf[1200], chunk[1600];
+    int tn = tok_text(&o->e->tk, tok, tbuf, sizeof(tbuf));
+    if (tn <= 0) return 1;
+    if (o->n + tn + 1 > o->cap) { o->cap *= 2; o->txt = (char *)realloc(o->txt, o->cap); }
+    memcpy(o->txt + o->n, tbuf, tn);
+    o->n += tn;
+    if (o->sock == SOCK_INVALID) return 1;
+    json_escape(tbuf, tn, ebuf, sizeof(ebuf));
+    int cn = snprintf(chunk, sizeof(chunk),
+        "data: {\"id\":\"chatcmpl-fg\",\"object\":\"chat.completion.chunk\",\"model\":\"%s\","
+        "\"choices\":[{\"index\":0,\"delta\":{\"content\":\"%s\"},"
+        "\"finish_reason\":null}]}\n\n", o->e->name, ebuf);
+    return send_all(o->sock, chunk, cn) == 0;   // 0 = the client disconnected
+}
 
 static char *dupstr(const char *s) {
     size_t n = strlen(s);
@@ -6441,6 +6839,7 @@ static int engine_load(engine_t *e, const char *path, int n_ctx) {
     e->m = (model_t *)calloc(1, sizeof(model_t));
     if (model_load(e->m, &e->g, n_ctx) != 0) return 1;
     path_model_name(path, e->name, sizeof(e->name));
+    e->n_draft = spec_draft_len(e->m, -1);
     return 0;
 }
 
@@ -6501,7 +6900,8 @@ static char *run_engine(engine_t *e, msg_t *msgs, int n_msgs, int max_tokens,
             if (!m->is_swa[il]) continue;
             int oldest_needed = keep + 1 - m->n_swa;
             if (oldest_needed < 0) oldest_needed = 0;
-            int oldest_resident = m->seq_len - m->cache_cap[il];
+            // speculative guesses may have been written past seq_len (kv_end)
+            int oldest_resident = (m->kv_end > m->seq_len ? m->kv_end : m->seq_len) - m->cache_cap[il];
             if (oldest_resident < 0) oldest_resident = 0;
             if (oldest_needed < oldest_resident) keep = 0;
             break;
@@ -6511,7 +6911,7 @@ static char *run_engine(engine_t *e, msg_t *msgs, int n_msgs, int max_tokens,
     printf("[%s] %d msgs, %d prompt tokens (%d cached), max_gen=%d, stream=%d\n",
            e->name, n_msgs, n_ids, keep, max_tokens, stream);
 
-    char tbuf[512], ebuf[1200], chunk[1600];
+    char ebuf[1200], chunk[1600];
 
     // section header (parallel/chain) — streamed immediately so the user knows who is answering
     if (stream && label) {
@@ -6538,42 +6938,24 @@ static char *run_engine(engine_t *e, msg_t *msgs, int n_msgs, int max_tokens,
     if (!logits) { *status = 2; return NULL; }
     double t_prompt = now_sec() - t0;
 
-    size_t out_cap = 65536, out_n = 0;
-    char *out_txt = (char *)malloc(out_cap);
-    int n_gen = 0;
+    // the reply — several tokens per step when the guesses from the conversation are right
+    (void)pos;
+    engine_out_t eo = { e, stream_sock, 65536, 0, NULL };
+    eo.txt = (char *)malloc(eo.cap);
     double t1 = now_sec();
-
-    for (int i = 0; i < max_tokens; i++) {
-        int next = sample_next(sp, tk, logits, m->n_vocab, m->seq_ids, m->seq_len);
-        if (tok_is_stop(tk, next)) break;
-        int tn = tok_text(tk, next, tbuf, sizeof(tbuf));
-        if (tn > 0) {
-            if (out_n + tn + 1 > out_cap) { out_cap *= 2; out_txt = (char *)realloc(out_txt, out_cap); }
-            memcpy(out_txt + out_n, tbuf, tn);
-            out_n += tn;
-            if (stream) {
-                json_escape(tbuf, tn, ebuf, sizeof(ebuf));
-                int cn = snprintf(chunk, sizeof(chunk),
-                    "data: {\"id\":\"chatcmpl-fg\",\"object\":\"chat.completion.chunk\",\"model\":\"%s\","
-                    "\"choices\":[{\"index\":0,\"delta\":{\"content\":\"%s\"},"
-                    "\"finish_reason\":null}]}\n\n", e->name, ebuf);
-                if (send_all(stream_sock, chunk, cn) != 0) { // client disconnected
-                    free(out_txt); *status = 3; return NULL;
-                }
-            }
-        }
-        n_gen++;
-        logits = forward(m, next, pos);
-        if (!logits) break;
-        m->seq_ids[m->seq_len++] = next;
-        pos++;
-    }
+    spec_stats_t st;
+    int end = spec_generate(m, tk, sp, m->seq_ids, &m->seq_len, max_tokens, e->n_draft, engine_tok, &eo, &st);
+    if (end == GEN_ABORT) { free(eo.txt); *status = 3; return NULL; }   // client disconnected
+    if (end == GEN_ERROR) printf("[%s] forward failed\n", e->name);
+    int n_gen = st.n_gen;
     double t_gen = now_sec() - t1;
-    printf("[%s] done: prompt %.1fs (%.1f t/s, %d reused) | gen %d tok @ %.2f t/s\n",
+    char sbuf[96];
+    printf("[%s] done: prompt %.1fs (%.1f t/s, %d reused) | gen %d tok @ %.2f t/s%s\n",
            e->name, t_prompt, (n_ids - keep) / (t_prompt > 0 ? t_prompt : 1), keep,
-           n_gen, n_gen / (t_gen > 0 ? t_gen : 1));
+           n_gen, n_gen / (t_gen > 0 ? t_gen : 1), spec_summary(&st, sbuf, sizeof(sbuf)));
 
-    out_txt[out_n] = 0;
+    char *out_txt = eo.txt;
+    out_txt[eo.n] = 0;
     *out_prompt_toks = n_ids;
     *out_gen_toks = n_gen;
     return out_txt;
@@ -6857,6 +7239,9 @@ static int cmd_serve_multi(char **paths, int n_models, int port, int n_ctx) {
     printf("  modes  : \"model\":\"<name>\" | \"mode\":\"parallel\" | \"mode\":\"chain\""
            " | \"mode\":\"loop\" (+\"rounds\":N)\n");
     printf("  auth   : %s\n", api_key ? "API key required (FASTGGUF_API_KEY)" : "open (set FASTGGUF_API_KEY to protect)");
+    printf("  spec   :");
+    for (int i = 0; i < n_models; i++) printf(" [%s] %s", engs[i].name, engs[i].n_draft > 0 ? "on" : "off");
+    printf(" (up to %d tokens guessed per step, FASTGGUF_SPEC=0 = off)\n", SPEC_MAX_DRAFT);
     printf("  ctx    : %d tokens/model | Ctrl+C to stop\n\n", n_ctx);
 
     // model list JSON (constant after loading)
@@ -6954,7 +7339,8 @@ static void common_init(int *argc, char ***argv) {
 }
 
 // chat options after the path: positional [ctx] then --temp/--top-k/... — returns 0, or 1 on error
-MAYBE_UNUSED static int parse_chat_args(char **argv, int from, int argc, int *ctx, int *max_tokens, sampler_t *smp) {
+MAYBE_UNUSED static int parse_chat_args(char **argv, int from, int argc, int *ctx, int *max_tokens, sampler_t *smp,
+                                        int *spec) {
     for (int i = from; i < argc; i++) {
         const char *a = argv[i];
         if (a[0] != '-') { *ctx = atoi(a); continue; } // legacy positional [ctx]
@@ -6967,6 +7353,7 @@ MAYBE_UNUSED static int parse_chat_args(char **argv, int from, int argc, int *ct
         else if (strcmp(a, "--repeat-last-n") == 0)  smp->repeat_last_n = atoi(v);
         else if (strcmp(a, "--max-tokens") == 0)     *max_tokens = atoi(v);
         else if (strcmp(a, "--seed") == 0)           smp->rng = strtoull(v, NULL, 10);
+        else if (strcmp(a, "--spec") == 0)           *spec = atoi(v) < 0 ? 0 : atoi(v);
         else { printf("unknown option %s\n", a); return 1; }
     }
     if (*ctx < 64) *ctx = 64;
@@ -6976,7 +7363,8 @@ MAYBE_UNUSED static int parse_chat_args(char **argv, int from, int argc, int *ct
 #define CHAT_OPTIONS_HELP \
     "chat options: --temp 1.0 (0 = greedy)  --top-k 64 (0 = off)  --top-p 0.95\n" \
     "              --repeat-penalty 1.0 (1 = off)  --repeat-last-n 64\n" \
-    "              --max-tokens 512 (0 = until stop)  --seed N\n"
+    "              --max-tokens 512 (0 = until stop)  --seed N\n" \
+    "              --spec 7 (most tokens guessed per step from the conversation, 0 = off)\n"
 
 // defaults = Google's recommendation for Gemma (temp 1.0, top_k 64, top_p 0.95)
 #define CHAT_SAMPLER_DEFAULTS { 1.0f, 0.95f, 1.0f, 64, 64, 0, NULL }
@@ -7048,6 +7436,7 @@ int FG_MAIN_CONSOLE(int argc, char **argv) {
                "       FASTGGUF_GPU_LAYERS=<n>   offload exactly n layers\n"
                "  KV:  FASTGGUF_KV=turbo   TurboQuant KV cache ~7x smaller (K4+V4; Qwen auto K8)\n"
                "       FASTGGUF_KV=turbo8|turbo4|turbo2   force K8+V4 / K4+V4 / K4+V2 (max squeeze)\n"
+               "  SPEC: FASTGGUF_SPEC=<n>|off   most tokens guessed per step (default 7 on CPU)\n"
                CHAT_OPTIONS_HELP);
         return 1;
     }
@@ -7055,10 +7444,10 @@ int FG_MAIN_CONSOLE(int argc, char **argv) {
     if (strcmp(argv[1], "gpu") == 0) return cmd_gpuinfo();
     if (strcmp(argv[1], "inspect") == 0 && argc > 2) return cmd_inspect(argv[2]);
     if (strcmp(argv[1], "dump") == 0 && argc > 2) return cmd_dump(argv[2]);
-    int ctx = 2048, max_tokens = 512;
+    int ctx = 2048, max_tokens = 512, spec = -1;
     sampler_t smp = CHAT_SAMPLER_DEFAULTS;
-    if (parse_chat_args(argv, 2, argc, &ctx, &max_tokens, &smp) != 0) return 1;
-    return cmd_chat(argv[1], ctx, max_tokens, &smp);
+    if (parse_chat_args(argv, 2, argc, &ctx, &max_tokens, &smp, &spec) != 0) return 1;
+    return cmd_chat(argv[1], ctx, max_tokens, &smp, spec);
 }
 
 #endif
@@ -7074,6 +7463,7 @@ int FG_MAIN_FULL(int argc, char **argv) {
                CHAT_OPTIONS_HELP
                "  GPU: FASTGGUF_GPU=on|off|auto  FASTGGUF_GPU_DEVICE=<n>  FASTGGUF_GPU_MEM=<GB>\n"
                "       FASTGGUF_GPU_LAYERS=<n>\n"
+               "  SPEC: FASTGGUF_SPEC=<n>|off   most tokens guessed per step (speculative decoding, default 7 on CPU)\n"
                "  KV:  FASTGGUF_KV=turbo|turbo8|turbo4|turbo2   TurboQuant KV cache\n");
         return 1;
     }
@@ -7082,10 +7472,10 @@ int FG_MAIN_FULL(int argc, char **argv) {
     if (argc < 3) { printf("missing model path\n"); return 1; }
 
     if (strcmp(argv[1], "chat") == 0) {
-        int ctx = 2048, max_tokens = 512;
+        int ctx = 2048, max_tokens = 512, spec = -1;
         sampler_t smp = CHAT_SAMPLER_DEFAULTS;
-        if (parse_chat_args(argv, 3, argc, &ctx, &max_tokens, &smp) != 0) return 1;
-        return cmd_chat(argv[2], ctx, max_tokens, &smp);
+        if (parse_chat_args(argv, 3, argc, &ctx, &max_tokens, &smp, &spec) != 0) return 1;
+        return cmd_chat(argv[2], ctx, max_tokens, &smp, spec);
     }
     if (strcmp(argv[1], "serve") == 0) {
         char *paths[MAX_MODELS];
