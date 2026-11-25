@@ -34,6 +34,13 @@ static int omp_get_max_threads(void) { return 1; }
 #include <immintrin.h>
 #endif
 
+// AVX without AVX2 (AMD Jaguar in the PS4 / Xbox One, Intel Ivy Bridge): the integer kernels use
+// 128-bit SSSE3/SSE4.1 instructions and the float math 256-bit AVX. There is no FMA, so mul + add
+#if !defined(__AVX2__) && defined(__AVX__) && defined(__F16C__) && defined(__SSSE3__) && defined(__SSE4_1__)
+#define FG_AVX1 1
+#include <immintrin.h>
+#endif
+
 // which instruction set this build's kernels use (shown at start-up)
 #if defined(__AVX512VNNI__) && defined(__AVX512VL__)
 #define FG_CPU_BUILD "AVX-512 VNNI"
@@ -41,6 +48,8 @@ static int omp_get_max_threads(void) { return 1; }
 #define FG_CPU_BUILD "AVX2 + AVX-VNNI"
 #elif defined(__AVX2__)
 #define FG_CPU_BUILD "AVX2"
+#elif defined(FG_AVX1)
+#define FG_CPU_BUILD "AVX (no AVX2)"
 #else
 #define FG_CPU_BUILD "generic (no AVX2)"
 #endif
@@ -829,6 +838,35 @@ static inline __m256i mul_sum_i8(__m256i a, __m256i b) {
 }
 #endif
 
+#if defined(FG_AVX1)
+// 128-bit helpers for the AVX-without-AVX2 kernels
+static inline float hsum128_f(__m128 v) {
+    __m128 sh = _mm_movehdup_ps(v);
+    __m128 s = _mm_add_ps(v, sh);
+    sh = _mm_movehl_ps(sh, s);
+    return _mm_cvtss_f32(_mm_add_ss(s, sh));
+}
+static inline float hsum256_f(__m256 v) {
+    return hsum128_f(_mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1)));
+}
+// four bytes from memory broadcast to all four 32-bit lanes
+static inline __m128i bcast4(const void *p) {
+    int32_t v;
+    memcpy(&v, p, 4);
+    return _mm_set1_epi32(v);
+}
+// int8 dot product of a and b in 4 int32 lanes, |a| via the sign trick so maddubs can be used
+static inline __m128i mul_sum_i8_128(__m128i a, __m128i b) {
+    return _mm_madd_epi16(_mm_maddubs_epi16(_mm_sign_epi8(a, a), _mm_sign_epi8(b, a)), _mm_set1_epi16(1));
+}
+static inline int hsum_i32_128(__m128i v) {
+    v = _mm_hadd_epi32(v, v);
+    return _mm_cvtsi128_si32(_mm_hadd_epi32(v, v));
+}
+// The row kernels below sum each block in integers and then do the float math in the same order as
+// the plain-C kernels, so their results are bit-identical to those (cheap: once per 32/256 values)
+#endif
+
 // dot(Q4_0 row, Q8-quantized x)
 static float dot_q4_0_q8(const uint8_t *row, const q8_blk_t *xq, int nb) {
 #if defined(__AVX2__)
@@ -842,6 +880,21 @@ static float dot_q4_0_q8(const uint8_t *row, const q8_blk_t *xq, int nb) {
         acc = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(s32), acc);
     }
     return hsum_ps(acc);
+#elif defined(FG_AVX1)
+    // nibbles are unsigned 0..15: q·y via maddubs, then the -8 offset as 8·Σy (s16 holds Σy)
+    const __m128i m4 = _mm_set1_epi8(0x0F), one16 = _mm_set1_epi16(1);
+    float sum = 0.0f;
+    for (int b = 0; b < nb; b++) {
+        const uint8_t *p = row + b * 18;
+        float d = FP16(rd_u16(p)) * xq[b].d;
+        __m128i t = _mm_loadu_si128((const __m128i *)(p + 2));
+        __m128i lo = _mm_and_si128(t, m4), hi = _mm_and_si128(_mm_srli_epi16(t, 4), m4);
+        __m128i s16 = _mm_add_epi16(_mm_maddubs_epi16(lo, _mm_loadu_si128((const __m128i *)xq[b].qs)),
+                                    _mm_maddubs_epi16(hi, _mm_loadu_si128((const __m128i *)(xq[b].qs + 16))));
+        int si = hsum_i32_128(_mm_madd_epi16(s16, one16)) - 8 * (xq[b].s16[0] + xq[b].s16[1]);
+        sum += d * (float)si;
+    }
+    return sum;
 #else
     float sum = 0.0f;
     for (int b = 0; b < nb; b++) {
@@ -900,6 +953,17 @@ static float dot_q8_0_q8(const uint8_t *row, const q8_blk_t *xq, int nb) {
         acc = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(s32), acc);
     }
     return hsum_ps(acc);
+#elif defined(FG_AVX1)
+    float sum = 0.0f;
+    for (int b = 0; b < nb; b++) {
+        const uint8_t *p = row + b * 34;
+        float d = FP16(rd_u16(p)) * xq[b].d;
+        __m128i s32 = _mm_add_epi32(
+            mul_sum_i8_128(_mm_loadu_si128((const __m128i *)(p + 2)), _mm_loadu_si128((const __m128i *)xq[b].qs)),
+            mul_sum_i8_128(_mm_loadu_si128((const __m128i *)(p + 18)), _mm_loadu_si128((const __m128i *)(xq[b].qs + 16))));
+        sum += d * (float)hsum_i32_128(s32);
+    }
+    return sum;
 #else
     float sum = 0.0f;
     for (int b = 0; b < nb; b++) {
@@ -1151,6 +1215,34 @@ static float dot_q4_K_q8k(const uint8_t *row, const q8k_blk_t *y, int nb) {
                             _mm_cvtepi32_ps(k4_min_vec(_mm256_extracti128_si256(ms, 1), &y[b])), macc);
     }
     return hsum_ps(acc) - hsum128_ps(macc);
+#elif defined(FG_AVX1)
+    const __m128i m4 = _mm_set1_epi8(0x0F);
+    float sum = 0.0f;
+    for (int b = 0; b < nb; b++) {
+        const uint8_t *p = row + b * 144, *qs = p + 16;
+        const int8_t *q8 = y[b].qs;
+        uint8_t sm[16];
+        unpack_scales_k4(p + 4, sm);
+        __m128i sumi = _mm_setzero_si128();
+        for (int j = 0; j < 4; j++) {
+            const __m128i sl = _mm_set1_epi16(sm[2 * j]), sh = _mm_set1_epi16(sm[2 * j + 1]);
+            for (int h = 0; h < 2; h++) {     // two 16-byte halves of the 32 bytes of pair j
+                __m128i q4 = _mm_loadu_si128((const __m128i *)(qs + 32 * j + 16 * h));
+                __m128i lo = _mm_and_si128(q4, m4), hi = _mm_and_si128(_mm_srli_epi16(q4, 4), m4);
+                __m128i pl = _mm_maddubs_epi16(lo, _mm_loadu_si128((const __m128i *)(q8 + 64 * j + 16 * h)));
+                __m128i ph = _mm_maddubs_epi16(hi, _mm_loadu_si128((const __m128i *)(q8 + 64 * j + 32 + 16 * h)));
+                sumi = _mm_add_epi32(sumi, _mm_add_epi32(_mm_madd_epi16(pl, sl), _mm_madd_epi16(ph, sh)));
+            }
+        }
+        // min term: Σ_s m_s·Σy_s, the per-16 sums added in pairs with one hadd
+        __m128i q8s = _mm_hadd_epi16(_mm_loadu_si128((const __m128i *)y[b].bsums),
+                                     _mm_loadu_si128((const __m128i *)(y[b].bsums + 8)));
+        __m128i mi = _mm_madd_epi16(_mm_cvtepu8_epi16(_mm_loadl_epi64((const __m128i *)(sm + 8))), q8s);
+        float yd = y[b].d;
+        sum += FP16(rd_u16(p)) * yd * (float)hsum_i32_128(sumi);
+        sum -= FP16(rd_u16(p + 2)) * yd * (float)hsum_i32_128(mi);
+    }
+    return sum;
 #else
     float sum = 0.0f;
     for (int b = 0; b < nb; b++) {
@@ -1262,6 +1354,43 @@ static float dot_q6_K_q8k(const uint8_t *row, const q8k_blk_t *y, int nb) {
         cacc = _mm_fmadd_ps(_mm_set1_ps(dd * 32.0f), _mm_cvtepi32_ps(q6_corr_vec(sc16, &y[b])), cacc);
     }
     return hsum_ps(acc) - hsum128_ps(cacc);
+#elif defined(FG_AVX1)
+    // the scalar loop below, 16 values at a time: k = 0/1 low nibble of ql[l] / ql[l+32],
+    // k = 2/3 high nibble, plus qh bits 2k..2k+1 as bits 4..5; q ≤ 63, so maddubs cannot saturate
+    const __m128i m4 = _mm_set1_epi8(0x0F), m3 = _mm_set1_epi8(3);
+    float sum = 0.0f;
+    for (int b = 0; b < nb; b++) {
+        const uint8_t *p = row + b * 210;
+        const int8_t *sc = (const int8_t *)(p + 192);
+        float dd = FP16(rd_u16(p + 208)) * y[b].d;
+        __m128i sumi = _mm_setzero_si128();
+        for (int half = 0; half < 2; half++) {
+            const uint8_t *ql = p + half * 64, *qh = p + 128 + half * 32;
+            const int8_t *s = sc + half * 8, *q8 = y[b].qs + half * 128;
+            for (int part = 0; part < 2; part++) {
+                __m128i a0 = _mm_loadu_si128((const __m128i *)(ql + 16 * part));
+                __m128i a1 = _mm_loadu_si128((const __m128i *)(ql + 32 + 16 * part));
+                __m128i hh = _mm_loadu_si128((const __m128i *)(qh + 16 * part));
+                __m128i q[4];
+                q[0] = _mm_or_si128(_mm_and_si128(a0, m4), _mm_slli_epi16(_mm_and_si128(hh, m3), 4));
+                q[1] = _mm_or_si128(_mm_and_si128(a1, m4), _mm_slli_epi16(_mm_and_si128(_mm_srli_epi16(hh, 2), m3), 4));
+                q[2] = _mm_or_si128(_mm_and_si128(_mm_srli_epi16(a0, 4), m4), _mm_slli_epi16(_mm_and_si128(_mm_srli_epi16(hh, 4), m3), 4));
+                q[3] = _mm_or_si128(_mm_and_si128(_mm_srli_epi16(a1, 4), m4), _mm_slli_epi16(_mm_and_si128(_mm_srli_epi16(hh, 6), m3), 4));
+                for (int k = 0; k < 4; k++) {
+                    __m128i dt = _mm_maddubs_epi16(q[k], _mm_loadu_si128((const __m128i *)(q8 + 32 * k + 16 * part)));
+                    sumi = _mm_add_epi32(sumi, _mm_madd_epi16(dt, _mm_set1_epi16(s[2 * k + part])));
+                }
+            }
+        }
+        // the -32 offset: Σ_g sc_g·Σy_g
+        __m128i corr = _mm_add_epi32(
+            _mm_madd_epi16(_mm_cvtepi8_epi16(_mm_loadl_epi64((const __m128i *)sc)),
+                           _mm_loadu_si128((const __m128i *)y[b].bsums)),
+            _mm_madd_epi16(_mm_cvtepi8_epi16(_mm_loadl_epi64((const __m128i *)(sc + 8))),
+                           _mm_loadu_si128((const __m128i *)(y[b].bsums + 8))));
+        sum += dd * (float)(hsum_i32_128(sumi) - 32 * hsum_i32_128(corr));
+    }
+    return sum;
 #else
     float sum = 0.0f;
     for (int b = 0; b < nb; b++) {
@@ -1630,6 +1759,20 @@ static float dot_f32v(const float *a, const float *b, int n) {
     float s = hsum_ps(_mm256_add_ps(s0, s1));
     for (; i < n; i++) s += a[i] * b[i];
     return s;
+#elif defined(FG_AVX1)
+    __m256 s0 = _mm256_setzero_ps(), s1 = _mm256_setzero_ps();
+    int i = 0;
+    for (; i + 16 <= n; i += 16) {
+        s0 = _mm256_add_ps(s0, _mm256_mul_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i)));
+        s1 = _mm256_add_ps(s1, _mm256_mul_ps(_mm256_loadu_ps(a + i + 8), _mm256_loadu_ps(b + i + 8)));
+    }
+    if (i + 8 <= n) {
+        s0 = _mm256_add_ps(s0, _mm256_mul_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i)));
+        i += 8;
+    }
+    float s = hsum256_f(_mm256_add_ps(s0, s1));
+    for (; i < n; i++) s += a[i] * b[i];
+    return s;
 #else
     float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
     int i = 0;
@@ -1651,6 +1794,16 @@ static float dot_f16_row(const uint8_t *row, const float *x, int n) {
         acc = _mm256_fmadd_ps(w, _mm256_loadu_ps(x + i), acc);
     }
     float s = hsum_ps(acc);
+    for (; i < n; i++) s += FP16(rd_u16(row + i * 2)) * x[i];
+    return s;
+#elif defined(FG_AVX1)
+    __m256 acc = _mm256_setzero_ps();
+    int i = 0;
+    for (; i + 8 <= n; i += 8) {
+        __m256 w = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(row + i * 2)));
+        acc = _mm256_add_ps(acc, _mm256_mul_ps(w, _mm256_loadu_ps(x + i)));
+    }
+    float s = hsum256_f(acc);
     for (; i < n; i++) s += FP16(rd_u16(row + i * 2)) * x[i];
     return s;
 #else
@@ -2362,6 +2515,50 @@ static void dot_q4Kx8(const q4kx8_t *B, const q8k_blk_t *y, const int32_t *bsp, 
         macc = _mm256_fmadd_ps(_mm256_mul_ps(dm, yd), _mm256_cvtepi32_ps(mi), macc);
     }
     _mm256_storeu_ps(out, _mm256_sub_ps(acc, macc));
+#elif defined(FG_AVX1)
+    // 128 bits = 4 rows, so rows 0-3 and 4-7 run side by side. The maddubs results are summed in
+    // 16 bits over the 8 steps of a sub-block (|sum| ≤ 8·2·15·127 = 30480) and widened once, by a
+    // madd with the row's scale in both words of its pair
+    const __m128i m4 = _mm_set1_epi8(0x0F), z = _mm_setzero_si128();
+    __m256 acc = _mm256_setzero_ps();
+    for (int b = 0; b < nb; b++, B++) {
+        for (int c = 0; c < (int)sizeof(q4kx8_t); c += 64) __builtin_prefetch((const uint8_t *)B + PF_DIST + c, 0, 3);
+        const int8_t *q8 = y[b].qs;
+        __m128i s0 = z, s1 = z;                       // int32 sums, rows 0-3 / 4-7
+        for (int j = 0; j < 4; j++) {
+            __m128i l0 = z, l1 = z, h0 = z, h1 = z;   // int16: sub-block 2j (low) / 2j+1 (high)
+            for (int s = 0; s < 8; s++) {
+                const __m128i *v = (const __m128i *)B->qs[j][s];
+                __m128i v0 = _mm_loadu_si128(v), v1 = _mm_loadu_si128(v + 1);
+                __m128i a0 = bcast4(q8 + 64 * j + 4 * s), a1 = bcast4(q8 + 64 * j + 32 + 4 * s);
+                l0 = _mm_add_epi16(l0, _mm_maddubs_epi16(_mm_and_si128(v0, m4), a0));
+                l1 = _mm_add_epi16(l1, _mm_maddubs_epi16(_mm_and_si128(v1, m4), a0));
+                h0 = _mm_add_epi16(h0, _mm_maddubs_epi16(_mm_and_si128(_mm_srli_epi16(v0, 4), m4), a1));
+                h1 = _mm_add_epi16(h1, _mm_maddubs_epi16(_mm_and_si128(_mm_srli_epi16(v1, 4), m4), a1));
+            }
+            __m128i scl = _mm_cvtepu8_epi16(_mm_loadl_epi64((const __m128i *)B->sc[2 * j]));
+            __m128i sch = _mm_cvtepu8_epi16(_mm_loadl_epi64((const __m128i *)B->sc[2 * j + 1]));
+            s0 = _mm_add_epi32(s0, _mm_add_epi32(_mm_madd_epi16(l0, _mm_unpacklo_epi16(scl, scl)),
+                                                 _mm_madd_epi16(h0, _mm_unpacklo_epi16(sch, sch))));
+            s1 = _mm_add_epi32(s1, _mm_add_epi32(_mm_madd_epi16(l1, _mm_unpackhi_epi16(scl, scl)),
+                                                 _mm_madd_epi16(h1, _mm_unpackhi_epi16(sch, sch))));
+        }
+        __m128i m0 = z, m1 = z;
+        for (int p = 0; p < 4; p++) {
+            __m128i bs = _mm_set1_epi32(bsp[4 * b + p]);
+            m0 = _mm_add_epi32(m0, _mm_madd_epi16(_mm_cvtepu8_epi16(_mm_loadl_epi64((const __m128i *)B->mn[p][0])), bs));
+            m1 = _mm_add_epi32(m1, _mm_madd_epi16(_mm_cvtepu8_epi16(_mm_loadl_epi64((const __m128i *)B->mn[p][4])), bs));
+        }
+        __m256 yd = _mm256_set1_ps(y[b].d);
+        __m256 d  = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)B->d));
+        __m256 dm = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)B->dmin));
+        __m256 fs = _mm256_cvtepi32_ps(_mm256_insertf128_si256(_mm256_castsi128_si256(s0), s1, 1));
+        __m256 fm = _mm256_cvtepi32_ps(_mm256_insertf128_si256(_mm256_castsi128_si256(m0), m1, 1));
+        // per row exactly the plain-C expression: acc += d·yd·sumi - dmin·yd·mi
+        acc = _mm256_add_ps(acc, _mm256_sub_ps(_mm256_mul_ps(_mm256_mul_ps(d, yd), fs),
+                                               _mm256_mul_ps(_mm256_mul_ps(dm, yd), fm)));
+    }
+    _mm256_storeu_ps(out, acc);
 #else
     float acc[8] = {0};
     for (int b = 0; b < nb; b++, B++)
@@ -2454,6 +2651,32 @@ static void dot_q40x8(const q40x8_t *B, const q8_blk_t *y, int nb, float *out) {
         __m256 d = _mm256_loadu_ps(df);
 #endif
         acc = _mm256_fmadd_ps(_mm256_mul_ps(d, _mm256_set1_ps(y[b].d)), _mm256_cvtepi32_ps(isum), acc);
+    }
+    _mm256_storeu_ps(out, acc);
+#elif defined(FG_AVX1)
+    // rows 0-3 / 4-7 in two 128-bit halves, maddubs sums kept in 16 bits (≤ 4·2·2·15·127 = 30480)
+    const __m128i m4 = _mm_set1_epi8(0x0F), one16 = _mm_set1_epi16(1), z = _mm_setzero_si128();
+    __m256 acc = _mm256_setzero_ps();
+    for (int b = 0; b < nb; b++, B++) {
+        __builtin_prefetch((const uint8_t *)B + PF_DIST, 0, 3);
+        __builtin_prefetch((const uint8_t *)B + PF_DIST + 64, 0, 3);
+        __builtin_prefetch((const uint8_t *)B + PF_DIST + 128, 0, 3);
+        __m128i t0 = z, t1 = z;
+        for (int s = 0; s < 4; s++) {
+            const __m128i *v = (const __m128i *)B->qs[s];
+            __m128i v0 = _mm_loadu_si128(v), v1 = _mm_loadu_si128(v + 1);
+            __m128i a0 = bcast4(y[b].qs + 4 * s), a1 = bcast4(y[b].qs + 16 + 4 * s);
+            t0 = _mm_add_epi16(t0, _mm_add_epi16(_mm_maddubs_epi16(_mm_and_si128(v0, m4), a0),
+                                                 _mm_maddubs_epi16(_mm_and_si128(_mm_srli_epi16(v0, 4), m4), a1)));
+            t1 = _mm_add_epi16(t1, _mm_add_epi16(_mm_maddubs_epi16(_mm_and_si128(v1, m4), a0),
+                                                 _mm_maddubs_epi16(_mm_and_si128(_mm_srli_epi16(v1, 4), m4), a1)));
+        }
+        __m128i corr = _mm_set1_epi32(8 * (y[b].s16[0] + y[b].s16[1]));
+        __m128i i0 = _mm_sub_epi32(_mm_madd_epi16(t0, one16), corr);
+        __m128i i1 = _mm_sub_epi32(_mm_madd_epi16(t1, one16), corr);
+        __m256 d = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)B->d));
+        __m256 fi = _mm256_cvtepi32_ps(_mm256_insertf128_si256(_mm256_castsi128_si256(i0), i1, 1));
+        acc = _mm256_add_ps(acc, _mm256_mul_ps(_mm256_mul_ps(d, _mm256_set1_ps(y[b].d)), fi));
     }
     _mm256_storeu_ps(out, acc);
 #else
