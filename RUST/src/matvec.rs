@@ -4,9 +4,8 @@
 use crate::gguf::Tensor;
 use crate::quant::*;
 use crate::repack::{self, Repacked};
-use rayon::prelude::*;
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// how x must be prepared for a weight type
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -154,74 +153,113 @@ fn prefetch_row(p: &[u8]) {
     }
 }
 
-fn chunk_rows(rows: usize) -> usize {
-    let nt = rayon::current_num_threads().max(1);
-    (rows / (nt * 8)).clamp(4, 256)
+/// rows per unit of work: about 8 units per thread, a multiple of 8 (the repacked row groups)
+fn unit_rows(rows: usize) -> usize {
+    let nt = crate::pool::threads().max(rayon::current_num_threads()).max(1);
+    (rows / (nt * 8)).clamp(16, 256).next_multiple_of(8)
 }
 
 /// out = W · x  (rows of W in parallel)
 pub fn matvec(t: &Tensor, x: &[f32], out: &mut [f32]) -> Result<(), String> {
-    let cols = t.cols();
-    let rows = t.rows();
+    matvec_multi(x, &mut [(t, out)])
+}
+
+/// out_i = W_i · x for matrices that read the same x (Q/K/V, FFN gate/up), in one parallel loop:
+/// x is quantized once, the threads start once instead of once per matrix, and the small
+/// matrices (K/V) share the threads with the big one. Every row goes through the same kernel
+/// as on its own, so the results are the same.
+pub fn matvec_multi(x: &[f32], mats: &mut [(&Tensor, &mut [f32])]) -> Result<(), String> {
+    struct Part<'a> {
+        t: &'a Tensor,
+        out: crate::pool::SyncPtr<f32>,
+        rows: usize,
+        unit: usize,  // rows per unit
+        first: usize, // index of this matrix's first unit
+    }
+    let cols = mats.first().map(|m| m.0.cols()).unwrap_or(0);
     let x = &x[..cols];
-    let out = &mut out[..rows];
-    // weights in VRAM are multiplied there — any failure turns the GPU off and continues on the CPU
-    if let Some(m) = &t.gpu {
-        if crate::gpu::ready() {
-            match crate::gpu::matvec(m, t.typ, x, out) {
-                Ok(()) => return Ok(()),
-                Err(e) => {
-                    eprintln!("[gpu] matvec failed on {}: {e} - falling back to CPU", t.name);
-                    crate::gpu::disable();
+    let mut parts: Vec<Part> = Vec::with_capacity(mats.len());
+    let mut a = QAct::default();
+    let mut q4k = false;
+    let mut n_units = 0;
+    for (t, out) in mats.iter_mut() {
+        let rows = t.rows();
+        let out = &mut out[..rows];
+        if t.cols() != cols {
+            return Err(format!("matvec: {} has {} columns, not {cols}", t.name, t.cols()));
+        }
+        // weights in VRAM are multiplied there — any failure turns the GPU off and continues on the CPU
+        if let Some(m) = &t.gpu {
+            if crate::gpu::ready() {
+                match crate::gpu::matvec(m, t.typ, x, out) {
+                    Ok(()) => continue,
+                    Err(e) => {
+                        eprintln!("[gpu] matvec failed on {}: {e} - falling back to CPU", t.name);
+                        crate::gpu::disable();
+                    }
                 }
             }
         }
+        match &t.rp {
+            Some(Repacked::Q4K(_)) => {
+                a.add(Act::Q8K, x);
+                q4k = true;
+            }
+            Some(Repacked::Q40(_)) => a.add(Act::Q8, x),
+            None => a.add(act_kind(t.typ, cols), x),
+        }
+        let unit = unit_rows(rows);
+        parts.push(Part { t, out: crate::pool::SyncPtr::new(out), rows, unit, first: n_units });
+        n_units += rows.div_ceil(unit);
     }
-    if let Some(rp) = &t.rp {
-        matvec_rp(rp, cols, x, out);
+    if parts.is_empty() {
         return Ok(());
     }
-    let stride = row_stride(t.typ, cols as u64) as usize;
-    let kind = act_kind(t.typ, cols);
-    let a = QAct::new(kind, x);
-    let fail = AtomicBool::new(false);
-    let ch = chunk_rows(rows);
-    out.par_chunks_mut(ch).enumerate().for_each(|(ci, o)| {
-        for (i, v) in o.iter_mut().enumerate() {
-            let r = ci * ch + i;
-            let rb = &t.data[r * stride..(r + 1) * stride];
-            prefetch_row(rb);
-            match dot_row(t.typ, kind, rb, &a, x) {
-                Some(s) => *v = s,
-                None => fail.store(true, Ordering::Relaxed),
+    let bsp = if q4k { repack::q4kx8_bsums(&a.q8k, cols / 256) } else { Vec::new() };
+    let fail = AtomicUsize::new(0); // 1 + index of a matrix with no kernel for its type
+    let job = |u: usize| {
+        let pi = parts.iter().rposition(|p| p.first <= u).unwrap();
+        let p = &parts[pi];
+        let r0 = (u - p.first) * p.unit;
+        let nr = p.unit.min(p.rows - r0);
+        // SAFETY: rows r0..r0+nr of this matrix belong to unit u alone
+        let o = unsafe { p.out.part(r0, nr) };
+        match &p.t.rp {
+            Some(Repacked::Q4K(v)) => {
+                let nb = cols / 256;
+                for (gi, og) in o.chunks_exact_mut(8).enumerate() {
+                    let g = r0 / 8 + gi;
+                    repack::dot_q4kx8(&v[g * nb..(g + 1) * nb], &a.q8k, &bsp, og);
+                }
+            }
+            Some(Repacked::Q40(v)) => {
+                let nb = cols / 32;
+                for (gi, og) in o.chunks_exact_mut(8).enumerate() {
+                    let g = r0 / 8 + gi;
+                    repack::dot_q40x8(&v[g * nb..(g + 1) * nb], &a.q8, og);
+                }
+            }
+            None => {
+                let (t, kind) = (p.t, act_kind(p.t.typ, cols));
+                let stride = row_stride(t.typ, cols as u64) as usize;
+                for (i, v) in o.iter_mut().enumerate() {
+                    let r = r0 + i;
+                    let rb = &t.data[r * stride..(r + 1) * stride];
+                    prefetch_row(rb);
+                    match dot_row(t.typ, kind, rb, &a, x) {
+                        Some(s) => *v = s,
+                        None => fail.store(pi + 1, Ordering::Relaxed),
+                    }
+                }
             }
         }
-    });
-    if fail.load(Ordering::Relaxed) {
-        return Err(format!("matvec: unsupported type {} in {}", type_name(t.typ), t.name));
-    }
-    Ok(())
-}
-
-/// y = W·x for a repacked tensor: 8 rows per kernel call
-fn matvec_rp(rp: &Repacked, cols: usize, x: &[f32], out: &mut [f32]) {
-    match rp {
-        Repacked::Q4K(v) => {
-            let nb = cols / 256;
-            let a = QAct::new(Act::Q8K, x);
-            let bsp = repack::q4kx8_bsums(&a.q8k, nb);
-            out.par_chunks_mut(8)
-                .with_min_len(4)
-                .enumerate()
-                .for_each(|(g, o)| repack::dot_q4kx8(&v[g * nb..(g + 1) * nb], &a.q8k, &bsp, o));
-        }
-        Repacked::Q40(v) => {
-            let nb = cols / 32;
-            let a = QAct::new(Act::Q8, x);
-            out.par_chunks_mut(8)
-                .with_min_len(4)
-                .enumerate()
-                .for_each(|(g, o)| repack::dot_q40x8(&v[g * nb..(g + 1) * nb], &a.q8, o));
+    };
+    crate::pool::for_each(n_units, job);
+    match fail.load(Ordering::Relaxed) {
+        0 => Ok(()),
+        i => {
+            let t = parts[i - 1].t;
+            Err(format!("matvec: unsupported type {} in {}", type_name(t.typ), t.name))
         }
     }
 }

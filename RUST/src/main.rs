@@ -17,6 +17,7 @@ mod gguf;
 mod gpu;
 mod json;
 mod matvec;
+mod pool;
 mod model;
 mod ops;
 mod quant;

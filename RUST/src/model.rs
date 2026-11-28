@@ -4,7 +4,7 @@
 use crate::batch;
 use crate::gguf::{Gguf, KvVal, Tensor};
 use crate::gpu;
-use crate::matvec::{act_kind, axpy, dot_f32, dot_row, matvec, QAct};
+use crate::matvec::{act_kind, axpy, dot_f32, dot_row, matvec, matvec_multi, QAct};
 use crate::ops::{self, kvq};
 use crate::quant::*;
 use crate::repack;
@@ -686,9 +686,22 @@ impl Model {
             self.cur.copy_from_slice(&self.x);
             ops::rmsnorm_w(&mut self.cur, &l.attn_norm, eps);
 
+            // Q, K and V together when this layer owns its cache entries (one parallel loop)
+            let own_kv = il < self.n_kv_from_start;
+            {
+                let kv_dim = l.kv_dim;
+                let mut mats: Vec<(&Tensor, &mut [f32])> = vec![(&tensors[l.wq], &mut self.q[..q_dim])];
+                if own_kv {
+                    mats.push((&tensors[l.wk.unwrap()], &mut self.k[..kv_dim]));
+                    if let Some(wv) = l.wv {
+                        mats.push((&tensors[wv], &mut self.v[..kv_dim]));
+                    }
+                }
+                matvec_multi(&self.cur, &mut mats)?;
+            }
+
             // Q → bias → per-head norm → RoPE
             let q = &mut self.q[..q_dim];
-            matvec(&tensors[l.wq], &self.cur, q)?;
             if let Some(b) = &l.bq {
                 q.iter_mut().zip(b).for_each(|(v, b)| *v += b);
             }
@@ -698,17 +711,15 @@ impl Model {
             ops::apply_rope(q, pos, hd, n_rot, base, fscale, ff, self.rope_neox);
 
             // K/V for layers that own their cache entries
-            if il < self.n_kv_from_start {
+            if own_kv {
                 let kv_dim = l.kv_dim;
                 let k = &mut self.k[..kv_dim];
                 let v = &mut self.v[..kv_dim];
-                matvec(&tensors[l.wk.unwrap()], &self.cur, k)?;
                 if let Some(b) = &l.bk {
                     k.iter_mut().zip(b).for_each(|(x, b)| *x += b);
                 }
                 match l.wv {
-                    Some(wv) => {
-                        matvec(&tensors[wv], &self.cur, v)?;
+                    Some(_) => {
                         if let Some(b) = &l.bv {
                             v.iter_mut().zip(b).for_each(|(x, b)| *x += b);
                         }
@@ -775,7 +786,9 @@ impl Model {
             let out = &mut self.attn_out[..q_dim];
             let job = |h: usize, oh: &mut [f32]| at.head(h, &q[h * hd..(h + 1) * hd], oh, start, pos);
             if np * n_head >= 2048 {
-                out.par_chunks_mut(hd).enumerate().for_each(|(h, oh)| job(h, oh));
+                let op = crate::pool::SyncPtr::new(out);
+                // SAFETY: head h writes only its own hd outputs
+                crate::pool::for_each(n_head, |h| job(h, unsafe { op.part(h * hd, hd) }));
             } else {
                 out.chunks_mut(hd).enumerate().for_each(|(h, oh)| job(h, oh));
             }
@@ -809,8 +822,7 @@ impl Model {
             } else {
                 let ffd = l.ff_dim;
                 let (gate, up) = (&mut self.gate[..ffd], &mut self.up[..ffd]);
-                matvec(&tensors[l.ffn_gate.unwrap()], &self.f, gate)?;
-                matvec(&tensors[l.ffn_up.unwrap()], &self.f, up)?;
+                matvec_multi(&self.f, &mut [(&tensors[l.ffn_gate.unwrap()], &mut *gate), (&tensors[l.ffn_up.unwrap()], &mut *up)])?;
                 if self.act_gelu {
                     gate.iter_mut().zip(up.iter()).for_each(|(g, u)| *g = ops::gelu(*g) * u);
                 } else {
@@ -853,6 +865,7 @@ impl Model {
     /// Batches of FG_BATCH tokens go through each layer together. Gemma 3n/4 per-layer inputs go
     /// token by token, and so does everything with FASTGGUF_BATCH=0 (same results, slower)
     pub fn forward_batch(&mut self, tokens: &[i32], pos0: usize) -> Result<(), String> {
+        crate::pool::nap(); // the batch runs on rayon's threads
         let off = std::env::var("FASTGGUF_BATCH").map(|v| v == "0" || v == "off").unwrap_or(false);
         if tokens.len() == 1 || off || self.n_ple > 0 {
             for (i, &t) in tokens.iter().enumerate() {
@@ -885,6 +898,7 @@ impl Model {
     /// logits after every one of them in vlogits (row b = the prediction for position pos0+b+1).
     /// The cache gets all of them; entries of rejected drafts are simply overwritten later
     pub fn forward_verify(&mut self, tokens: &[i32], pos0: usize) -> Result<(), String> {
+        crate::pool::nap(); // the batch runs on rayon's threads
         let (nb, nv) = (tokens.len(), self.n_vocab);
         assert!(nb >= 1 && nb <= FG_BATCH);
         if self.vlogits.len() < nb * nv {
@@ -1314,7 +1328,10 @@ fn moe_ffn(
     let fail = AtomicBool::new(false);
     let ch = 16;
     // gate/up: the same input for every expert — the rows of all selected experts in one loop
-    h[..k * ff].par_chunks_mut(ch).enumerate().for_each(|(ci, o)| {
+    let hp = crate::pool::SyncPtr::new(&mut h[..k * ff]);
+    crate::pool::for_each((k * ff).div_ceil(ch), |ci| {
+        // SAFETY: chunk ci writes only its own rows of h
+        let o = unsafe { hp.part(ci * ch, ch.min(k * ff - ci * ch)) };
         for (i, v) in o.iter_mut().enumerate() {
             let r = ci * ch + i;
             let row = sel[r / ff] * ff + r % ff;
@@ -1332,7 +1349,10 @@ fn moe_ffn(
     let qd = act_kind(td.typ, ff);
     let h: &[f32] = h;
     let acts: Vec<QAct> = (0..k).map(|j| QAct::new(qd, &h[j * ff..(j + 1) * ff])).collect();
-    out[..n_embd].par_chunks_mut(ch).enumerate().for_each(|(ci, o)| {
+    let op = crate::pool::SyncPtr::new(&mut out[..n_embd]);
+    crate::pool::for_each(n_embd.div_ceil(ch), |ci| {
+        // SAFETY: chunk ci writes only its own outputs
+        let o = unsafe { op.part(ci * ch, ch.min(n_embd - ci * ch)) };
         for (i, v) in o.iter_mut().enumerate() {
             let oi = ci * ch + i;
             let mut s = 0.0f32;
