@@ -4940,6 +4940,75 @@ static int model_load(model_t *m, gguf_t *g, int n_ctx) {
     return 0;
 }
 
+// ---- unloading (so a program can switch models without restarting) ----
+// Order: model_free, tok_free, gguf_close. The scratch buffers shared by all models
+// (matvec_init_scratch, the GEMM buffers) stay: they only grow and fit any later model.
+
+// memory from alloc_weights
+MAYBE_UNUSED static void free_weights(void *p) {
+#ifdef _WIN32
+    _aligned_free(p);
+#else
+    free(p);
+#endif
+}
+
+// frees what model_load and the forward passes allocated for m (tensor_t pointers point into the
+// gguf_t and are not owned). Works on a partly loaded model too: model_load zeroes m first.
+MAYBE_UNUSED static void model_free(model_t *m) {
+    if (!m) return;
+    for (int i = 0; i < MAX_LAYERS; i++) {
+        layer_t *L = &m->layers[i];
+        void *lb[] = { L->attn_norm, L->q_norm, L->k_norm, L->attn_post_norm, L->bq, L->bk, L->bv,
+                       L->ffn_norm, L->ffn_post_norm, L->ple_post_norm,
+                       m->cache_k[i], m->cache_v[i], m->cache_kq[i], m->cache_vq[i] };
+        for (size_t j = 0; j < sizeof(lb) / sizeof(lb[0]); j++) free(lb[j]);
+    }
+    void *bufs[] = {
+        m->output_norm, m->ple_proj_norm, m->rope_freqs, m->dbg_q, m->dbg_o, m->dbg_scores,
+        m->seq_ids, m->vlogits,
+        m->x, m->cur, m->q, m->k, m->v, m->attn_out, m->ao, m->f, m->gate, m->up, m->ffn_out, m->scores,
+        m->ple_in, m->ple_t, m->ple_t2, m->logits,
+        m->moe_probs, m->moe_w, m->moe_h, m->moe_sel, m->moe_xq, m->moe_xk, m->cand,
+        m->bx, m->bcur, m->bq, m->bk, m->bv, m->batt, m->bao, m->bf, m->bgate, m->bup, m->bffn,
+        m->bscores, m->ascores,
+    };
+    for (size_t i = 0; i < sizeof(bufs) / sizeof(bufs[0]); i++) free(bufs[i]);
+    memset(m, 0, sizeof(*m));
+}
+
+// the tokenizer's own memory (its token strings belong to the gguf_t)
+MAYBE_UNUSED static void tok_free(tok_t *t) {
+    free(t->map);
+    memset(t, 0, sizeof(*t));
+}
+
+// closes a file that gguf_open opened successfully: repacked weights, GPU copies, metadata, mapping
+MAYBE_UNUSED static void gguf_close(gguf_t *g) {
+    for (size_t i = 0; g->tensors && i < g->n_tensors; i++) {
+        tensor_t *t = &g->tensors[i];
+        if (t->rp) free_weights((void *)t->rp);
+        if (t->gpu) {
+            cl.ReleaseMemObject((cl_mem)t->gpu);
+            g_gpu.used -= t->nbytes;
+            g_gpu.n_offloaded--;
+        }
+    }
+    for (size_t i = 0; g->kvs && i < g->n_kvs; i++) {
+        kv_t *kv = &g->kvs[i];
+        free(kv->str);
+        free(kv->iarr);
+        if (kv->sarr) {
+            for (size_t j = 0; j < kv->sarr_n; j++) free(kv->sarr[j]);
+            free(kv->sarr);
+        }
+    }
+    free(g->kvs);
+    free(g->tensors);
+    mmap_close(&g->map);
+    memset(g, 0, sizeof(*g));
+}
+
 // read an embedding row + multiply by sqrt(dim)
 static int read_embedding(tensor_t *t, int row, float *out, int n, float scale) {
     uint64_t stride = row_stride(t->type, t->ne[0]);
