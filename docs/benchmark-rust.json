@@ -195,6 +195,171 @@
           }
         ]
       }
+    },
+    {
+      "model": "qwen2.5-0.5b-instruct-q6_k.gguf",
+      "date": "2026-11-29",
+      "engines": {
+        "C": "fastgguf.c from branch rust-port @ d703a7f (plus uncommitted model-unload functions, not called), gcc 16.2 (w64devkit) -O3 -march=native -fopenmp",
+        "Rust": "fastgguf-rs, cargo build --release, branch rust-port @ d703a7f"
+      },
+      "note": "from Qwen/Qwen2.5-0.5B-Instruct-GGUF; tensor types: Q6_K 24 (ffn_down), Q8_0 146, F32 121. Prompt 305 tokens. The C and Rust replies part after ~13 tokens at --temp 0.",
+      "file_gb": 0.65,
+      "gpu": "off",
+      "spec": "default (up to 7)",
+      "generated_tokens": 64,
+      "best": {
+        "C": {
+          "prompt_tok_s": 351.53,
+          "gen_tok_s": 39.76
+        },
+        "Rust": {
+          "prompt_tok_s": 246.36,
+          "gen_tok_s": 57.5
+        }
+      },
+      "runs": {
+        "C": [
+          {
+            "prompt_tok_s": 196.73,
+            "gen_tok_s": 39.76,
+            "spec": "10/17 guesses kept, 1.19 tok/step"
+          },
+          {
+            "prompt_tok_s": 332.86,
+            "gen_tok_s": 38.2,
+            "spec": "10/17 guesses kept, 1.19 tok/step"
+          },
+          {
+            "prompt_tok_s": 351.53,
+            "gen_tok_s": 38.56,
+            "spec": "9/14 guesses kept, 1.16 tok/step"
+          }
+        ],
+        "Rust": [
+          {
+            "prompt_tok_s": 246.18,
+            "gen_tok_s": 53.2,
+            "spec": "16/35 guesses kept, 1.33 tok/step"
+          },
+          {
+            "prompt_tok_s": 231.15,
+            "gen_tok_s": 56.13,
+            "spec": "16/37 guesses kept, 1.33 tok/step"
+          },
+          {
+            "prompt_tok_s": 246.36,
+            "gen_tok_s": 57.5,
+            "spec": "15/34 guesses kept, 1.31 tok/step"
+          }
+        ]
+      }
+    },
+    {
+      "model": "qwen2.5-0.5b-instruct-q6_k.gguf",
+      "date": "2026-11-29",
+      "engines": {
+        "C": "fastgguf.c from branch rust-port @ d703a7f (plus uncommitted model-unload functions, not called), gcc 16.2 (w64devkit) -O3 -march=native -fopenmp",
+        "Rust": "fastgguf-rs, cargo build --release, branch rust-port @ d703a7f"
+      },
+      "note": "from Qwen/Qwen2.5-0.5B-Instruct-GGUF; tensor types: Q6_K 24 (ffn_down), Q8_0 146, F32 121. Prompt 305 tokens. The C and Rust replies part after ~13 tokens at --temp 0.",
+      "file_gb": 0.65,
+      "gpu": "off",
+      "spec": "off (FASTGGUF_SPEC=0)",
+      "generated_tokens": 64,
+      "best": {
+        "C": {
+          "prompt_tok_s": 373.25,
+          "gen_tok_s": 38.37
+        },
+        "Rust": {
+          "prompt_tok_s": 257.86,
+          "gen_tok_s": 47.28
+        }
+      },
+      "runs": {
+        "C": [
+          {
+            "prompt_tok_s": 363.55,
+            "gen_tok_s": 38.1
+          },
+          {
+            "prompt_tok_s": 346.44,
+            "gen_tok_s": 38.37
+          },
+          {
+            "prompt_tok_s": 373.25,
+            "gen_tok_s": 37.51
+          }
+        ],
+        "Rust": [
+          {
+            "prompt_tok_s": 254.03,
+            "gen_tok_s": 44.17
+          },
+          {
+            "prompt_tok_s": 257.86,
+            "gen_tok_s": 47.28
+          },
+          {
+            "prompt_tok_s": 232.59,
+            "gen_tok_s": 45.68
+          }
+        ]
+      }
+    },
+    {
+      "model": "qwen2.5-0.5b-instruct-q6_k.gguf",
+      "date": "2026-11-29",
+      "engines": {
+        "C": "fastgguf.c from branch rust-port @ d703a7f (plus uncommitted model-unload functions, not called), gcc 16.2 (w64devkit) -O3 -march=native -fopenmp",
+        "Rust": "fastgguf-rs, cargo build --release, branch rust-port @ d703a7f"
+      },
+      "note": "from Qwen/Qwen2.5-0.5B-Instruct-GGUF; tensor types: Q6_K 24 (ffn_down), Q8_0 146, F32 121. Prompt 305 tokens. The C and Rust replies part after ~13 tokens at --temp 0.",
+      "file_gb": 0.65,
+      "gpu": "auto",
+      "spec": "default (off on the GPU)",
+      "generated_tokens": 64,
+      "best": {
+        "C": {
+          "prompt_tok_s": 19.43,
+          "gen_tok_s": 13.73
+        },
+        "Rust": {
+          "prompt_tok_s": 18.99,
+          "gen_tok_s": 14.58
+        }
+      },
+      "runs": {
+        "C": [
+          {
+            "prompt_tok_s": 19.18,
+            "gen_tok_s": 13.4
+          },
+          {
+            "prompt_tok_s": 19.43,
+            "gen_tok_s": 13.73
+          },
+          {
+            "prompt_tok_s": 19.4,
+            "gen_tok_s": 4.62
+          }
+        ],
+        "Rust": [
+          {
+            "prompt_tok_s": 18.99,
+            "gen_tok_s": 14.53
+          },
+          {
+            "prompt_tok_s": 18.9,
+            "gen_tok_s": 14.58
+          },
+          {
+            "prompt_tok_s": 15.33,
+            "gen_tok_s": 13.93
+          }
+        ]
+      }
     }
   ]
 }

@@ -74,14 +74,14 @@ a list of text parts), and a streamed reply never splits a UTF-8 character acros
 
 ## Benchmark
 
-C (v0.10.0 release) and Rust on the same laptop and the same GGUF files, measured 2026-10-30:
+C and Rust on the same laptop and the same GGUF files:
 
 - **CPU:** Intel Core i5-1135G7 — 4 cores / 8 threads, AVX-512 VNNI kernels
 - **RAM:** 16 GB DDR4-3200
 - **GPU:** NVIDIA GeForce MX450, 2 GB
 - **OS:** Windows 11
 
-`fastgguf chat model.gguf 2048 --temp 0 --max-tokens 64` with a ~290-token prompt, 8 threads.
+`fastgguf chat model.gguf 2048 --temp 0 --max-tokens 64` with a ~290–305-token prompt, 8 threads.
 C and Rust took turns, 3 runs each, best run kept. Tokens per second, faster one in bold.
 Raw data, every run: [`docs/benchmark-rust.json`](../docs/benchmark-rust.json).
 
@@ -91,15 +91,31 @@ Raw data, every run: [`docs/benchmark-rust.json`](../docs/benchmark-rust.json).
 | Llama 3.2 1B Instruct | Q4_K_M | 0.81 GB | GPU (MX450) | 6.5 / **6.9** | **5.4** / 5.3 |
 | Gemma 3 1B it | Q2_K | 0.69 GB | CPU | **57.7** / 55.0 | **22.0** / 21.3 |
 | Gemma 3 1B it | Q2_K | 0.69 GB | GPU (MX450) | 12.8 / **13.7** | 7.6 / **7.7** |
+| Qwen2.5 0.5B Instruct | Q6_K\* | 0.65 GB | CPU | **352** / 246 | 39.8 / **57.5** |
+| Qwen2.5 0.5B Instruct | Q6_K\* | 0.65 GB | CPU, `FASTGGUF_SPEC=0` | **373** / 258 | 38.4 / **47.3** |
+| Qwen2.5 0.5B Instruct | Q6_K\* | 0.65 GB | GPU (MX450) | **19.4** / 19.0 | 13.7 / **14.6** |
+
+Llama and Gemma: measured 2026-10-30, C v0.10.0 release. Qwen: measured 2026-11-29, C and Rust
+both built from this branch at `d703a7f`.
+
+\* `qwen2.5-0.5b-instruct-q6_k.gguf` from Qwen's own repo: only the 24 `ffn_down` tensors are
+Q6_K. The other 146 weight tensors are Q8_0, because Qwen's width of 896 is not a multiple of
+the 256-value Q6_K block. This row mostly measures Q8_0.
 
 What the numbers say:
 
 - **Q2_K / Q3_K (Gemma 3 1B):** Rust and C are even; the gaps are smaller than the run-to-run noise
   (prompt varied 40–58 tok/s between runs).
+- **Q8_0 / Q6_K (Qwen2.5 0.5B): Rust generates faster, C reads the prompt faster.** In generation
+  Rust is about 23 % faster with token guessing off (44–47 vs 37.5–38.4 tok/s in every run), and about
+  44 % faster with it on: its guesses were kept more often (1.31–1.33 vs 1.16–1.19 tokens per
+  step). At `--temp 0` the two engines did not write exactly the same reply (they part after
+  about 13 tokens), so the guessing numbers compare slightly different texts. Prompt reading is
+  about 30 % slower in Rust (233–258 vs 346–373 tok/s with guessing off).
 - **Q4_K_M (Llama 3.2 1B): Rust is slower** — about 27 % in generation and about 45 % in prompt
   reading. This held in every run (C 35–36 vs Rust 24–26 tok/s), so it is a real gap in the Rust
   Q4_K path, not noise. Q4_K_M files are the most common, so this is the first thing to fix.
-- **The MX450 is slower than the CPU** for both engines and both models (5–8 vs 21–36 tok/s): it is a
+- **The MX450 is slower than the CPU** for both engines and every model (5–15 vs 21–58 tok/s): it is a
   small GPU on a narrow memory bus. For Gemma it is worse still: its Q2_K / Q3_K weights stay on
   the CPU, so data goes back and forth for every layer. On a laptop like this, use `FASTGGUF_GPU=off`. A desktop GPU with fast
   VRAM is a different story (not measured here).
