@@ -1034,6 +1034,286 @@ macro_rules! x86_kernels {
         _mm256_storeu_ps(out.as_mut_ptr(), acc);
     }
 
+    // ---- a few inputs at once (speculative decoding) ----
+    // Each weight block is loaded and unpacked once for up to 4 inputs instead of once per input.
+    // Per input, the integer sums and the float steps are those of the single-input kernel above,
+    // in the same order, so the results are bit-identical to calling it input by input.
+
+    /// calls k(first input, inputs in this call) for chunks of 4 inputs, then one of 3, 2 or 1
+    #[inline(always)]
+    unsafe fn chunks4(n: usize, mut k: impl FnMut(usize, usize)) {
+        let mut i = 0;
+        while i < n {
+            let c = (n - i).min(4);
+            k(i, c);
+            i += c;
+        }
+    }
+
+    /// dot_q32 for T inputs; y[t] = the blocks of input t
+    #[inline]
+    #[target_feature(enable = $feat)]
+    unsafe fn dot_q32_t<const TYP: u32, const T: usize>(bb: usize, r: *const u8, y: [*const Q8Blk; T], nb: usize, out: *mut f32) {
+        let z = _mm256_setzero_si256();
+        let mut a0 = [_mm256_setzero_ps(); T];
+        let mut a1 = [_mm256_setzero_ps(); T];
+        let mut b = 0;
+        while b + 2 <= nb {
+            let (p0, p1) = (r.add(b * bb), r.add((b + 1) * bb));
+            let (w0, w1) = (q32_vals(TYP, p0), q32_vals(TYP, p1));
+            let (x0, x1) = (_mm256_sign_epi8(w0, w0), _mm256_sign_epi8(w1, w1));
+            let (d0, d1) = (h2fp(p0), h2fp(p1));
+            for t in 0..T {
+                let (y0, y1) = (&*y[t].add(b), &*y[t].add(b + 1));
+                let s0 = $dp(z, x0, _mm256_sign_epi8(ldi8(y0.qs.as_ptr()), w0));
+                let s1 = $dp(z, x1, _mm256_sign_epi8(ldi8(y1.qs.as_ptr()), w1));
+                a0[t] = _mm256_fmadd_ps(_mm256_set1_ps(d0 * y0.d), _mm256_cvtepi32_ps(s0), a0[t]);
+                a1[t] = _mm256_fmadd_ps(_mm256_set1_ps(d1 * y1.d), _mm256_cvtepi32_ps(s1), a1[t]);
+            }
+            b += 2;
+        }
+        if b < nb {
+            let p = r.add(b * bb);
+            let w = q32_vals(TYP, p);
+            let x = _mm256_sign_epi8(w, w);
+            let d = h2fp(p);
+            for t in 0..T {
+                let yb = &*y[t].add(b);
+                let s = $dp(z, x, _mm256_sign_epi8(ldi8(yb.qs.as_ptr()), w));
+                a0[t] = _mm256_fmadd_ps(_mm256_set1_ps(d * yb.d), _mm256_cvtepi32_ps(s), a0[t]);
+            }
+        }
+        for t in 0..T {
+            *out.add(t) = hsum_ps(_mm256_add_ps(a0[t], a1[t]));
+        }
+    }
+
+    /// out[i] = dot_q32(row, y[i]) for every input i
+    #[inline]
+    #[target_feature(enable = $feat)]
+    unsafe fn dot_q32_many<const TYP: u32>(bb: usize, row: &[u8], y: &[&[Q8Blk]], nb: usize, out: &mut [f32]) {
+        let (r, o) = (row.as_ptr(), out.as_mut_ptr());
+        let p = |i: usize| y[i].as_ptr();
+        chunks4(y.len(), |i, c| match c {
+            4 => dot_q32_t::<TYP, 4>(bb, r, [p(i), p(i + 1), p(i + 2), p(i + 3)], nb, o.add(i)),
+            3 => dot_q32_t::<TYP, 3>(bb, r, [p(i), p(i + 1), p(i + 2)], nb, o.add(i)),
+            2 => dot_q32_t::<TYP, 2>(bb, r, [p(i), p(i + 1)], nb, o.add(i)),
+            _ => dot_q32_t::<TYP, 1>(bb, r, [p(i)], nb, o.add(i)),
+        });
+    }
+
+    #[target_feature(enable = $feat)]
+    pub unsafe fn dot_q8_0_many(row: &[u8], y: &[&[Q8Blk]], nb: usize, out: &mut [f32]) {
+        dot_q32_many::<T_Q8_0>(34, row, y, nb, out)
+    }
+
+    #[target_feature(enable = $feat)]
+    pub unsafe fn dot_q5_0_many(row: &[u8], y: &[&[Q8Blk]], nb: usize, out: &mut [f32]) {
+        dot_q32_many::<T_Q5_0>(22, row, y, nb, out)
+    }
+
+    #[target_feature(enable = $feat)]
+    pub unsafe fn dot_q4_0_many(row: &[u8], y: &[&[Q8Blk]], nb: usize, out: &mut [f32]) {
+        dot_q32_many::<T_Q4_0>(18, row, y, nb, out)
+    }
+
+    #[target_feature(enable = $feat)]
+    pub unsafe fn dot_iq4_nl_many(row: &[u8], y: &[&[Q8Blk]], nb: usize, out: &mut [f32]) {
+        dot_q32_many::<T_IQ4_NL>(18, row, y, nb, out)
+    }
+
+    /// dot_q6_k for T inputs
+    #[inline]
+    #[target_feature(enable = $feat)]
+    unsafe fn dot_q6_k_t<const T: usize>(r: *const u8, y: [*const Q8KBlk; T], nb: usize, out: *mut f32) {
+        let m4 = _mm256_set1_epi8(0x0F);
+        let m3 = _mm256_set1_epi8(3);
+        let mut acc = [_mm256_setzero_ps(); T];
+        let mut cacc = [_mm_setzero_ps(); T];
+        for b in 0..nb {
+            let p = r.add(b * 210);
+            let d = h2fp(p.add(208));
+            let sc16 = _mm256_cvtepi8_epi16(_mm_loadu_si128(p.add(192) as *const __m128i));
+            let mut sumi = [_mm256_setzero_si256(); T];
+            for half in 0..2 {
+                let ql = p.add(half * 64);
+                let qh = p.add(128 + half * 32);
+                let s8 = if half == 1 { _mm256_extracti128_si256::<1>(sc16) } else { _mm256_castsi256_si128(sc16) };
+                let sv8 = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(s8), s8);
+                let a0 = ldu(ql);
+                let a1 = ldu(ql.add(32));
+                let hh = ldu(qh);
+                let q = [
+                    _mm256_or_si256(_mm256_and_si256(a0, m4), _mm256_slli_epi16::<4>(_mm256_and_si256(hh, m3))),
+                    _mm256_or_si256(
+                        _mm256_and_si256(a1, m4),
+                        _mm256_slli_epi16::<4>(_mm256_and_si256(_mm256_srli_epi16::<2>(hh), m3)),
+                    ),
+                    _mm256_or_si256(
+                        _mm256_and_si256(_mm256_srli_epi16::<4>(a0), m4),
+                        _mm256_slli_epi16::<4>(_mm256_and_si256(_mm256_srli_epi16::<4>(hh), m3)),
+                    ),
+                    _mm256_or_si256(
+                        _mm256_and_si256(_mm256_srli_epi16::<4>(a1), m4),
+                        _mm256_slli_epi16::<4>(_mm256_and_si256(_mm256_srli_epi16::<6>(hh), m3)),
+                    ),
+                ];
+                for k in 0..4 {
+                    let sv = _mm256_shuffle_epi8(sv8, ldu(KSHUF_Q6[k].as_ptr()));
+                    for t in 0..T {
+                        let q8 = (*y[t].add(b)).qs.as_ptr().add(half * 128);
+                        let dt = _mm256_maddubs_epi16(q[k], ldi8(q8.add(32 * k)));
+                        sumi[t] = _mm256_add_epi32(sumi[t], _mm256_madd_epi16(dt, sv));
+                    }
+                }
+            }
+            for t in 0..T {
+                let yb = &*y[t].add(b);
+                let dd = d * yb.d;
+                acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(dd), _mm256_cvtepi32_ps(sumi[t]), acc[t]);
+                cacc[t] = _mm_fmadd_ps(_mm_set1_ps(dd * 32.0), _mm_cvtepi32_ps(q6_corr_vec(sc16, yb)), cacc[t]);
+            }
+        }
+        for t in 0..T {
+            *out.add(t) = hsum_ps(acc[t]) - hsum128_ps(cacc[t]);
+        }
+    }
+
+    /// out[i] = dot_q6_k(row, y[i]) for every input i
+    #[target_feature(enable = $feat)]
+    pub unsafe fn dot_q6_k_many(row: &[u8], y: &[&[Q8KBlk]], nb: usize, out: &mut [f32]) {
+        let (r, o) = (row.as_ptr(), out.as_mut_ptr());
+        let p = |i: usize| y[i].as_ptr();
+        chunks4(y.len(), |i, c| match c {
+            4 => dot_q6_k_t::<4>(r, [p(i), p(i + 1), p(i + 2), p(i + 3)], nb, o.add(i)),
+            3 => dot_q6_k_t::<3>(r, [p(i), p(i + 1), p(i + 2)], nb, o.add(i)),
+            2 => dot_q6_k_t::<2>(r, [p(i), p(i + 1)], nb, o.add(i)),
+            _ => dot_q6_k_t::<1>(r, [p(i)], nb, o.add(i)),
+        });
+    }
+
+    /// dot_q4kx8 for T inputs: bsp[t] = q4kx8_bsums of input t, out[t] = its 8 results
+    #[inline]
+    #[target_feature(enable = $feat)]
+    unsafe fn dot_q4kx8_t<const T: usize>(
+        blocks: &[crate::repack::Q4Kx8],
+        y: [*const Q8KBlk; T],
+        bsp: [*const i32; T],
+        out: [*mut f32; T],
+    ) {
+        let m4 = _mm256_set1_epi8(0x0F);
+        let mut acc = [_mm256_setzero_ps(); T];
+        let mut macc = [_mm256_setzero_ps(); T];
+        for (b, bl) in blocks.iter().enumerate() {
+            let base = bl as *const _ as *const u8;
+            let mut c = 0;
+            while c < std::mem::size_of::<crate::repack::Q4Kx8>() {
+                prefetch(base.wrapping_add(2048 + c));
+                c += 64;
+            }
+            let mut sumi = [_mm256_setzero_si256(); T];
+            for j in 0..4 {
+                let mut lo = [_mm256_setzero_si256(); T];
+                let mut hi = [_mm256_setzero_si256(); T];
+                for s in 0..8 {
+                    let v = ldu(bl.qs[j][s].as_ptr() as *const u8);
+                    let (vl, vh) = (_mm256_and_si256(v, m4), _mm256_and_si256(_mm256_srli_epi16::<4>(v), m4));
+                    for t in 0..T {
+                        let q8 = (*y[t].add(b)).qs.as_ptr();
+                        lo[t] = dp_u8s8_x8(lo[t], vl, _mm256_set1_epi32(ld32(q8.add(64 * j + 4 * s) as *const u8)));
+                        hi[t] = dp_u8s8_x8(hi[t], vh, _mm256_set1_epi32(ld32(q8.add(64 * j + 32 + 4 * s) as *const u8)));
+                    }
+                }
+                let sl = _mm256_cvtepu8_epi32(_mm_loadl_epi64(bl.sc[2 * j].as_ptr() as *const __m128i));
+                let sh = _mm256_cvtepu8_epi32(_mm_loadl_epi64(bl.sc[2 * j + 1].as_ptr() as *const __m128i));
+                for t in 0..T {
+                    sumi[t] = _mm256_add_epi32(sumi[t], _mm256_mullo_epi32(lo[t], sl));
+                    sumi[t] = _mm256_add_epi32(sumi[t], _mm256_mullo_epi32(hi[t], sh));
+                }
+            }
+            let mut mn = [_mm256_setzero_si256(); 4];
+            for p in 0..4 {
+                mn[p] = _mm256_cvtepu8_epi16(_mm_loadu_si128(bl.mn[p].as_ptr() as *const __m128i));
+            }
+            let d = _mm256_cvtph_ps(_mm_loadu_si128(bl.d.as_ptr() as *const __m128i));
+            let dm = _mm256_cvtph_ps(_mm_loadu_si128(bl.dmin.as_ptr() as *const __m128i));
+            for t in 0..T {
+                let mut mi = _mm256_setzero_si256();
+                for p in 0..4 {
+                    mi = _mm256_add_epi32(mi, _mm256_madd_epi16(mn[p], _mm256_set1_epi32(*bsp[t].add(4 * b + p))));
+                }
+                let yd = _mm256_set1_ps((*y[t].add(b)).d);
+                acc[t] = _mm256_fmadd_ps(_mm256_mul_ps(d, yd), _mm256_cvtepi32_ps(sumi[t]), acc[t]);
+                macc[t] = _mm256_fmadd_ps(_mm256_mul_ps(dm, yd), _mm256_cvtepi32_ps(mi), macc[t]);
+            }
+        }
+        for t in 0..T {
+            _mm256_storeu_ps(out[t], _mm256_sub_ps(acc[t], macc[t]));
+        }
+    }
+
+    /// out[i] = dot_q4kx8(blocks, y[i], bsp[i]) for every input i
+    #[target_feature(enable = $feat)]
+    pub unsafe fn dot_q4kx8_many(blocks: &[crate::repack::Q4Kx8], y: &[&[Q8KBlk]], bsp: &[&[i32]], out: &mut [[f32; 8]]) {
+        let (p, s, o) = (|i: usize| y[i].as_ptr(), |i: usize| bsp[i].as_ptr(), out.as_mut_ptr());
+        let o = |i: usize| (*o.add(i)).as_mut_ptr();
+        chunks4(y.len(), |i, c| match c {
+            4 => dot_q4kx8_t::<4>(blocks, [p(i), p(i + 1), p(i + 2), p(i + 3)], [s(i), s(i + 1), s(i + 2), s(i + 3)], [o(i), o(i + 1), o(i + 2), o(i + 3)]),
+            3 => dot_q4kx8_t::<3>(blocks, [p(i), p(i + 1), p(i + 2)], [s(i), s(i + 1), s(i + 2)], [o(i), o(i + 1), o(i + 2)]),
+            2 => dot_q4kx8_t::<2>(blocks, [p(i), p(i + 1)], [s(i), s(i + 1)], [o(i), o(i + 1)]),
+            _ => dot_q4kx8_t::<1>(blocks, [p(i)], [s(i)], [o(i)]),
+        });
+    }
+
+    /// dot_q40x8 for T inputs
+    #[inline]
+    #[target_feature(enable = $feat)]
+    unsafe fn dot_q40x8_t<const T: usize>(blocks: &[crate::repack::Q40x8], y: [*const Q8Blk; T], out: [*mut f32; T]) {
+        let m4 = _mm256_set1_epi8(0x0F);
+        let z = _mm256_setzero_si256();
+        let mut acc = [_mm256_setzero_ps(); T];
+        for (b, bl) in blocks.iter().enumerate() {
+            let base = bl as *const _ as *const u8;
+            prefetch(base.wrapping_add(2048));
+            prefetch(base.wrapping_add(2048 + 64));
+            prefetch(base.wrapping_add(2048 + 128));
+            let mut isum = [z; T];
+            for s in 0..4 {
+                let v = ldu(bl.qs[s].as_ptr() as *const u8);
+                let (vl, vh) = (_mm256_and_si256(v, m4), _mm256_and_si256(_mm256_srli_epi16::<4>(v), m4));
+                for t in 0..T {
+                    let q = (*y[t].add(b)).qs.as_ptr();
+                    let a0 = ld32(q.add(4 * s) as *const u8);
+                    let a1 = ld32(q.add(16 + 4 * s) as *const u8);
+                    let ia = dp_u8s8_x8(dp_u8s8_x8(z, vl, _mm256_set1_epi32(a0)), vh, _mm256_set1_epi32(a1));
+                    isum[t] = _mm256_add_epi32(isum[t], ia);
+                }
+            }
+            let d = _mm256_cvtph_ps(_mm_loadu_si128(bl.d.as_ptr() as *const __m128i));
+            for t in 0..T {
+                let yb = &*y[t].add(b);
+                let is = _mm256_sub_epi32(isum[t], _mm256_set1_epi32(8 * (yb.s16[0] as i32 + yb.s16[1] as i32)));
+                acc[t] = _mm256_fmadd_ps(_mm256_mul_ps(d, _mm256_set1_ps(yb.d)), _mm256_cvtepi32_ps(is), acc[t]);
+            }
+        }
+        for t in 0..T {
+            _mm256_storeu_ps(out[t], acc[t]);
+        }
+    }
+
+    /// out[i] = dot_q40x8(blocks, y[i]) for every input i
+    #[target_feature(enable = $feat)]
+    pub unsafe fn dot_q40x8_many(blocks: &[crate::repack::Q40x8], y: &[&[Q8Blk]], out: &mut [[f32; 8]]) {
+        let (p, o) = (|i: usize| y[i].as_ptr(), out.as_mut_ptr());
+        let o = |i: usize| (*o.add(i)).as_mut_ptr();
+        chunks4(y.len(), |i, c| match c {
+            4 => dot_q40x8_t::<4>(blocks, [p(i), p(i + 1), p(i + 2), p(i + 3)], [o(i), o(i + 1), o(i + 2), o(i + 3)]),
+            3 => dot_q40x8_t::<3>(blocks, [p(i), p(i + 1), p(i + 2)], [o(i), o(i + 1), o(i + 2)]),
+            2 => dot_q40x8_t::<2>(blocks, [p(i), p(i + 1)], [o(i), o(i + 1)]),
+            _ => dot_q40x8_t::<1>(blocks, [p(i)], [o(i)]),
+        });
+    }
+
     };
 }
 

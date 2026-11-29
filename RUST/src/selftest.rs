@@ -1,5 +1,6 @@
 // `fastgguf selftest`: every kernel against an independent float reference, the AVX2
-// kernels against the portable ones, the repacked layout, the sampler, RoPE and TurboQuant.
+// kernels against the portable ones, the repacked layout, the few-token kernels (bit for bit),
+// the sampler, RoPE and TurboQuant.
 
 use crate::gguf::Tensor;
 use crate::matvec::{act_kind, dot_row, matvec, Act, QAct};
@@ -172,24 +173,65 @@ fn test_repack(rng: &mut Rng, fails: &mut i32) {
             format!("vs single-row kernel err={worst:.1e}"),
             fails,
         );
+    }
+}
 
-        // a few tokens at once (speculative decoding) through the repacked kernels
-        let mut worst = 0.0f32;
-        for (l, nb) in levels().into_iter().flat_map(|l| [2usize, crate::batch::FEW].map(|nb| (l, nb))) {
+/// a few tokens at once (speculative decoding: 2..8 inputs, the kernels that unpack each weight
+/// block once for several inputs) must give exactly the results of one matvec per token
+fn test_few(rng: &mut Rng, fails: &mut i32) {
+    let types = [
+        (T_Q8_0, false),
+        (T_Q5_0, false),
+        (T_Q4_0, false),
+        (T_IQ4_NL, false),
+        (T_Q6_K, false),
+        (T_Q4_1, false), // no few-input kernel: input by input
+        (T_Q4_K, true),
+        (T_Q4_0, true),
+    ];
+    for (typ, rp) in types {
+        // an odd block count for the 32-value types (the kernels pair blocks up)
+        let (cols, rows) = (if matches!(typ, T_Q6_K | T_Q4_K) { 512 } else { 544 }, 24);
+        let mut data = Vec::new();
+        for _ in 0..rows {
+            data.extend(random_row(rng, typ, cols));
+        }
+        let data = leak(data);
+        let mut t = Tensor {
+            name: "selftest".into(),
+            typ,
+            n_dims: 2,
+            ne: [cols as u64, rows as u64, 1, 1],
+            data,
+            nbytes: data.len() as u64,
+            rp: None,
+            gpu: None,
+        };
+        if rp {
+            t.rp = repack::repack(typ, data, cols, rows);
+        }
+        let (mut diff, mut total) = (0, 0);
+        for l in levels() {
             simd::set_level(l);
-            let (ldx, ldy) = (cols + 5, rows + 3);
-            let xs: Vec<f32> = (0..nb * ldx).map(|_| rng.x()).collect();
-            let mut y = vec![0.0f32; nb * ldy];
-            crate::batch::matmul(&t, &xs, ldx, &mut y, ldy, nb).unwrap();
-            for b in 0..nb {
-                let mut r1 = vec![0.0f32; rows];
-                matvec(&t, &xs[b * ldx..b * ldx + cols], &mut r1).unwrap();
-                for r in 0..rows {
-                    worst = worst.max((y[b * ldy + r] - r1[r]).abs() / (r1[r].abs() + 1.0));
+            for nb in 2..=crate::batch::FEW {
+                let (ldx, ldy) = (cols + 5, rows + 3);
+                let xs: Vec<f32> = (0..nb * ldx).map(|_| rng.x()).collect();
+                let mut y = vec![0.0f32; nb * ldy];
+                crate::batch::matmul(&t, &xs, ldx, &mut y, ldy, nb).unwrap();
+                for b in 0..nb {
+                    let mut r1 = vec![0.0f32; rows];
+                    matvec(&t, &xs[b * ldx..b * ldx + cols], &mut r1).unwrap();
+                    diff += (0..rows).filter(|&r| y[b * ldy + r].to_bits() != r1[r].to_bits()).count();
+                    total += rows;
                 }
             }
         }
-        report(&format!("{} repacked few-token", type_name(typ)), worst < 1e-5, format!("vs matvec err={worst:.1e}"), fails);
+        report(
+            &format!("{} {}few-token", type_name(typ), if rp { "repacked " } else { "" }),
+            diff == 0 && (!rp || t.rp.is_some()),
+            format!("{diff} of {total} differ from matvec"),
+            fails,
+        );
     }
 }
 
@@ -379,6 +421,7 @@ pub fn cmd_selftest() -> i32 {
 
     test_kernels(&mut rng, &mut fails);
     test_repack(&mut rng, &mut fails);
+    test_few(&mut rng, &mut fails);
     test_matmul(&mut rng, &mut fails);
     test_draft(&mut fails);
     test_sampler(&mut fails);

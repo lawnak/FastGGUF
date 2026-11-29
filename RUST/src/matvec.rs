@@ -115,6 +115,37 @@ pub fn dot_row(typ: u32, kind: Act, rb: &[u8], a: &QAct, x: &[f32]) -> Option<f3
 
 use crate::quant;
 
+/// out[i] = dot(W row, input i) for 2 or more inputs at once, each weight block unpacked once for
+/// several inputs (the same results as dot_row input by input). false: no such kernel for this
+/// type or CPU — the caller goes input by input
+#[inline]
+fn dot_row_many(typ: u32, kind: Act, rb: &[u8], y8: &[&[Q8Blk]], y8k: &[&[Q8KBlk]], out: &mut [f32]) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    if crate::simd::avx2() {
+        use crate::simd::simd_call;
+        let cols = match kind {
+            Act::Q8 => y8[0].len() * 32,
+            Act::Q8K => y8k[0].len() * 256,
+            Act::F32 => return false,
+        };
+        let (nb32, nb256) = (cols / 32, cols / 256);
+        // SAFETY: the CPU has AVX2/FMA/F16C, rb holds a whole row of this type, and every input
+        // has the blocks of a whole row
+        unsafe {
+            match (kind, typ) {
+                (Act::Q8, T_Q8_0) => simd_call!(dot_q8_0_many(rb, y8, nb32, out)),
+                (Act::Q8, T_Q5_0) => simd_call!(dot_q5_0_many(rb, y8, nb32, out)),
+                (Act::Q8, T_Q4_0) => simd_call!(dot_q4_0_many(rb, y8, nb32, out)),
+                (Act::Q8, T_IQ4_NL) => simd_call!(dot_iq4_nl_many(rb, y8, nb32, out)),
+                (Act::Q8K, T_Q6_K) => simd_call!(dot_q6_k_many(rb, y8k, nb256, out)),
+                _ => return false,
+            }
+        }
+        return true;
+    }
+    false
+}
+
 /// float dot product (attention, float weights)
 #[inline]
 pub fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
@@ -161,7 +192,7 @@ fn unit_rows(rows: usize) -> usize {
 
 /// out = W · x  (rows of W in parallel)
 pub fn matvec(t: &Tensor, x: &[f32], out: &mut [f32]) -> Result<(), String> {
-    matvec_multi(x, &mut [(t, out)])
+    matvec_many(x, 0, 1, &mut [(t, out, 0)])
 }
 
 /// out_i = W_i · x for matrices that read the same x (Q/K/V, FFN gate/up), in one parallel loop:
@@ -169,29 +200,43 @@ pub fn matvec(t: &Tensor, x: &[f32], out: &mut [f32]) -> Result<(), String> {
 /// matrices (K/V) share the threads with the big one. Every row goes through the same kernel
 /// as on its own, so the results are the same.
 pub fn matvec_multi(x: &[f32], mats: &mut [(&Tensor, &mut [f32])]) -> Result<(), String> {
+    let mut m: Vec<(&Tensor, &mut [f32], usize)> = mats.iter_mut().map(|(t, o)| (*t, &mut **o, 0)).collect();
+    matvec_many(x, 0, 1, &mut m)
+}
+
+/// matvec_multi for nb inputs at once (up to batch::FEW: the guesses of speculative decoding):
+/// out_i[b·ld_i ..] = W_i · x[b·ldx ..] for b < nb, where (W_i, out_i, ld_i) are the mats.
+/// Every weight row is read from memory once, and each of its blocks is unpacked once for up to
+/// 4 inputs (simd.rs `*_many`; other types go input by input through dot_row). The per-input
+/// sums are those of the single-input kernels, so the results are those of nb separate matvecs.
+pub fn matvec_many(x: &[f32], ldx: usize, nb: usize, mats: &mut [(&Tensor, &mut [f32], usize)]) -> Result<(), String> {
+    use crate::pool::SyncPtr;
     struct Part<'a> {
         t: &'a Tensor,
-        out: crate::pool::SyncPtr<f32>,
+        out: SyncPtr<f32>,
+        ld: usize, // distance between the outputs of two inputs
         rows: usize,
         unit: usize,  // rows per unit
         first: usize, // index of this matrix's first unit
     }
     let cols = mats.first().map(|m| m.0.cols()).unwrap_or(0);
-    let x = &x[..cols];
+    assert!(nb >= 1 && nb <= crate::batch::FEW && x.len() >= (nb - 1) * ldx + cols);
+    let xs = |b: usize| &x[b * ldx..b * ldx + cols];
     let mut parts: Vec<Part> = Vec::with_capacity(mats.len());
-    let mut a = QAct::default();
+    let mut acts: Vec<QAct> = (0..nb).map(|_| QAct::default()).collect();
     let mut q4k = false;
     let mut n_units = 0;
-    for (t, out) in mats.iter_mut() {
+    for (t, out, ld) in mats.iter_mut() {
+        let (t, ld): (&Tensor, usize) = (*t, *ld);
         let rows = t.rows();
-        let out = &mut out[..rows];
         if t.cols() != cols {
             return Err(format!("matvec: {} has {} columns, not {cols}", t.name, t.cols()));
         }
+        assert!(out.len() >= (nb - 1) * ld + rows);
         // weights in VRAM are multiplied there — any failure turns the GPU off and continues on the CPU
         if let Some(m) = &t.gpu {
             if crate::gpu::ready() {
-                match crate::gpu::matvec(m, t.typ, x, out) {
+                match (0..nb).try_for_each(|b| crate::gpu::matvec(m, t.typ, xs(b), &mut out[b * ld..b * ld + rows])) {
                     Ok(()) => continue,
                     Err(e) => {
                         eprintln!("[gpu] matvec failed on {}: {e} - falling back to CPU", t.name);
@@ -200,55 +245,115 @@ pub fn matvec_multi(x: &[f32], mats: &mut [(&Tensor, &mut [f32])]) -> Result<(),
                 }
             }
         }
-        match &t.rp {
+        let kind = match &t.rp {
             Some(Repacked::Q4K(_)) => {
-                a.add(Act::Q8K, x);
                 q4k = true;
+                Act::Q8K
             }
-            Some(Repacked::Q40(_)) => a.add(Act::Q8, x),
-            None => a.add(act_kind(t.typ, cols), x),
+            Some(Repacked::Q40(_)) => Act::Q8,
+            None => act_kind(t.typ, cols),
+        };
+        for (b, a) in acts.iter_mut().enumerate() {
+            a.add(kind, xs(b));
         }
         let unit = unit_rows(rows);
-        parts.push(Part { t, out: crate::pool::SyncPtr::new(out), rows, unit, first: n_units });
+        parts.push(Part { t, out: SyncPtr::new(out), ld, rows, unit, first: n_units });
         n_units += rows.div_ceil(unit);
     }
     if parts.is_empty() {
         return Ok(());
     }
-    let bsp = if q4k { repack::q4kx8_bsums(&a.q8k, cols / 256) } else { Vec::new() };
+    let bsp: Vec<Vec<i32>> = if q4k { acts.iter().map(|a| repack::q4kx8_bsums(&a.q8k, cols / 256)).collect() } else { Vec::new() };
+    // several inputs: the kernels that unpack each weight block once for all of them
+    #[cfg(target_arch = "x86_64")]
+    let many = nb > 1 && crate::simd::avx2();
+    #[cfg(not(target_arch = "x86_64"))]
+    let many = false;
+    let (y8, y8k, bspr): (Vec<&[Q8Blk]>, Vec<&[Q8KBlk]>, Vec<&[i32]>) = if many {
+        (acts.iter().map(|a| &a.q8[..]).collect(), acts.iter().map(|a| &a.q8k[..]).collect(), bsp.iter().map(|v| &v[..]).collect())
+    } else {
+        Default::default()
+    };
     let fail = AtomicUsize::new(0); // 1 + index of a matrix with no kernel for its type
+    // SAFETY (every write below): rows r0..r0+nr of every input belong to unit u alone, and the
+    // asserts above keep them inside the output buffers
     let job = |u: usize| {
         let pi = parts.iter().rposition(|p| p.first <= u).unwrap();
         let p = &parts[pi];
         let r0 = (u - p.first) * p.unit;
         let nr = p.unit.min(p.rows - r0);
-        // SAFETY: rows r0..r0+nr of this matrix belong to unit u alone
-        let o = unsafe { p.out.part(r0, nr) };
+        let mut o8 = [[0.0f32; 8]; crate::batch::FEW];
+        #[cfg(target_arch = "x86_64")]
+        let put8 = |g: usize, o8: &[[f32; 8]]| {
+            for (b, o) in o8.iter().enumerate() {
+                unsafe { p.out.part(b * p.ld + g * 8, 8) }.copy_from_slice(o);
+            }
+        };
         match &p.t.rp {
             Some(Repacked::Q4K(v)) => {
-                let nb = cols / 256;
-                for (gi, og) in o.chunks_exact_mut(8).enumerate() {
-                    let g = r0 / 8 + gi;
-                    repack::dot_q4kx8(&v[g * nb..(g + 1) * nb], &a.q8k, &bsp, og);
+                let nbk = cols / 256;
+                for g in r0 / 8..(r0 + nr) / 8 {
+                    let w = &v[g * nbk..(g + 1) * nbk];
+                    #[cfg(target_arch = "x86_64")]
+                    if many {
+                        // SAFETY: AVX2 checked above; w and every input hold nbk blocks
+                        unsafe { crate::simd::simd_call!(dot_q4kx8_many(w, &y8k, &bspr, &mut o8[..nb])) };
+                        put8(g, &o8[..nb]);
+                        continue;
+                    }
+                    for (b, a) in acts.iter().enumerate() {
+                        repack::dot_q4kx8(w, &a.q8k, &bsp[b], unsafe { p.out.part(b * p.ld + g * 8, 8) });
+                    }
                 }
             }
             Some(Repacked::Q40(v)) => {
-                let nb = cols / 32;
-                for (gi, og) in o.chunks_exact_mut(8).enumerate() {
-                    let g = r0 / 8 + gi;
-                    repack::dot_q40x8(&v[g * nb..(g + 1) * nb], &a.q8, og);
+                let nbk = cols / 32;
+                for g in r0 / 8..(r0 + nr) / 8 {
+                    let w = &v[g * nbk..(g + 1) * nbk];
+                    #[cfg(target_arch = "x86_64")]
+                    if many {
+                        // SAFETY: as above
+                        unsafe { crate::simd::simd_call!(dot_q40x8_many(w, &y8, &mut o8[..nb])) };
+                        put8(g, &o8[..nb]);
+                        continue;
+                    }
+                    for (b, a) in acts.iter().enumerate() {
+                        repack::dot_q40x8(w, &a.q8, unsafe { p.out.part(b * p.ld + g * 8, 8) });
+                    }
+                }
+            }
+            None if nb == 1 => {
+                // one input (token generation): the plain loop — short rows (Qwen 0.5B: 896
+                // columns) feel any extra work per row
+                let (t, kind, a, x) = (p.t, act_kind(p.t.typ, cols), &acts[0], xs(0));
+                let stride = row_stride(t.typ, cols as u64) as usize;
+                for (i, v) in unsafe { p.out.part(r0, nr) }.iter_mut().enumerate() {
+                    let rb = &t.data[(r0 + i) * stride..(r0 + i + 1) * stride];
+                    prefetch_row(rb);
+                    match dot_row(t.typ, kind, rb, a, x) {
+                        Some(s) => *v = s,
+                        None => fail.store(pi + 1, Ordering::Relaxed),
+                    }
                 }
             }
             None => {
                 let (t, kind) = (p.t, act_kind(p.t.typ, cols));
                 let stride = row_stride(t.typ, cols as u64) as usize;
-                for (i, v) in o.iter_mut().enumerate() {
-                    let r = r0 + i;
+                let o = &mut o8[0];
+                for r in r0..r0 + nr {
                     let rb = &t.data[r * stride..(r + 1) * stride];
                     prefetch_row(rb);
-                    match dot_row(t.typ, kind, rb, &a, x) {
-                        Some(s) => *v = s,
-                        None => fail.store(pi + 1, Ordering::Relaxed),
+                    if many && dot_row_many(t.typ, kind, rb, &y8, &y8k, &mut o[..nb]) {
+                        for (b, &s) in o[..nb].iter().enumerate() {
+                            unsafe { p.out.set(b * p.ld + r, s) };
+                        }
+                        continue;
+                    }
+                    for (b, a) in acts.iter().enumerate() {
+                        match dot_row(t.typ, kind, rb, a, xs(b)) {
+                            Some(s) => unsafe { p.out.set(b * p.ld + r, s) },
+                            None => fail.store(pi + 1, Ordering::Relaxed),
+                        }
                     }
                 }
             }

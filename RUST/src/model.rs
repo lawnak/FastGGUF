@@ -865,7 +865,6 @@ impl Model {
     /// Batches of FG_BATCH tokens go through each layer together. Gemma 3n/4 per-layer inputs go
     /// token by token, and so does everything with FASTGGUF_BATCH=0 (same results, slower)
     pub fn forward_batch(&mut self, tokens: &[i32], pos0: usize) -> Result<(), String> {
-        crate::pool::nap(); // the batch runs on rayon's threads
         let off = std::env::var("FASTGGUF_BATCH").map(|v| v == "0" || v == "off").unwrap_or(false);
         if tokens.len() == 1 || off || self.n_ple > 0 {
             for (i, &t) in tokens.iter().enumerate() {
@@ -898,7 +897,6 @@ impl Model {
     /// logits after every one of them in vlogits (row b = the prediction for position pos0+b+1).
     /// The cache gets all of them; entries of rejected drafts are simply overwritten later
     pub fn forward_verify(&mut self, tokens: &[i32], pos0: usize) -> Result<(), String> {
-        crate::pool::nap(); // the batch runs on rayon's threads
         let (nb, nv) = (tokens.len(), self.n_vocab);
         assert!(nb >= 1 && nb <= FG_BATCH);
         if self.vlogits.len() < nb * nv {
@@ -926,9 +924,15 @@ impl Model {
         self.kv_end = self.kv_end.max(pos + n);
     }
 
-    /// one batch of nb tokens at positions pos0..pos0+nb-1
+    /// one batch of nb tokens at positions pos0..pos0+nb-1. Up to batch::FEW tokens (speculative
+    /// decoding) it all runs on the generation threads, like a single token; bigger batches on
+    /// rayon's threads
     fn forward_chunk(&mut self, bb: &mut BatchBufs, toks: &[i32], pos0: usize, want: Logits) -> Result<(), String> {
         let nb = toks.len();
+        let few = nb <= batch::FEW;
+        if !few {
+            crate::pool::nap(); // idle generation threads would take CPU time from rayon's
+        }
         self.note_write(pos0, nb);
         let (e, lq, lkv, lf) = (self.n_embd, bb.lq, bb.lkv, bb.lf);
         let eps = self.norm_eps;
@@ -951,11 +955,23 @@ impl Model {
             let (q_dim, n_head, neox) = (l.q_dim, l.n_head, self.rope_neox);
 
             bb.cur[..nb * e].copy_from_slice(&bb.x[..nb * e]);
-            bb.cur[..nb * e].par_chunks_mut(e).for_each(|c| ops::rmsnorm_w(c, &l.attn_norm, eps));
+            each_row(&mut bb.cur, e, nb, |_, c| ops::rmsnorm_w(c, &l.attn_norm, eps));
+
+            // Q, and K/V for layers that own their cache entries
+            let own_kv = il < self.n_kv_from_start;
+            {
+                let mut mats: Vec<(&Tensor, &mut [f32], usize)> = vec![(&tensors[l.wq], &mut bb.q[..], lq)];
+                if own_kv {
+                    mats.push((&tensors[l.wk.unwrap()], &mut bb.k[..], lkv));
+                    if let Some(wv) = l.wv {
+                        mats.push((&tensors[wv], &mut bb.v[..], lkv));
+                    }
+                }
+                batch::matmul_multi(&bb.cur, e, nb, &mut mats)?;
+            }
 
             // Q → bias → per-head norm → RoPE
-            batch::matmul(&tensors[l.wq], &bb.cur, e, &mut bb.q, lq, nb)?;
-            bb.q[..nb * lq].par_chunks_mut(lq).enumerate().for_each(|(b, qrow)| {
+            each_row(&mut bb.q, lq, nb, |b, qrow| {
                 let q = &mut qrow[..q_dim];
                 if let Some(bias) = &l.bq {
                     q.iter_mut().zip(bias).for_each(|(v, b)| *v += b);
@@ -966,13 +982,9 @@ impl Model {
                 ops::apply_rope(q, pos0 + b, hd, n_rot, base, fscale, ff, neox);
             });
 
-            // K/V for owning layers, written into the cache for every token of the batch
-            if il < self.n_kv_from_start {
+            // K/V written into the cache for every token of the batch
+            if own_kv {
                 let kv_dim = l.kv_dim;
-                batch::matmul(&tensors[l.wk.unwrap()], &bb.cur, e, &mut bb.k, lkv, nb)?;
-                if let Some(wv) = l.wv {
-                    batch::matmul(&tensors[wv], &bb.cur, e, &mut bb.v, lkv, nb)?;
-                }
                 let cap = self.cache_cap[il];
                 let (rk, rv) = (kvq::rec(hd, self.kbits), kvq::rec(hd, self.vbits));
                 let (ks, vs) = (l.n_head_kv * rk, l.n_head_kv * rv);
@@ -1021,7 +1033,7 @@ impl Model {
             let dl = self.kv_donor[il];
             let (kv_dim, n_head_kv, cap) = (self.layers[dl].kv_dim, self.layers[dl].n_head_kv, self.cache_cap[dl]);
             if self.kvq {
-                bb.q[..nb * lq].par_chunks_mut(lq).for_each(|r| r[..q_dim].chunks_exact_mut(hd).for_each(kvq::rotate));
+                each_row(&mut bb.q, lq, nb, |_, r| r[..q_dim].chunks_exact_mut(hd).for_each(kvq::rotate));
             }
             let at = Attn {
                 kvq: self.kvq,
@@ -1039,22 +1051,31 @@ impl Model {
                 cvq: &self.cache_vq[dl],
             };
             let (q_all, n_swa) = (&bb.q, self.n_swa);
-            bb.att[..nb * lq].par_chunks_mut(lq).enumerate().for_each(|(b, arow)| {
+            let head = |b: usize, h: usize, oh: &mut [f32]| {
                 let pos = pos0 + b;
-                let start = window_start(swa, n_swa, pos, cap);
-                let qrow = &q_all[b * lq..b * lq + q_dim];
-                arow[..q_dim].par_chunks_mut(hd).enumerate().for_each(|(h, oh)| {
-                    at.head(h, &qrow[h * hd..(h + 1) * hd], oh, start, pos);
-                    if at.kvq {
-                        kvq::unrotate(oh);
-                    }
+                let qh = &q_all[b * lq + h * hd..b * lq + (h + 1) * hd];
+                at.head(h, qh, oh, window_start(swa, n_swa, pos, cap), pos);
+                if at.kvq {
+                    kvq::unrotate(oh);
+                }
+            };
+            if few {
+                let op = crate::pool::SyncPtr::new(&mut bb.att[..nb * lq]);
+                // SAFETY: (token b, head h) writes only its own hd outputs
+                crate::pool::for_each(nb * n_head, |i| {
+                    let (b, h) = (i / n_head, i % n_head);
+                    head(b, h, unsafe { op.part(b * lq + h * hd, hd) })
                 });
-            });
+            } else {
+                bb.att[..nb * lq].par_chunks_mut(lq).enumerate().for_each(|(b, arow)| {
+                    arow[..q_dim].par_chunks_mut(hd).enumerate().for_each(|(h, oh)| head(b, h, oh));
+                });
+            }
 
             // output projection + post-attention norm + residual, then the FFN norm
             batch::matmul(&tensors[l.wo], &bb.att, lq, &mut bb.ao, e, nb)?;
             let x_all = &bb.x;
-            bb.ao[..nb * e].par_chunks_mut(e).zip(bb.f[..nb * e].par_chunks_mut(e)).enumerate().for_each(|(b, (ao, f))| {
+            each_row2(&mut bb.ao, &mut bb.f, e, nb, |b, ao, f| {
                 if let Some(pn) = &l.attn_post_norm {
                     ops::rmsnorm_w(ao, pn, eps);
                 }
@@ -1079,11 +1100,11 @@ impl Model {
                     )?;
                 }
             } else {
-                batch::matmul(&tensors[l.ffn_gate.unwrap()], &bb.f, e, &mut bb.gate, lf, nb)?;
-                batch::matmul(&tensors[l.ffn_up.unwrap()], &bb.f, e, &mut bb.up, lf, nb)?;
+                let (wg, wu) = (&tensors[l.ffn_gate.unwrap()], &tensors[l.ffn_up.unwrap()]);
+                batch::matmul_multi(&bb.f, e, nb, &mut [(wg, &mut bb.gate[..], lf), (wu, &mut bb.up[..], lf)])?;
                 let (fd, gelu) = (l.ff_dim, self.act_gelu);
                 let up = &bb.up;
-                bb.gate[..nb * lf].par_chunks_mut(lf).enumerate().for_each(|(b, g)| {
+                each_row(&mut bb.gate, lf, nb, |b, g| {
                     let u = &up[b * lf..b * lf + fd];
                     if gelu {
                         g[..fd].iter_mut().zip(u).for_each(|(g, u)| *g = ops::gelu(*g) * u);
@@ -1095,7 +1116,7 @@ impl Model {
             }
             let ao_all = &bb.ao;
             let out_scale = l.out_scale;
-            bb.ffn[..nb * e].par_chunks_mut(e).zip(bb.x[..nb * e].par_chunks_mut(e)).enumerate().for_each(|(b, (fo, x))| {
+            each_row2(&mut bb.ffn, &mut bb.x, e, nb, |b, fo, x| {
                 if let Some(pn) = &l.ffn_post_norm {
                     ops::rmsnorm_w(fo, pn, eps);
                 }
@@ -1114,10 +1135,11 @@ impl Model {
                 // final norm + LM head + soft-capping for every token, the head read once
                 let (nv, cp) = (self.n_vocab, self.final_softcap);
                 bb.cur[..nb * e].copy_from_slice(&bb.x[..nb * e]);
-                bb.cur[..nb * e].par_chunks_mut(e).for_each(|c| ops::rmsnorm_w(c, &self.output_norm, eps));
+                let on = &self.output_norm;
+                each_row(&mut bb.cur, e, nb, |_, c| ops::rmsnorm_w(c, on, eps));
                 batch::matmul(&tensors[self.output], &bb.cur, e, &mut self.vlogits, nv, nb)?;
                 if cp > 0.0 {
-                    self.vlogits[..nb * nv].par_iter_mut().for_each(|v| *v = cp * (*v / cp).tanh());
+                    each_row(&mut self.vlogits, nv, nb, |_, r| r.iter_mut().for_each(|v| *v = cp * (*v / cp).tanh()));
                 }
                 return Ok(());
             }
@@ -1162,6 +1184,31 @@ enum Logits {
     None,
     Last,
     All,
+}
+
+/// f(b, row b) for the first nb rows of length ld in buf, in parallel: on the generation threads
+/// up to batch::FEW rows (speculative decoding: the matmuls run there too), else with rayon
+fn each_row(buf: &mut [f32], ld: usize, nb: usize, f: impl Fn(usize, &mut [f32]) + Sync + Send) {
+    let buf = &mut buf[..nb * ld];
+    if nb <= batch::FEW {
+        let p = crate::pool::SyncPtr::new(buf);
+        // SAFETY: row b is touched by unit b alone
+        crate::pool::for_each(nb, |b| f(b, unsafe { p.part(b * ld, ld) }));
+    } else {
+        buf.par_chunks_mut(ld).enumerate().for_each(|(b, r)| f(b, r));
+    }
+}
+
+/// each_row over the rows of two buffers at once
+fn each_row2(a: &mut [f32], c: &mut [f32], ld: usize, nb: usize, f: impl Fn(usize, &mut [f32], &mut [f32]) + Sync + Send) {
+    let (a, c) = (&mut a[..nb * ld], &mut c[..nb * ld]);
+    if nb <= batch::FEW {
+        let (pa, pc) = (crate::pool::SyncPtr::new(a), crate::pool::SyncPtr::new(c));
+        // SAFETY: as in each_row
+        crate::pool::for_each(nb, |b| f(b, unsafe { pa.part(b * ld, ld) }, unsafe { pc.part(b * ld, ld) }));
+    } else {
+        a.par_chunks_mut(ld).zip(c.par_chunks_mut(ld)).enumerate().for_each(|(b, (x, y))| f(b, x, y));
+    }
 }
 
 /// the first position a query at pos attends to

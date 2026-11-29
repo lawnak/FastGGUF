@@ -3,14 +3,15 @@
 //   Q4_K / Q6_K and Q4_0 / Q4_1 / Q5_0 / Q5_1 (+ Q8_0 with VNNI) with ≥ 8 tokens: int8 GEMM (each
 //   row unpacked once into plain bytes + float scales, 2 or 4 rows × 2 vectors of 8 tokens per tile)
 //   everything else: row blocks × token groups that stay in L1, with the single-token kernels
-//   up to FEW tokens (speculative decoding): like the row blocks, but always with the single-token
-//   kernels (repacked ones too) — unpacking the rows for the GEMM costs more than it saves there
-// Summation order differs from the single-token kernels: results match up to float rounding.
+//   up to FEW tokens (speculative decoding): matvec_many — each row read once, each weight block
+//   unpacked once for up to 4 tokens with the single-token integer math, on the generation
+//   threads; unpacking the rows for the GEMM costs more than it saves there
+// Summation order differs from the single-token kernels above FEW tokens: results match up to
+// float rounding. Up to FEW they are the same as token by token.
 
 use crate::gguf::Tensor;
-use crate::matvec::{act_kind, dot_f32, dot_row, matvec, Act, QAct};
+use crate::matvec::{act_kind, dot_f32, dot_row, matvec, matvec_many, Act, QAct};
 use crate::quant::*;
-use crate::repack::{self, Repacked};
 use rayon::prelude::*;
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -31,18 +32,31 @@ pub const FEW: usize = 8;
 
 /// y[b·ldy + r] = dot(W[r], x[b·ldx ..]) for b < nb
 pub fn matmul(t: &Tensor, x: &[f32], ldx: usize, y: &mut [f32], ldy: usize, nb: usize) -> Result<(), String> {
+    matmul_multi(x, ldx, nb, &mut [(t, y, ldy)])
+}
+
+/// matmul for matrices that read the same inputs (Q/K/V, FFN gate/up); (W_i, y_i, ldy_i) are the
+/// mats. Up to FEW tokens they all go through one parallel loop on the generation threads
+pub fn matmul_multi(x: &[f32], ldx: usize, nb: usize, mats: &mut [(&Tensor, &mut [f32], usize)]) -> Result<(), String> {
+    if nb <= FEW {
+        return matvec_many(x, ldx, nb, mats);
+    }
+    for (t, y, ldy) in mats.iter_mut() {
+        matmul_big(t, x, ldx, y, *ldy, nb)?;
+    }
+    Ok(())
+}
+
+/// matmul for more than FEW tokens
+fn matmul_big(t: &Tensor, x: &[f32], ldx: usize, y: &mut [f32], ldy: usize, nb: usize) -> Result<(), String> {
     let (cols, rows) = (t.cols(), t.rows());
-    let on_gpu = t.gpu.is_some() && crate::gpu::ready();
-    if nb == 1 || on_gpu {
+    if t.gpu.is_some() && crate::gpu::ready() {
         for b in 0..nb {
             matvec(t, &x[b * ldx..b * ldx + cols], &mut y[b * ldy..b * ldy + rows])?;
         }
         return Ok(());
     }
     assert!(y.len() >= (nb - 1) * ldy + rows && x.len() >= (nb - 1) * ldx + cols);
-    if nb <= FEW {
-        return matmul_few(t, x, ldx, y, ldy, nb);
-    }
     let kind = act_kind(t.typ, cols);
     let acts: Vec<QAct> = (0..nb).into_par_iter().map(|b| QAct::new(kind, &x[b * ldx..b * ldx + cols])).collect();
     let out = OutPtr(y.as_mut_ptr());
@@ -417,66 +431,4 @@ mod gemm_avxvnni {
 #[cfg(target_arch = "x86_64")]
 mod gemm_avx512 {
     gemm_drivers!(crate::simd::avx512);
-}
-
-/// a few tokens: each group of rows is read from memory once and multiplied with every token by
-/// the single-token kernels while it is in cache — the same sums as matvec, token by token
-fn matmul_few(t: &Tensor, x: &[f32], ldx: usize, y: &mut [f32], ldy: usize, nb: usize) -> Result<(), String> {
-    let (cols, rows) = (t.cols(), t.rows());
-    let out = OutPtr(y.as_mut_ptr());
-    let put = |b: usize, r: usize, v: f32| {
-        let o = out;
-        // SAFETY: b < nb and r < rows (checked by matmul's assert); each cell has one writer
-        unsafe { *o.0.add(b * ldy + r) = v }
-    };
-    let xs = |b: usize| &x[b * ldx..b * ldx + cols];
-    if let Some(rp) = &t.rp {
-        match rp {
-            Repacked::Q4K(v) => {
-                let nbk = cols / 256;
-                let acts: Vec<QAct> = (0..nb).map(|b| QAct::new(Act::Q8K, xs(b))).collect();
-                let bsp: Vec<Vec<i32>> = acts.iter().map(|a| repack::q4kx8_bsums(&a.q8k, nbk)).collect();
-                (0..rows / 8).into_par_iter().with_min_len(4).for_each(|g| {
-                    let mut o = [0.0f32; 8];
-                    for b in 0..nb {
-                        repack::dot_q4kx8(&v[g * nbk..(g + 1) * nbk], &acts[b].q8k, &bsp[b], &mut o);
-                        o.iter().enumerate().for_each(|(i, &s)| put(b, g * 8 + i, s));
-                    }
-                });
-            }
-            Repacked::Q40(v) => {
-                let nbk = cols / 32;
-                let acts: Vec<QAct> = (0..nb).map(|b| QAct::new(Act::Q8, xs(b))).collect();
-                (0..rows / 8).into_par_iter().with_min_len(4).for_each(|g| {
-                    let mut o = [0.0f32; 8];
-                    for b in 0..nb {
-                        repack::dot_q40x8(&v[g * nbk..(g + 1) * nbk], &acts[b].q8, &mut o);
-                        o.iter().enumerate().for_each(|(i, &s)| put(b, g * 8 + i, s));
-                    }
-                });
-            }
-        }
-        return Ok(());
-    }
-    let kind = act_kind(t.typ, cols);
-    let acts: Vec<QAct> = (0..nb).map(|b| QAct::new(kind, xs(b))).collect();
-    let stride = row_stride(t.typ, cols as u64) as usize;
-    let fail = AtomicBool::new(false);
-    let nt = rayon::current_num_threads().max(1);
-    let ch = (rows / (nt * 8)).clamp(4, 256);
-    (0..rows.div_ceil(ch)).into_par_iter().for_each(|c| {
-        for r in c * ch..((c + 1) * ch).min(rows) {
-            let rb = &t.data[r * stride..(r + 1) * stride];
-            for b in 0..nb {
-                match dot_row(t.typ, kind, rb, &acts[b], xs(b)) {
-                    Some(v) => put(b, r, v),
-                    None => fail.store(true, Ordering::Relaxed),
-                }
-            }
-        }
-    });
-    if fail.load(Ordering::Relaxed) {
-        return Err(format!("matmul: unsupported type {} in {}", type_name(t.typ), t.name));
-    }
-    Ok(())
 }

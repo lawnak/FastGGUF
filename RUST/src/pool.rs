@@ -214,4 +214,9 @@ impl<T> SyncPtr<T> {
     pub unsafe fn part(&self, off: usize, len: usize) -> &mut [T] {
         std::slice::from_raw_parts_mut(self.0.add(off), len)
     }
+    /// element i of the buffer = v
+    /// SAFETY: as for `part`, for the one element
+    pub unsafe fn set(&self, i: usize, v: T) {
+        self.0.add(i).write(v)
+    }
 }

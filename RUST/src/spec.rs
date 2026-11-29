@@ -21,7 +21,7 @@ use std::time::Instant;
 const NGRAM_MAX: usize = 4;
 const NGRAM_MIN: usize = 2;
 /// most guesses per step: the batch stays within batch::FEW tokens, where it uses the
-/// single-token kernels (the int8 GEMM above that is slower for so few tokens)
+/// single-token math (matvec_many; the int8 GEMM above that is slower for so few tokens)
 pub const MAX_DRAFT: usize = crate::batch::FEW - 1;
 
 /// most tokens guessed per step: FASTGGUF_SPEC=N (0 / off = token by token); `flag` (chat --spec N)

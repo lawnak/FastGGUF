@@ -212,7 +212,7 @@ Build from PowerShell or cmd, not Git Bash: Git Bash's `link` command hides the 
 | `FASTGGUF_SPEC_DEBUG=1` | print step times and how often guesses were right |
 | `FASTGGUF_API_KEY=<key>` | the server requires `Authorization: Bearer <key>` |
 | `RAYON_NUM_THREADS=<n>` | number of threads |
-| `FASTGGUF_THREADS=<n>` | threads for generating tokens only (default: the same as `RAYON_NUM_THREADS`) |
+| `FASTGGUF_THREADS=<n>` | threads for generating tokens and checking guesses (default: the same as `RAYON_NUM_THREADS`) |
 
 ## Layout
 
@@ -223,9 +223,10 @@ src/gguf.rs       GGUF reader
 src/quant.rs      types, fp16, dequantization, portable dot kernels
 src/simd.rs       AVX2 / AVX-VNNI / AVX-512 kernels (one template, built 3 times) + CPU detection
 src/repack.rs     Q4_K / Q4_0 8-row layout
-src/matvec.rs     multi-threaded matrix × vector (several matrices with the same input in one loop)
-src/pool.rs       threads for token generation: wait without sleeping between matrices
-src/batch.rs      prompt batches: matrix × matrix (GEMM), and a few tokens with the single-token kernels
+src/matvec.rs     multi-threaded matrix × vector (several matrices with the same input in one loop, 1–8 inputs;
+                  for several inputs each weight block is unpacked once for up to 4 of them)
+src/pool.rs       threads for token generation and checking guesses: wait without sleeping between matrices
+src/batch.rs      prompt batches: matrix × matrix (GEMM); up to 8 tokens go to matvec.rs
 src/spec.rs       several tokens per step: guesses from the conversation, checked in one batch
 src/gpu.rs        OpenCL: runtime loading, kernels, upload, self-check
 src/server.rs     HTTP server, OpenAI API, web UI
