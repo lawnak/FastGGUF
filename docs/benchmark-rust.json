@@ -360,6 +360,750 @@
           }
         ]
       }
+    },
+    {
+      "model": "Llama-3.2-1B-Instruct-Q4_K_M.gguf",
+      "date": "2026-11-30",
+      "engines": {
+        "Rust before": "fastgguf-rs, branch rust-port @ 793f904",
+        "Rust": "fastgguf-rs, branch rust-port, 793f904 + the change that adds fast exp/tanh, prefetching attention kernels and the Q6_K 8-row layout"
+      },
+      "note": "Rust before and after the changes, alternated run by run. Prompt 269 tokens (Llama) / ~280 (Qwen). Best prompt and best generation speed are each the best of 3 runs.",
+      "file_gb": 0.81,
+      "gpu": "off",
+      "spec": "default (up to 7)",
+      "generated_tokens": 64,
+      "best": {
+        "Rust before": {
+          "prompt_tok_s": 143.37,
+          "gen_tok_s": 31.85
+        },
+        "Rust": {
+          "prompt_tok_s": 197.34,
+          "gen_tok_s": 48.67
+        }
+      },
+      "runs": {
+        "Rust before": [
+          {
+            "prompt_tok_s": 142.22,
+            "gen_tok_s": 31.85,
+            "guesses_kept": 4,
+            "guesses": 19,
+            "tok_per_step": 1.07
+          },
+          {
+            "prompt_tok_s": 141.53,
+            "gen_tok_s": 31.16,
+            "guesses_kept": 4,
+            "guesses": 15,
+            "tok_per_step": 1.07
+          },
+          {
+            "prompt_tok_s": 143.37,
+            "gen_tok_s": 31.59,
+            "guesses_kept": 4,
+            "guesses": 15,
+            "tok_per_step": 1.07
+          }
+        ],
+        "Rust": [
+          {
+            "prompt_tok_s": 137.68,
+            "gen_tok_s": 46.2,
+            "guesses_kept": 1,
+            "guesses": 11,
+            "tok_per_step": 1.02
+          },
+          {
+            "prompt_tok_s": 192.15,
+            "gen_tok_s": 48.67,
+            "guesses_kept": 1,
+            "guesses": 9,
+            "tok_per_step": 1.02
+          },
+          {
+            "prompt_tok_s": 197.34,
+            "gen_tok_s": 47.88,
+            "guesses_kept": 1,
+            "guesses": 11,
+            "tok_per_step": 1.02
+          }
+        ]
+      }
+    },
+    {
+      "model": "Llama-3.2-1B-Instruct-Q4_K_M.gguf",
+      "date": "2026-11-30",
+      "engines": {
+        "Rust before": "fastgguf-rs, branch rust-port @ 793f904",
+        "Rust": "fastgguf-rs, branch rust-port, 793f904 + the change that adds fast exp/tanh, prefetching attention kernels and the Q6_K 8-row layout"
+      },
+      "note": "Rust before and after the changes, alternated run by run. Prompt 269 tokens (Llama) / ~280 (Qwen). Best prompt and best generation speed are each the best of 3 runs.",
+      "file_gb": 0.81,
+      "gpu": "off",
+      "spec": "off (FASTGGUF_SPEC=0)",
+      "generated_tokens": 64,
+      "best": {
+        "Rust before": {
+          "prompt_tok_s": 143.26,
+          "gen_tok_s": 31.06
+        },
+        "Rust": {
+          "prompt_tok_s": 181.87,
+          "gen_tok_s": 46.81
+        }
+      },
+      "runs": {
+        "Rust before": [
+          {
+            "prompt_tok_s": 143.26,
+            "gen_tok_s": 31.06
+          },
+          {
+            "prompt_tok_s": 123.02,
+            "gen_tok_s": 29.42
+          },
+          {
+            "prompt_tok_s": 126.49,
+            "gen_tok_s": 29.34
+          }
+        ],
+        "Rust": [
+          {
+            "prompt_tok_s": 150.07,
+            "gen_tok_s": 46.81
+          },
+          {
+            "prompt_tok_s": 181.87,
+            "gen_tok_s": 43.64
+          },
+          {
+            "prompt_tok_s": 174.74,
+            "gen_tok_s": 46.16
+          }
+        ]
+      }
+    },
+    {
+      "model": "qwen2.5-0.5b-instruct-q4_k_m.gguf",
+      "date": "2026-11-30",
+      "engines": {
+        "Rust before": "fastgguf-rs, branch rust-port @ 793f904",
+        "Rust": "fastgguf-rs, branch rust-port, 793f904 + the change that adds fast exp/tanh, prefetching attention kernels and the Q6_K 8-row layout"
+      },
+      "note": "Rust before and after the changes, alternated run by run. Prompt 269 tokens (Llama) / ~280 (Qwen). Best prompt and best generation speed are each the best of 3 runs.",
+      "file_gb": 0.49,
+      "gpu": "off",
+      "spec": "default (up to 7)",
+      "generated_tokens": 64,
+      "best": {
+        "Rust before": {
+          "prompt_tok_s": 193.57,
+          "gen_tok_s": 45.73
+        },
+        "Rust": {
+          "prompt_tok_s": 253.91,
+          "gen_tok_s": 67.06
+        }
+      },
+      "runs": {
+        "Rust before": [
+          {
+            "prompt_tok_s": 189.53,
+            "gen_tok_s": 45.73,
+            "guesses_kept": 9,
+            "guesses": 23,
+            "tok_per_step": 1.16
+          },
+          {
+            "prompt_tok_s": 193.57,
+            "gen_tok_s": 43.6,
+            "guesses_kept": 10,
+            "guesses": 20,
+            "tok_per_step": 1.19
+          },
+          {
+            "prompt_tok_s": 162.85,
+            "gen_tok_s": 42.38,
+            "guesses_kept": 8,
+            "guesses": 19,
+            "tok_per_step": 1.14
+          }
+        ],
+        "Rust": [
+          {
+            "prompt_tok_s": 253.91,
+            "gen_tok_s": 63.2,
+            "guesses_kept": 9,
+            "guesses": 20,
+            "tok_per_step": 1.16
+          },
+          {
+            "prompt_tok_s": 236.85,
+            "gen_tok_s": 67.06,
+            "guesses_kept": 9,
+            "guesses": 20,
+            "tok_per_step": 1.16
+          },
+          {
+            "prompt_tok_s": 247.41,
+            "gen_tok_s": 64.4,
+            "guesses_kept": 9,
+            "guesses": 19,
+            "tok_per_step": 1.16
+          }
+        ]
+      }
+    },
+    {
+      "model": "qwen2.5-0.5b-instruct-q4_k_m.gguf",
+      "date": "2026-11-30",
+      "engines": {
+        "Rust before": "fastgguf-rs, branch rust-port @ 793f904",
+        "Rust": "fastgguf-rs, branch rust-port, 793f904 + the change that adds fast exp/tanh, prefetching attention kernels and the Q6_K 8-row layout"
+      },
+      "note": "Rust before and after the changes, alternated run by run. Prompt 269 tokens (Llama) / ~280 (Qwen). Best prompt and best generation speed are each the best of 3 runs.",
+      "file_gb": 0.49,
+      "gpu": "off",
+      "spec": "off (FASTGGUF_SPEC=0)",
+      "generated_tokens": 64,
+      "best": {
+        "Rust before": {
+          "prompt_tok_s": 169.69,
+          "gen_tok_s": 43.11
+        },
+        "Rust": {
+          "prompt_tok_s": 263.53,
+          "gen_tok_s": 67.62
+        }
+      },
+      "runs": {
+        "Rust before": [
+          {
+            "prompt_tok_s": 125.04,
+            "gen_tok_s": 36.92
+          },
+          {
+            "prompt_tok_s": 169.28,
+            "gen_tok_s": 42.59
+          },
+          {
+            "prompt_tok_s": 169.69,
+            "gen_tok_s": 43.11
+          }
+        ],
+        "Rust": [
+          {
+            "prompt_tok_s": 257.33,
+            "gen_tok_s": 60.95
+          },
+          {
+            "prompt_tok_s": 263.53,
+            "gen_tok_s": 65.65
+          },
+          {
+            "prompt_tok_s": 262.56,
+            "gen_tok_s": 67.62
+          }
+        ]
+      }
+    },
+    {
+      "model": "qwen2.5-0.5b-instruct-q6_k.gguf",
+      "date": "2026-11-30",
+      "engines": {
+        "Rust before": "fastgguf-rs, branch rust-port @ 793f904",
+        "Rust": "fastgguf-rs, branch rust-port, 793f904 + the change that adds fast exp/tanh, prefetching attention kernels and the Q6_K 8-row layout"
+      },
+      "note": "Rust before and after the changes, alternated run by run. Prompt 269 tokens (Llama) / ~280 (Qwen). Best prompt and best generation speed are each the best of 3 runs.",
+      "file_gb": 0.65,
+      "gpu": "off",
+      "spec": "default (up to 7)",
+      "generated_tokens": 64,
+      "best": {
+        "Rust before": {
+          "prompt_tok_s": 196.83,
+          "gen_tok_s": 45.78
+        },
+        "Rust": {
+          "prompt_tok_s": 299.44,
+          "gen_tok_s": 74.26
+        }
+      },
+      "runs": {
+        "Rust before": [
+          {
+            "prompt_tok_s": 130.47,
+            "gen_tok_s": 44.44,
+            "guesses_kept": 6,
+            "guesses": 15,
+            "tok_per_step": 1.1
+          },
+          {
+            "prompt_tok_s": 196.83,
+            "gen_tok_s": 44.5,
+            "guesses_kept": 6,
+            "guesses": 14,
+            "tok_per_step": 1.1
+          },
+          {
+            "prompt_tok_s": 192.33,
+            "gen_tok_s": 45.78,
+            "guesses_kept": 5,
+            "guesses": 11,
+            "tok_per_step": 1.08
+          }
+        ],
+        "Rust": [
+          {
+            "prompt_tok_s": 299.44,
+            "gen_tok_s": 71.93,
+            "guesses_kept": 7,
+            "guesses": 14,
+            "tok_per_step": 1.12
+          },
+          {
+            "prompt_tok_s": 264.39,
+            "gen_tok_s": 74.26,
+            "guesses_kept": 7,
+            "guesses": 17,
+            "tok_per_step": 1.12
+          },
+          {
+            "prompt_tok_s": 286.53,
+            "gen_tok_s": 72.22,
+            "guesses_kept": 7,
+            "guesses": 16,
+            "tok_per_step": 1.12
+          }
+        ]
+      }
+    },
+    {
+      "model": "qwen2.5-0.5b-instruct-q6_k.gguf",
+      "date": "2026-11-30",
+      "engines": {
+        "Rust before": "fastgguf-rs, branch rust-port @ 793f904",
+        "Rust": "fastgguf-rs, branch rust-port, 793f904 + the change that adds fast exp/tanh, prefetching attention kernels and the Q6_K 8-row layout"
+      },
+      "note": "Rust before and after the changes, alternated run by run. Prompt 269 tokens (Llama) / ~280 (Qwen). Best prompt and best generation speed are each the best of 3 runs.",
+      "file_gb": 0.65,
+      "gpu": "off",
+      "spec": "off (FASTGGUF_SPEC=0)",
+      "generated_tokens": 64,
+      "best": {
+        "Rust before": {
+          "prompt_tok_s": 200.28,
+          "gen_tok_s": 44.58
+        },
+        "Rust": {
+          "prompt_tok_s": 298.2,
+          "gen_tok_s": 71.79
+        }
+      },
+      "runs": {
+        "Rust before": [
+          {
+            "prompt_tok_s": 200.28,
+            "gen_tok_s": 43.13
+          },
+          {
+            "prompt_tok_s": 194.98,
+            "gen_tok_s": 44.58
+          },
+          {
+            "prompt_tok_s": 191.15,
+            "gen_tok_s": 43.15
+          }
+        ],
+        "Rust": [
+          {
+            "prompt_tok_s": 297.83,
+            "gen_tok_s": 65.5
+          },
+          {
+            "prompt_tok_s": 298.2,
+            "gen_tok_s": 71.79
+          },
+          {
+            "prompt_tok_s": 280.6,
+            "gen_tok_s": 69.58
+          }
+        ]
+      }
+    },
+    {
+      "model": "Llama-3.2-1B-Instruct-Q4_K_M.gguf",
+      "date": "2026-11-30",
+      "engines": {
+        "C": "fastgguf.c from branch rust-port @ 793f904, gcc 16.2 (w64devkit) -O3 -march=native -fopenmp",
+        "Rust": "fastgguf-rs, branch rust-port, 793f904 + the change that adds fast exp/tanh, prefetching attention kernels and the Q6_K 8-row layout"
+      },
+      "note": "C and Rust (after the changes), alternated run by run; measured right after the Rust before/after runs. Prompt 269 tokens (Llama) / ~280 (Qwen). Best prompt and best generation speed are each the best of 3 runs.",
+      "file_gb": 0.81,
+      "gpu": "off",
+      "spec": "default (up to 7)",
+      "generated_tokens": 64,
+      "best": {
+        "C": {
+          "prompt_tok_s": 205.58,
+          "gen_tok_s": 31.32
+        },
+        "Rust": {
+          "prompt_tok_s": 171.3,
+          "gen_tok_s": 45.49
+        }
+      },
+      "runs": {
+        "C": [
+          {
+            "prompt_tok_s": 199.65,
+            "gen_tok_s": 30.73,
+            "guesses_kept": 2,
+            "guesses": 7,
+            "tok_per_step": 1.03
+          },
+          {
+            "prompt_tok_s": 205.58,
+            "gen_tok_s": 31.32,
+            "guesses_kept": 2,
+            "guesses": 7,
+            "tok_per_step": 1.03
+          },
+          {
+            "prompt_tok_s": 174.46,
+            "gen_tok_s": 27.27,
+            "guesses_kept": 2,
+            "guesses": 6,
+            "tok_per_step": 1.03
+          }
+        ],
+        "Rust": [
+          {
+            "prompt_tok_s": 166.23,
+            "gen_tok_s": 40.85,
+            "guesses_kept": 1,
+            "guesses": 12,
+            "tok_per_step": 1.02
+          },
+          {
+            "prompt_tok_s": 171.3,
+            "gen_tok_s": 45.49,
+            "guesses_kept": 1,
+            "guesses": 8,
+            "tok_per_step": 1.02
+          },
+          {
+            "prompt_tok_s": 139.26,
+            "gen_tok_s": 45.33,
+            "guesses_kept": 1,
+            "guesses": 7,
+            "tok_per_step": 1.02
+          }
+        ]
+      }
+    },
+    {
+      "model": "Llama-3.2-1B-Instruct-Q4_K_M.gguf",
+      "date": "2026-11-30",
+      "engines": {
+        "C": "fastgguf.c from branch rust-port @ 793f904, gcc 16.2 (w64devkit) -O3 -march=native -fopenmp",
+        "Rust": "fastgguf-rs, branch rust-port, 793f904 + the change that adds fast exp/tanh, prefetching attention kernels and the Q6_K 8-row layout"
+      },
+      "note": "C and Rust (after the changes), alternated run by run; measured right after the Rust before/after runs. Prompt 269 tokens (Llama) / ~280 (Qwen). Best prompt and best generation speed are each the best of 3 runs.",
+      "file_gb": 0.81,
+      "gpu": "off",
+      "spec": "off (FASTGGUF_SPEC=0)",
+      "generated_tokens": 64,
+      "best": {
+        "C": {
+          "prompt_tok_s": 212.85,
+          "gen_tok_s": 30.59
+        },
+        "Rust": {
+          "prompt_tok_s": 181.57,
+          "gen_tok_s": 46.54
+        }
+      },
+      "runs": {
+        "C": [
+          {
+            "prompt_tok_s": 188.31,
+            "gen_tok_s": 29.75
+          },
+          {
+            "prompt_tok_s": 188.98,
+            "gen_tok_s": 28.32
+          },
+          {
+            "prompt_tok_s": 212.85,
+            "gen_tok_s": 30.59
+          }
+        ],
+        "Rust": [
+          {
+            "prompt_tok_s": 171.6,
+            "gen_tok_s": 46.34
+          },
+          {
+            "prompt_tok_s": 163.06,
+            "gen_tok_s": 46.23
+          },
+          {
+            "prompt_tok_s": 181.57,
+            "gen_tok_s": 46.54
+          }
+        ]
+      }
+    },
+    {
+      "model": "qwen2.5-0.5b-instruct-q4_k_m.gguf",
+      "date": "2026-11-30",
+      "engines": {
+        "C": "fastgguf.c from branch rust-port @ 793f904, gcc 16.2 (w64devkit) -O3 -march=native -fopenmp",
+        "Rust": "fastgguf-rs, branch rust-port, 793f904 + the change that adds fast exp/tanh, prefetching attention kernels and the Q6_K 8-row layout"
+      },
+      "note": "C and Rust (after the changes), alternated run by run; measured right after the Rust before/after runs. Prompt 269 tokens (Llama) / ~280 (Qwen). Best prompt and best generation speed are each the best of 3 runs.",
+      "file_gb": 0.49,
+      "gpu": "off",
+      "spec": "default (up to 7)",
+      "generated_tokens": 64,
+      "best": {
+        "C": {
+          "prompt_tok_s": 317.85,
+          "gen_tok_s": 36.69
+        },
+        "Rust": {
+          "prompt_tok_s": 269.73,
+          "gen_tok_s": 73.86
+        }
+      },
+      "runs": {
+        "C": [
+          {
+            "prompt_tok_s": 317.85,
+            "gen_tok_s": 36.51,
+            "guesses_kept": 3,
+            "guesses": 3,
+            "tok_per_step": 1.05
+          },
+          {
+            "prompt_tok_s": 312.99,
+            "gen_tok_s": 36.69,
+            "guesses_kept": 3,
+            "guesses": 4,
+            "tok_per_step": 1.05
+          },
+          {
+            "prompt_tok_s": 296.62,
+            "gen_tok_s": 33.01,
+            "guesses_kept": 6,
+            "guesses": 9,
+            "tok_per_step": 1.1
+          }
+        ],
+        "Rust": [
+          {
+            "prompt_tok_s": 269.73,
+            "gen_tok_s": 73.86,
+            "guesses_kept": 9,
+            "guesses": 20,
+            "tok_per_step": 1.16
+          },
+          {
+            "prompt_tok_s": 232.59,
+            "gen_tok_s": 67.73,
+            "guesses_kept": 9,
+            "guesses": 19,
+            "tok_per_step": 1.16
+          },
+          {
+            "prompt_tok_s": 242.95,
+            "gen_tok_s": 60.62,
+            "guesses_kept": 9,
+            "guesses": 19,
+            "tok_per_step": 1.16
+          }
+        ]
+      }
+    },
+    {
+      "model": "qwen2.5-0.5b-instruct-q4_k_m.gguf",
+      "date": "2026-11-30",
+      "engines": {
+        "C": "fastgguf.c from branch rust-port @ 793f904, gcc 16.2 (w64devkit) -O3 -march=native -fopenmp",
+        "Rust": "fastgguf-rs, branch rust-port, 793f904 + the change that adds fast exp/tanh, prefetching attention kernels and the Q6_K 8-row layout"
+      },
+      "note": "C and Rust (after the changes), alternated run by run; measured right after the Rust before/after runs. Prompt 269 tokens (Llama) / ~280 (Qwen). Best prompt and best generation speed are each the best of 3 runs.",
+      "file_gb": 0.49,
+      "gpu": "off",
+      "spec": "off (FASTGGUF_SPEC=0)",
+      "generated_tokens": 64,
+      "best": {
+        "C": {
+          "prompt_tok_s": 298.98,
+          "gen_tok_s": 34.89
+        },
+        "Rust": {
+          "prompt_tok_s": 258.72,
+          "gen_tok_s": 62.52
+        }
+      },
+      "runs": {
+        "C": [
+          {
+            "prompt_tok_s": 287.25,
+            "gen_tok_s": 33.55
+          },
+          {
+            "prompt_tok_s": 298.98,
+            "gen_tok_s": 34.89
+          },
+          {
+            "prompt_tok_s": 297.54,
+            "gen_tok_s": 33.81
+          }
+        ],
+        "Rust": [
+          {
+            "prompt_tok_s": 240.12,
+            "gen_tok_s": 62.52
+          },
+          {
+            "prompt_tok_s": 247.73,
+            "gen_tok_s": 58.78
+          },
+          {
+            "prompt_tok_s": 258.72,
+            "gen_tok_s": 56.72
+          }
+        ]
+      }
+    },
+    {
+      "model": "qwen2.5-0.5b-instruct-q6_k.gguf",
+      "date": "2026-11-30",
+      "engines": {
+        "C": "fastgguf.c from branch rust-port @ 793f904, gcc 16.2 (w64devkit) -O3 -march=native -fopenmp",
+        "Rust": "fastgguf-rs, branch rust-port, 793f904 + the change that adds fast exp/tanh, prefetching attention kernels and the Q6_K 8-row layout"
+      },
+      "note": "C and Rust (after the changes), alternated run by run; measured right after the Rust before/after runs. Prompt 269 tokens (Llama) / ~280 (Qwen). Best prompt and best generation speed are each the best of 3 runs.",
+      "file_gb": 0.65,
+      "gpu": "off",
+      "spec": "default (up to 7)",
+      "generated_tokens": 64,
+      "best": {
+        "C": {
+          "prompt_tok_s": 322.62,
+          "gen_tok_s": 35.02
+        },
+        "Rust": {
+          "prompt_tok_s": 346.43,
+          "gen_tok_s": 73.92
+        }
+      },
+      "runs": {
+        "C": [
+          {
+            "prompt_tok_s": 308.91,
+            "gen_tok_s": 35.02,
+            "guesses_kept": 6,
+            "guesses": 10,
+            "tok_per_step": 1.1
+          },
+          {
+            "prompt_tok_s": 322.62,
+            "gen_tok_s": 34.49,
+            "guesses_kept": 6,
+            "guesses": 13,
+            "tok_per_step": 1.1
+          },
+          {
+            "prompt_tok_s": 292.53,
+            "gen_tok_s": 34.76,
+            "guesses_kept": 5,
+            "guesses": 8,
+            "tok_per_step": 1.08
+          }
+        ],
+        "Rust": [
+          {
+            "prompt_tok_s": 346.43,
+            "gen_tok_s": 73.61,
+            "guesses_kept": 8,
+            "guesses": 15,
+            "tok_per_step": 1.14
+          },
+          {
+            "prompt_tok_s": 266.26,
+            "gen_tok_s": 62.31,
+            "guesses_kept": 7,
+            "guesses": 15,
+            "tok_per_step": 1.12
+          },
+          {
+            "prompt_tok_s": 327.74,
+            "gen_tok_s": 73.92,
+            "guesses_kept": 7,
+            "guesses": 15,
+            "tok_per_step": 1.12
+          }
+        ]
+      }
+    },
+    {
+      "model": "qwen2.5-0.5b-instruct-q6_k.gguf",
+      "date": "2026-11-30",
+      "engines": {
+        "C": "fastgguf.c from branch rust-port @ 793f904, gcc 16.2 (w64devkit) -O3 -march=native -fopenmp",
+        "Rust": "fastgguf-rs, branch rust-port, 793f904 + the change that adds fast exp/tanh, prefetching attention kernels and the Q6_K 8-row layout"
+      },
+      "note": "C and Rust (after the changes), alternated run by run; measured right after the Rust before/after runs. Prompt 269 tokens (Llama) / ~280 (Qwen). Best prompt and best generation speed are each the best of 3 runs.",
+      "file_gb": 0.65,
+      "gpu": "off",
+      "spec": "off (FASTGGUF_SPEC=0)",
+      "generated_tokens": 64,
+      "best": {
+        "C": {
+          "prompt_tok_s": 318.35,
+          "gen_tok_s": 34.76
+        },
+        "Rust": {
+          "prompt_tok_s": 341.49,
+          "gen_tok_s": 69.71
+        }
+      },
+      "runs": {
+        "C": [
+          {
+            "prompt_tok_s": 312.0,
+            "gen_tok_s": 34.38
+          },
+          {
+            "prompt_tok_s": 318.35,
+            "gen_tok_s": 34.76
+          },
+          {
+            "prompt_tok_s": 212.75,
+            "gen_tok_s": 27.02
+          }
+        ],
+        "Rust": [
+          {
+            "prompt_tok_s": 341.49,
+            "gen_tok_s": 69.71
+          },
+          {
+            "prompt_tok_s": 290.65,
+            "gen_tok_s": 65.25
+          },
+          {
+            "prompt_tok_s": 200.74,
+            "gen_tok_s": 57.23
+          }
+        ]
+      }
     }
   ]
 }

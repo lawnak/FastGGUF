@@ -583,7 +583,7 @@ impl Model {
             }
         }
 
-        // Q4_K and Q4_0 matrices on the CPU re-arranged 8 rows side by side for the generation kernels
+        // Q4_K, Q6_K and Q4_0 matrices on the CPU re-arranged 8 rows side by side for the generation kernels
         if !env_is("FASTGGUF_REPACK", "0") {
             let t0 = Instant::now();
             let mut ids: Vec<usize> = Vec::new();
@@ -607,7 +607,7 @@ impl Model {
             }
             if n > 0 {
                 println!(
-                    "[repack] {n} Q4_K / Q4_0 tensors ({:.0} MB) arranged for the 8-row kernel in {:.1}s",
+                    "[repack] {n} Q4_K / Q6_K / Q4_0 tensors ({:.0} MB) arranged for the 8-row kernel in {:.1}s",
                     bytes as f64 / 1048576.0,
                     t0.elapsed().as_secs_f64()
                 );
@@ -824,9 +824,9 @@ impl Model {
                 let (gate, up) = (&mut self.gate[..ffd], &mut self.up[..ffd]);
                 matvec_multi(&self.f, &mut [(&tensors[l.ffn_gate.unwrap()], &mut *gate), (&tensors[l.ffn_up.unwrap()], &mut *up)])?;
                 if self.act_gelu {
-                    gate.iter_mut().zip(up.iter()).for_each(|(g, u)| *g = ops::gelu(*g) * u);
+                    ops::gelu_mul(gate, up);
                 } else {
-                    gate.iter_mut().zip(up.iter()).for_each(|(g, u)| *g = ops::silu(*g) * u);
+                    ops::silu_mul(gate, up);
                 }
                 matvec(&tensors[l.ffn_down.unwrap()], gate, &mut self.ffn_out)?;
             }
@@ -839,7 +839,7 @@ impl Model {
             if n_ple > 0 {
                 matvec(&tensors[l.ple_inp_gate.unwrap()], &self.ffn_out, &mut self.ple_t)?;
                 let pl = &self.ple_in[il * n_ple..(il + 1) * n_ple];
-                self.ple_t.iter_mut().zip(pl).for_each(|(t, p)| *t = ops::gelu(*t) * p);
+                ops::gelu_mul(&mut self.ple_t, pl);
                 matvec(&tensors[l.ple_proj.unwrap()], &self.ple_t, &mut self.ple_t2)?;
                 ops::rmsnorm_w(&mut self.ple_t2, l.ple_post_norm.as_ref().unwrap(), eps);
                 self.ffn_out.iter_mut().zip(&self.ple_t2).for_each(|(o, p)| *o += p);
@@ -856,7 +856,7 @@ impl Model {
         matvec(&tensors[self.output], &self.x, &mut self.logits)?;
         if self.final_softcap > 0.0 {
             let cp = self.final_softcap;
-            self.logits.iter_mut().for_each(|v| *v = cp * (*v / cp).tanh());
+            ops::softcap(&mut self.logits, cp);
         }
         Ok(())
     }
@@ -1107,9 +1107,9 @@ impl Model {
                 each_row(&mut bb.gate, lf, nb, |b, g| {
                     let u = &up[b * lf..b * lf + fd];
                     if gelu {
-                        g[..fd].iter_mut().zip(u).for_each(|(g, u)| *g = ops::gelu(*g) * u);
+                        ops::gelu_mul(&mut g[..fd], u);
                     } else {
-                        g[..fd].iter_mut().zip(u).for_each(|(g, u)| *g = ops::silu(*g) * u);
+                        ops::silu_mul(&mut g[..fd], u);
                     }
                 });
                 batch::matmul(&tensors[l.ffn_down.unwrap()], &bb.gate, lf, &mut bb.ffn, e, nb)?;
@@ -1139,7 +1139,7 @@ impl Model {
                 each_row(&mut bb.cur, e, nb, |_, c| ops::rmsnorm_w(c, on, eps));
                 batch::matmul(&tensors[self.output], &bb.cur, e, &mut self.vlogits, nv, nb)?;
                 if cp > 0.0 {
-                    each_row(&mut self.vlogits, nv, nb, |_, r| r.iter_mut().for_each(|v| *v = cp * (*v / cp).tanh()));
+                    each_row(&mut self.vlogits, nv, nb, |_, r| ops::softcap(r, cp));
                 }
                 return Ok(());
             }
@@ -1150,7 +1150,7 @@ impl Model {
         matvec(&tensors[self.output], &self.x, &mut self.logits)?;
         if self.final_softcap > 0.0 {
             let cp = self.final_softcap;
-            self.logits.iter_mut().for_each(|v| *v = cp * (*v / cp).tanh());
+            ops::softcap(&mut self.logits, cp);
         }
         Ok(())
     }
@@ -1250,6 +1250,28 @@ impl Attn<'_> {
         SCORES.with(|s| {
             let mut s = s.borrow_mut();
             s.resize(np, 0.0);
+            // float cache with AVX: the kernels that prefetch the rows ahead (same results).
+            // The positions are a ring of cap slots: at most two runs of consecutive slots
+            #[cfg(target_arch = "x86_64")]
+            if !self.kvq && crate::simd::avx2() {
+                let s0 = start % cap;
+                let n1 = np.min(cap - s0);
+                let runs = [(s0, 0, n1), (0, n1, np - n1)];
+                let (ck, cv) = (&self.ck[kvh * hd..], &self.cv[kvh * hd..]);
+                for &(slot, o, n) in &runs {
+                    // SAFETY: the CPU has the kernel set's features; the runs stay inside the cache
+                    unsafe {
+                        crate::simd::simd_call!(attn_scores(qh, &ck[slot * kv_dim..], kv_dim, self.qk_scale, &mut s[o..o + n]))
+                    };
+                }
+                ops::softmax(&mut s[..np]);
+                oh.fill(0.0);
+                for &(slot, o, n) in &runs {
+                    // SAFETY: as above
+                    unsafe { crate::simd::simd_call!(attn_values(&s[o..o + n], &cv[slot * kv_dim..], kv_dim, oh)) };
+                }
+                return;
+            }
             for p in start..=pos {
                 let slot = p % cap;
                 let d = if self.kvq {

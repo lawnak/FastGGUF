@@ -34,7 +34,7 @@ fastgguf selftest
 | GGUF reader (mmap), `inspect`, `dump` | done — output identical to the C version |
 | All quant types: F32 F16 BF16 Q4_0 Q4_1 Q5_0 Q5_1 Q8_0 Q2_K Q3_K Q4_K Q5_K Q6_K IQ4_NL IQ4_XS | done |
 | CPU kernels: AVX2, AVX-VNNI, AVX-512 VNNI — all in one binary, the best one picked at start-up | done |
-| Q4_K / Q4_0 8-row repacked kernels | done |
+| Q4_K / Q6_K / Q4_0 8-row repacked kernels | done (Q6_K: Rust only) |
 | Gemma 3/4, Qwen2/3, Qwen3 MoE, Llama/Mistral forward pass (see [Supported models](#supported-models)) | done |
 | Tokenizer (SPM + BPE), chat templates, sampler, terminal chat | done |
 | TurboQuant KV cache (`FASTGGUF_KV=turbo…`) | done |
@@ -68,6 +68,20 @@ What made the kernels fast (worth knowing before changing `simd.rs`):
   becomes a chain of dependent additions. Q2_K/Q3_K collect them per block and add them as one vector.
 - **`cvtss2si` for rounding** in the activation quantizer (`quant::rnd`): `round_ties_even()`
   is a library call per value on the baseline x86-64 target.
+- **No `f32::exp` / `tanh` in loops.** With the GNU toolchain each call goes to MinGW's libm and
+  costs about 40 ns. SiLU over Llama 3.2 1B's 8192 FFN values took 0.4–0.6 ms per layer, about a
+  fifth of each token. `ops::exp` / `ops::tanh` use only float and integer operations (Cephes
+  polynomial, relative error ~1e-7). Loops of them vectorize, and `simd.rs` builds them once
+  per kernel set (`silu_mul`, `gelu_mul`, `exp_sum`, `softcap`). Every kernel set gives the same
+  bits, because Rust never fuses a·b+c.
+- **Prefetch the KV cache in attention** (`attn_scores` / `attn_values`). One head's rows are
+  `kv_dim` floats apart, too far apart for the hardware prefetcher, so each 64-value row waited
+  on memory (~22 ns). The kernels ask for the row 16 positions ahead and keep the output
+  values in registers. Same FMA order as before, so the results are the same bits.
+- **Q6_K in the 8-row layout too** (`repack::Q6Kx8`). This is the "several weight rows per kernel
+  call" tiling from bitnet.cpp. The -32 offset of Q6_K is folded into the integer sums by
+  starting each sub-block at -32·Σy (the activation's block sums). Llama's Q6_K `ffn_down` went
+  from ~31 to ~39 GB/s.
 
 Differences from the C server: requests are parsed with a real JSON parser (`content` may also be
 a list of text parts), and a streamed reply never splits a UTF-8 character across two chunks.
@@ -81,9 +95,29 @@ C and Rust on the same laptop and the same GGUF files:
 - **GPU:** NVIDIA GeForce MX450, 2 GB
 - **OS:** Windows 11
 
-`fastgguf chat model.gguf 2048 --temp 0 --max-tokens 64` with a ~290–305-token prompt, 8 threads.
+`fastgguf chat model.gguf 2048 --temp 0 --max-tokens 64` with a ~270–305-token prompt, 8 threads.
 C and Rust took turns, 3 runs each, best run kept. Tokens per second, faster one in bold.
 Raw data, every run: [`docs/benchmark-rust.json`](../docs/benchmark-rust.json).
+
+**CPU, measured 2026-11-30** (`FASTGGUF_GPU=off`). C is `fastgguf.c` from this branch at
+`793f904`, gcc 16.2 (w64devkit) `-O3 -march=native -fopenmp`. Rust includes the fast exp, the
+prefetching attention and the Q6_K 8-row layout (see the list above). The last column is Rust
+just before those changes, measured in a second round that alternated old and new builds.
+
+| Model | Weights | File | Guessing | Prompt C / Rust | Generation C / Rust | Rust generation before → after |
+|---|---|---|---|---|---|---|
+| Llama 3.2 1B Instruct | Q4_K_M | 0.81 GB | on (default) | **206** / 171 | 31.3 / **45.5** | 31.9 → 48.7 |
+| Llama 3.2 1B Instruct | Q4_K_M | 0.81 GB | off | **213** / 182 | 30.6 / **46.5** | 31.1 → 46.8 |
+| Qwen2.5 0.5B Instruct | Q4_K_M\*\* | 0.49 GB | on (default) | **318** / 270 | 36.7 / **73.9** | 45.7 → 67.1 |
+| Qwen2.5 0.5B Instruct | Q4_K_M\*\* | 0.49 GB | off | **299** / 259 | 34.9 / **62.5** | 43.1 → 67.6 |
+| Qwen2.5 0.5B Instruct | Q6_K\* | 0.65 GB | on (default) | 323 / **346** | 35.0 / **73.9** | 45.8 → 74.3 |
+| Qwen2.5 0.5B Instruct | Q6_K\* | 0.65 GB | off | 318 / **342** | 34.8 / **69.7** | 44.6 → 71.8 |
+
+At `--temp 0` the replies of Rust before and after are the same word for word for Qwen Q4_K_M; for
+Llama and Qwen Q6_K they part after about 46–51 words (float rounding: `ops::exp` differs from
+libm by ~1e-7, which tips a near-tie between two tokens).
+
+**Earlier measurements** (GPU and Gemma; the CPU rows are before the changes above):
 
 | Model | Weights | File | Device | Prompt C / Rust | Generation C / Rust |
 |---|---|---|---|---|---|
@@ -101,9 +135,19 @@ both built from this branch at `d703a7f`.
 \* `qwen2.5-0.5b-instruct-q6_k.gguf` from Qwen's own repo: only the 24 `ffn_down` tensors are
 Q6_K. The other 146 weight tensors are Q8_0, because Qwen's width of 896 is not a multiple of
 the 256-value Q6_K block. This row mostly measures Q8_0.
+\*\* `qwen2.5-0.5b-instruct-q4_k_m.gguf`, also from Qwen: for the same reason most of its
+weights are Q5_0 (some `attn_v` and the output head are Q8_0). Only `ffn_down` is Q4_K or Q6_K.
 
 What the numbers say:
 
+- **Since 2026-11-30, Rust generates 1.5× (Llama Q4_K_M) to 2× (Qwen 0.5B) as fast as C.** The
+  speed-up over the previous Rust build is 47–62 %. It comes from three places, found by
+  timing each step of a token. SiLU spent ~40 ns per value in libm's `expf`, a fifth of
+  every Llama token. Attention waited on memory for every cache row. Q6_K used the one-row
+  kernel. The C version computes SiLU the same way (one thread, `expf` per value in
+  `forward`), so the fast exp should help it as well. Its attention was already vectorized
+  (`softmax_vec`, `attn_rows`), and Q6_K is one-row there too. C still reads Q4_K_M prompts
+  15–20 % faster.
 - **Q2_K / Q3_K (Gemma 3 1B):** Rust and C are even; the gaps are smaller than the run-to-run noise
   (prompt varied 40–58 tok/s between runs).
 - **Q8_0 / Q6_K (Qwen2.5 0.5B): Rust generates faster, C reads the prompt faster.** In generation
@@ -112,9 +156,9 @@ What the numbers say:
   step). At `--temp 0` the two engines did not write exactly the same reply (they part after
   about 13 tokens), so the guessing numbers compare slightly different texts. Prompt reading is
   about 30 % slower in Rust (233–258 vs 346–373 tok/s with guessing off).
-- **Q4_K_M (Llama 3.2 1B): Rust is slower** — about 27 % in generation and about 45 % in prompt
-  reading. This held in every run (C 35–36 vs Rust 24–26 tok/s), so it is a real gap in the Rust
-  Q4_K path, not noise. Q4_K_M files are the most common, so this is the first thing to fix.
+- **Q4_K_M (Llama 3.2 1B), before 2026-11-30: Rust was slower**, about 27 % in generation (C
+  35–36 vs Rust 24–26 tok/s in every run). The timing above showed the cause: SiLU and attention,
+  not the Q4_K kernels.
 - **The MX450 is slower than the CPU** for both engines and every model (5–15 vs 21–58 tok/s): it is a
   small GPU on a narrow memory bus. For Gemma it is worse still: its Q2_K / Q3_K weights stay on
   the CPU, so data goes back and forth for every layer. On a laptop like this, use `FASTGGUF_GPU=off`. A desktop GPU with fast
@@ -222,7 +266,7 @@ Build from PowerShell or cmd, not Git Bash: Git Bash's `link` command hides the 
 | `FASTGGUF_GPU_LAYERS=<n>` | offload exactly n layers (n > layer count: the output head too) |
 | `FASTGGUF_KV=turbo` / `turbo8` / `turbo4` / `turbo2` | TurboQuant compressed KV cache |
 | `FASTGGUF_CPU=generic` / `avx2` / `avxvnni` / `avx512` | force a CPU kernel set |
-| `FASTGGUF_REPACK=0` | do not re-arrange Q4_K / Q4_0 weights |
+| `FASTGGUF_REPACK=0` | do not re-arrange Q4_K / Q6_K / Q4_0 weights (the re-arranged copy takes about as much RAM as those weights in the file) |
 | `FASTGGUF_BATCH=0` | read prompts token by token (same results, slower) |
 | `FASTGGUF_SPEC=<n>` / `0` | most tokens guessed per step (default 7 on the CPU, off on the GPU) / token by token |
 | `FASTGGUF_SPEC_DEBUG=1` | print step times and how often guesses were right |
@@ -238,7 +282,7 @@ src/cli.rs        chat / inspect / dump
 src/gguf.rs       GGUF reader
 src/quant.rs      types, fp16, dequantization, portable dot kernels
 src/simd.rs       AVX2 / AVX-VNNI / AVX-512 kernels (one template, built 3 times) + CPU detection
-src/repack.rs     Q4_K / Q4_0 8-row layout
+src/repack.rs     Q4_K / Q6_K / Q4_0 8-row layout
 src/matvec.rs     multi-threaded matrix × vector (several matrices with the same input in one loop, 1–8 inputs;
                   for several inputs each weight block is unpacked once for up to 4 of them)
 src/pool.rs       threads for token generation and checking guesses: wait without sleeping between matrices

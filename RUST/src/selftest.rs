@@ -137,7 +137,7 @@ fn test_kernels(rng: &mut Rng, fails: &mut i32) {
 }
 
 fn test_repack(rng: &mut Rng, fails: &mut i32) {
-    for typ in [T_Q4_K, T_Q4_0] {
+    for typ in [T_Q4_K, T_Q6_K, T_Q4_0] {
         let (cols, rows) = (512, 24);
         let mut data = Vec::new();
         for _ in 0..rows {
@@ -187,6 +187,7 @@ fn test_few(rng: &mut Rng, fails: &mut i32) {
         (T_Q6_K, false),
         (T_Q4_1, false), // no few-input kernel: input by input
         (T_Q4_K, true),
+        (T_Q6_K, true),
         (T_Q4_0, true),
     ];
     for (typ, rp) in types {
@@ -364,6 +365,107 @@ fn test_rope(rng: &mut Rng, fails: &mut i32) {
     report("rope linear scale", same < 1e-5 && diff > 0.1, format!("same={same:.1e} changed={diff:.2}"), fails);
 }
 
+fn test_ops(rng: &mut Rng, fails: &mut i32) {
+    // exp / tanh against f64 over the whole useful range, plus the edges
+    let mut xs: Vec<f32> = (-8700..=8800).map(|i| i as f32 * 0.01).collect();
+    xs.extend((0..4000).map(|_| rng.x() * 4.0));
+    xs.extend([0.0, -0.0, 1e-8, -1e-8, 0.0625, -0.0625, 0.06249, 86.0, -86.0, 88.0]);
+    let (mut e_exp, mut e_tanh) = (0.0f64, 0.0f64);
+    for &x in &xs {
+        if x >= -86.0 {
+            let r = (x as f64).exp();
+            e_exp = e_exp.max(((ops::exp(x) as f64 - r) / r).abs());
+        }
+        e_tanh = e_tanh.max((ops::tanh(x) as f64 - (x as f64).tanh()).abs());
+    }
+    let edges = ops::exp(-100.0) == 0.0
+        && ops::exp(f32::NEG_INFINITY) == 0.0
+        && ops::exp(200.0).is_finite()
+        && ops::tanh(50.0) == 1.0
+        && ops::tanh(-50.0) == -1.0
+        && ops::tanh(0.0) == 0.0;
+    report("exp / tanh", e_exp < 3e-7 && e_tanh < 3e-7 && edges, format!("max rel={e_exp:.1e} abs={e_tanh:.1e}"), fails);
+
+    // SiLU / GELU / softmax / softcap: close to the f64 formulas, and the same bits on every kernel set
+    let n = 8192 + 5;
+    let g: Vec<f32> = (0..n).map(|_| rng.x() * 12.0).collect();
+    let u: Vec<f32> = (0..n).map(|_| rng.x()).collect();
+    let run = || {
+        let (mut s, mut ge, mut sm, mut sc) = (g.clone(), g.clone(), g.clone(), g.clone());
+        ops::silu_mul(&mut s, &u);
+        ops::gelu_mul(&mut ge, &u);
+        ops::softmax(&mut sm[..1000]);
+        ops::softcap(&mut sc, 30.0);
+        [s, ge, sm, sc]
+    };
+    let mut first: Option<[Vec<f32>; 4]> = None;
+    for l in levels() {
+        simd::set_level(l);
+        let r = run();
+        let mut err = [0.0f64; 4];
+        let smx = g[..1000].iter().fold(f64::NEG_INFINITY, |a, &b| a.max(b as f64));
+        let ssum: f64 = g[..1000].iter().map(|&v| (v as f64 - smx).exp()).sum();
+        for i in 0..n {
+            let (x, uu) = (g[i] as f64, u[i] as f64);
+            let silu = x / (1.0 + (-x).exp()) * uu;
+            let gelu = 0.5 * x * (1.0 + (0.797_884_560_802_865_4 * (x + 0.044715 * x * x * x)).tanh()) * uu;
+            // error relative to the value, or absolute below 1
+            let e = |a: f32, b: f64| (a as f64 - b).abs() / b.abs().max(1.0);
+            err[0] = err[0].max(e(r[0][i], silu));
+            err[1] = err[1].max(e(r[1][i], gelu));
+            if i < 1000 {
+                err[2] = err[2].max(e(r[2][i], (x - smx).exp() / ssum));
+            }
+            err[3] = err[3].max(e(r[3][i], 30.0 * (x / 30.0).tanh()));
+        }
+        let same = match &first {
+            None => true,
+            Some(f) => (0..4).all(|k| f[k].iter().zip(&r[k]).all(|(a, b)| a.to_bits() == b.to_bits())),
+        };
+        let ok = err[0] < 1e-6 && err[1] < 1e-6 && err[2] < 1e-7 && err[3] < 1e-6 && same;
+        report(
+            &format!("silu/gelu/softmax [{}]", short(l)),
+            ok,
+            format!("err {:.0e} {:.0e} {:.0e} {:.0e}{}", err[0], err[1], err[2], err[3], if same { "" } else { " differs from generic" }),
+            fails,
+        );
+        if first.is_none() {
+            first = Some(r);
+        }
+    }
+}
+
+/// the attention kernels that prefetch the cache: the same bits as dot_f32 / axpy row by row
+#[cfg(target_arch = "x86_64")]
+fn test_attn(rng: &mut Rng, fails: &mut i32) {
+    use crate::simd::simd_call;
+    for l in levels().into_iter().filter(|&l| l >= Level::Avx2) {
+        simd::set_level(l);
+        let mut diff = 0;
+        for hd in [64usize, 80, 128, 256] {
+            let (stride, n) = (hd * 3 + 8, 37);
+            let q: Vec<f32> = (0..hd).map(|_| rng.x()).collect();
+            let k: Vec<f32> = (0..n * stride).map(|_| rng.x()).collect();
+            let w: Vec<f32> = (0..n).map(|i| if i % 7 == 3 { 0.0 } else { rng.x() }).collect();
+            let mut s = vec![0.0f32; n];
+            // SAFETY: AVX level checked above; k holds n rows
+            unsafe { simd_call!(attn_scores(&q, &k, stride, 0.125, &mut s)) };
+            let mut o = vec![0.0f32; hd];
+            unsafe { simd_call!(attn_values(&w, &k, stride, &mut o)) };
+            let mut o_ref = vec![0.0f32; hd];
+            for i in 0..n {
+                let row = &k[i * stride..i * stride + hd];
+                diff += (s[i].to_bits() != (crate::matvec::dot_f32(&q, row) * 0.125).to_bits()) as usize;
+                if w[i] != 0.0 {
+                    crate::matvec::axpy(&mut o_ref, w[i], row);
+                }
+            }
+            diff += o.iter().zip(&o_ref).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+        }
+        report(&format!("attention kernels [{}]", short(l)), diff == 0, format!("{diff} values differ from dot/axpy"), fails);
+    }
+}
+
 fn test_kvq(rng: &mut Rng, fails: &mut i32) {
     let hd = 128;
     let x: Vec<f32> = (0..hd).map(|_| rng.x()).collect();
@@ -426,6 +528,9 @@ pub fn cmd_selftest() -> i32 {
     test_draft(&mut fails);
     test_sampler(&mut fails);
     test_rope(&mut rng, &mut fails);
+    test_ops(&mut rng, &mut fails);
+    #[cfg(target_arch = "x86_64")]
+    test_attn(&mut rng, &mut fails);
     test_kvq(&mut rng, &mut fails);
     simd::set_level(start);
 

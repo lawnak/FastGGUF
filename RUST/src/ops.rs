@@ -19,14 +19,141 @@ pub fn rmsnorm_plain(x: &mut [f32], eps: f32) {
     }
 }
 
-#[inline]
-pub fn gelu(x: f32) -> f32 {
-    0.5 * x * (1.0 + (0.797_884_6_f32 * (x + 0.044715 * x * x * x)).tanh())
+// ---- exp / tanh without library calls ----
+// The libm of the Windows GNU toolchain takes about 40 ns per expf, and a call per value also
+// keeps loops from vectorizing: SiLU over Llama 3.2 1B's 8192 FFN values cost 0.4-0.6 ms per
+// layer, a fifth of each generated token. These use only float/integer operations, so loops of
+// them become SIMD code. Rust never fuses a·b+c, so every kernel set (generic, AVX2, AVX-512)
+// gives the same bits.
+
+/// e^x. Cephes expf: x = n·ln2 + r with |r| ≤ ln2/2, then a degree-6 polynomial for e^r and
+/// 2^n built from its exponent bits; relative error about 1e-7. Below -86 the result is 0
+/// (e^-86 ≈ 4e-38; staying above that keeps clear of slow denormals), above 88 it is e^88.
+#[inline(always)]
+pub fn exp(x: f32) -> f32 {
+    const LOG2E: f32 = std::f32::consts::LOG2_E;
+    const LN2_HI: f32 = 0.693_359_4; // ln 2 in few mantissa bits: n·LN2_HI is exact
+    const LN2_LO: f32 = -2.121_944_4e-4; // ln 2 - LN2_HI
+    const MAGIC: f32 = 12_582_912.0; // 1.5·2^23: adding it rounds to an integer
+    let xc = if x > 88.0 { 88.0 } else if x < -86.0 { -86.0 } else { x };
+    let t = xc * LOG2E + MAGIC;
+    let n = t - MAGIC; // round(x·log2 e)
+    let r = xc - n * LN2_HI - n * LN2_LO;
+    let p = ((((1.987_569_2e-4 * r + 1.398_199_9e-3) * r + 8.333_452e-3) * r + 4.166_579_6e-2) * r + 1.666_666_5e-1) * r
+        + 5.000_000_1e-1;
+    let er = p * (r * r) + r + 1.0;
+    // t's mantissa holds n: 2^n = exponent field n + 127
+    let ni = (t.to_bits() as i32).wrapping_sub(0x4B40_0000);
+    let y = er * f32::from_bits(((ni + 127) as u32) << 23);
+    if x < -86.0 {
+        0.0
+    } else {
+        y
+    }
 }
 
-#[inline]
+/// tanh x: (1 - e^-2|x|) / (1 + e^-2|x|) with the sign of x; the Taylor series near 0, where
+/// that difference would lose digits. Absolute error about 1e-7.
+#[inline(always)]
+pub fn tanh(x: f32) -> f32 {
+    let a = x.abs();
+    let e = exp(-2.0 * a);
+    let big = (1.0 - e) / (1.0 + e);
+    let x2 = x * x;
+    let small = x * (1.0 + x2 * (-1.0 / 3.0 + x2 * (2.0 / 15.0 + x2 * (-17.0 / 315.0))));
+    if a < 0.0625 {
+        small
+    } else {
+        big.copysign(x)
+    }
+}
+
+#[inline(always)]
+pub fn gelu(x: f32) -> f32 {
+    0.5 * x * (1.0 + tanh(0.797_884_6_f32 * (x + 0.044715 * x * x * x)))
+}
+
+#[inline(always)]
 pub fn silu(x: f32) -> f32 {
-    x / (1.0 + (-x).exp())
+    x / (1.0 + exp(-x))
+}
+
+// the loops below are also compiled for each AVX kernel set (simd.rs `silu_mul` …), where they
+// become 8-wide; the generic versions are SSE2 4-wide
+
+#[inline(always)]
+pub fn silu_mul_loop(g: &mut [f32], u: &[f32]) {
+    g.iter_mut().zip(u).for_each(|(g, u)| *g = silu(*g) * u);
+}
+
+#[inline(always)]
+pub fn gelu_mul_loop(g: &mut [f32], u: &[f32]) {
+    g.iter_mut().zip(u).for_each(|(g, u)| *g = gelu(*g) * u);
+}
+
+#[inline(always)]
+pub fn softcap_loop(v: &mut [f32], cp: f32) {
+    let inv = 1.0 / cp;
+    v.iter_mut().for_each(|v| *v = cp * tanh(*v * inv));
+}
+
+/// s[i] = e^(s[i] - mx); returns their sum (8 partial sums, added in a fixed order)
+#[inline(always)]
+pub fn exp_sum_loop(s: &mut [f32], mx: f32) -> f32 {
+    let mut acc = [0.0f32; 8];
+    let mut ch = s.chunks_exact_mut(8);
+    for c in &mut ch {
+        for i in 0..8 {
+            c[i] = exp(c[i] - mx);
+            acc[i] += c[i];
+        }
+    }
+    let mut rest = 0.0f32;
+    for v in ch.into_remainder() {
+        *v = exp(*v - mx);
+        rest += *v;
+    }
+    ((acc[0] + acc[4]) + (acc[1] + acc[5])) + ((acc[2] + acc[6]) + (acc[3] + acc[7])) + rest
+}
+
+/// g[i] = silu(g[i]) · u[i] (the gated FFN)
+pub fn silu_mul(g: &mut [f32], u: &[f32]) {
+    #[cfg(target_arch = "x86_64")]
+    if crate::simd::avx2() {
+        // SAFETY: the CPU has the features of the kernel set in use
+        return unsafe { crate::simd::simd_call!(silu_mul(g, u)) };
+    }
+    silu_mul_loop(g, u)
+}
+
+/// g[i] = gelu(g[i]) · u[i]
+pub fn gelu_mul(g: &mut [f32], u: &[f32]) {
+    #[cfg(target_arch = "x86_64")]
+    if crate::simd::avx2() {
+        // SAFETY: as above
+        return unsafe { crate::simd::simd_call!(gelu_mul(g, u)) };
+    }
+    gelu_mul_loop(g, u)
+}
+
+/// v[i] = cp · tanh(v[i] / cp) (final logit soft-capping)
+pub fn softcap(v: &mut [f32], cp: f32) {
+    #[cfg(target_arch = "x86_64")]
+    if crate::simd::avx2() {
+        // SAFETY: as above
+        return unsafe { crate::simd::simd_call!(softcap(v, cp)) };
+    }
+    softcap_loop(v, cp)
+}
+
+/// s[i] = e^(s[i] - mx), returns the sum
+pub fn exp_sum(s: &mut [f32], mx: f32) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    if crate::simd::avx2() {
+        // SAFETY: as above
+        return unsafe { crate::simd::simd_call!(exp_sum(s, mx)) };
+    }
+    exp_sum_loop(s, mx)
 }
 
 /// RoPE on the first n_rot dims of each head of x (length = heads × head_dim)
@@ -67,11 +194,7 @@ pub fn apply_rope(
 
 pub fn softmax(s: &mut [f32]) {
     let mx = s.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-    let mut sum = 0.0f32;
-    for v in s.iter_mut() {
-        *v = (*v - mx).exp();
-        sum += *v;
-    }
+    let sum = exp_sum(s, mx);
     if sum > 0.0 {
         let inv = 1.0 / sum;
         for v in s.iter_mut() {

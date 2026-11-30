@@ -251,6 +251,7 @@ pub fn matvec_many(x: &[f32], ldx: usize, nb: usize, mats: &mut [(&Tensor, &mut 
                 Act::Q8K
             }
             Some(Repacked::Q40(_)) => Act::Q8,
+            Some(Repacked::Q6K(_)) => Act::Q8K,
             None => act_kind(t.typ, cols),
         };
         for (b, a) in acts.iter_mut().enumerate() {
@@ -319,6 +320,22 @@ pub fn matvec_many(x: &[f32], ldx: usize, nb: usize, mats: &mut [(&Tensor, &mut 
                     }
                     for (b, a) in acts.iter().enumerate() {
                         repack::dot_q40x8(w, &a.q8, unsafe { p.out.part(b * p.ld + g * 8, 8) });
+                    }
+                }
+            }
+            Some(Repacked::Q6K(v)) => {
+                let nbk = cols / 256;
+                for g in r0 / 8..(r0 + nr) / 8 {
+                    let w = &v[g * nbk..(g + 1) * nbk];
+                    #[cfg(target_arch = "x86_64")]
+                    if many {
+                        // SAFETY: as above
+                        unsafe { crate::simd::simd_call!(dot_q6kx8_many(w, &y8k, &mut o8[..nb])) };
+                        put8(g, &o8[..nb]);
+                        continue;
+                    }
+                    for (b, a) in acts.iter().enumerate() {
+                        repack::dot_q6kx8(w, &a.q8k, unsafe { p.out.part(b * p.ld + g * 8, 8) });
                     }
                 }
             }
