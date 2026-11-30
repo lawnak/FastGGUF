@@ -11,6 +11,7 @@ pub enum Tmpl {
     Mistral,
     Llama3,
     Gemma4,
+    Bitnet,
 }
 
 impl Tmpl {
@@ -21,6 +22,7 @@ impl Tmpl {
             Tmpl::Mistral => "mistral",
             Tmpl::Llama3 => "llama3",
             Tmpl::Gemma4 => "gemma4",
+            Tmpl::Bitnet => "bitnet",
         }
     }
 }
@@ -150,7 +152,12 @@ impl Tokenizer {
         // the chat template: from tokenizer.chat_template first, then from the vocabulary
         let cts = g.str("tokenizer.chat_template").unwrap_or("");
         let has = |s: &str| cts.contains(s);
-        t.tmpl = if has("<|turn>") {
+        // BitNet b1.58 has the Llama 3 vocabulary but not its header template (the GGUF's
+        // template text is a placeholder with "BITNETAssistant")
+        let bitnet = has("BITNET") || g.str("general.architecture").is_some_and(|a| a.starts_with("bitnet"));
+        t.tmpl = if bitnet {
+            Tmpl::Bitnet
+        } else if has("<|turn>") {
             Tmpl::Gemma4
         } else if has("<start_of_turn>") {
             Tmpl::Gemma
@@ -354,6 +361,23 @@ impl Tokenizer {
                 self.push_text(&mut b, "assistant", "");
                 self.push_special(&mut b, "<|end_header_id|>");
                 self.push_text(&mut b, "\n\n", "");
+            }
+            Tmpl::Bitnet => {
+                // the 2B-4T model card / tokenizer_config: "Role: content<|eot_id|>" for every
+                // message, then "Assistant: "
+                if close_prev {
+                    self.push_special(&mut b, "<|eot_id|>");
+                }
+                for m in msgs {
+                    let role = match m.role.as_str() {
+                        "system" => "System: ",
+                        "assistant" => "Assistant: ",
+                        _ => "User: ",
+                    };
+                    self.push_text(&mut b, role, m.content.trim());
+                    self.push_special(&mut b, "<|eot_id|>");
+                }
+                self.push_text(&mut b, "Assistant: ", "");
             }
             Tmpl::Mistral => {
                 if close_prev {

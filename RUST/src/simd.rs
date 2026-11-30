@@ -659,6 +659,85 @@ macro_rules! x86_kernels {
         hsum_ps(_mm256_sub_ps(_mm256_add_ps(acc[0], acc[1]), offacc))
     }
 
+    // ---- I2_S (BitNet b1.58) against the whole-vector int8 activation ----
+
+    /// one I2_S block (128 weights in 32 bytes) against its 128 activations: plane g of the bytes
+    /// (bits 7-6, 5-4, 3-2, 1-0) is weights 32g..32g+31, dotted into accumulator g
+    #[inline]
+    #[target_feature(enable = $feat)]
+    unsafe fn i2s_block(a: [__m256i; 4], p: *const u8, y: *const i8) -> [__m256i; 4] {
+        let (w, m) = (ldu(p), _mm256_set1_epi8(3));
+        [
+            $dp(a[0], _mm256_and_si256(_mm256_srli_epi16::<6>(w), m), ldi8(y)),
+            $dp(a[1], _mm256_and_si256(_mm256_srli_epi16::<4>(w), m), ldi8(y.add(32))),
+            $dp(a[2], _mm256_and_si256(_mm256_srli_epi16::<2>(w), m), ldi8(y.add(64))),
+            $dp(a[3], _mm256_and_si256(w, m), ldi8(y.add(96))),
+        ]
+    }
+
+    /// Σ code·q over an I2_S row of nb blocks (quant::dot_i2s_codes). The codes 0..2 are unsigned,
+    /// so they go straight into the u8 side of the int8 dot (no sign trick). Two blocks per step
+    /// with their own accumulators, so no dot waits for the one before it
+    #[target_feature(enable = $feat)]
+    pub unsafe fn dot_i2s_codes(row: &[u8], q: &[i8], nb: usize) -> i32 {
+        let (r, y) = (row.as_ptr(), q.as_ptr());
+        let z = _mm256_setzero_si256();
+        let (mut a, mut c) = ([z; 4], [z; 4]);
+        let mut b = 0;
+        while b + 2 <= nb {
+            a = i2s_block(a, r.add(32 * b), y.add(128 * b));
+            c = i2s_block(c, r.add(32 * b + 32), y.add(128 * b + 128));
+            b += 2;
+        }
+        if b < nb {
+            a = i2s_block(a, r.add(32 * b), y.add(128 * b));
+        }
+        let s0 = _mm256_add_epi32(_mm256_add_epi32(a[0], a[1]), _mm256_add_epi32(a[2], a[3]));
+        let s1 = _mm256_add_epi32(_mm256_add_epi32(c[0], c[1]), _mm256_add_epi32(c[2], c[3]));
+        hsum_i32(_mm256_add_epi32(s0, s1))
+    }
+
+    /// dot_i2s_codes for the 8 rows in w (stride bytes apart, as in the file): each activation
+    /// load serves 8 rows and one call does 8 — the row-at-a-time kernel spends as long on the
+    /// dot work as the 2-bit rows take to arrive from memory. Integer sums, so the same results
+    /// as row by row. pf: how far ahead (bytes) to prefetch the rows of a later group
+    #[target_feature(enable = $feat)]
+    pub unsafe fn dot_i2s_codes_x8(w: &[u8], stride: usize, q: &[i8], nb: usize, pf: usize) -> [i32; 8] {
+        let (w, y) = (w.as_ptr(), q.as_ptr());
+        let m = _mm256_set1_epi8(3);
+        let mut acc = [_mm256_setzero_si256(); 8];
+        for b in 0..nb {
+            let yb = y.add(128 * b);
+            let (y0, y1, y2, y3) = (ldi8(yb), ldi8(yb.add(32)), ldi8(yb.add(64)), ldi8(yb.add(96)));
+            let p = w.add(32 * b);
+            if b % 2 == 0 {
+                for r in 0..8 {
+                    prefetch(p.wrapping_add(pf + r * stride)); // never faults, even past the end
+                }
+            }
+            for r in 0..8 {
+                let v = ldu(p.add(r * stride));
+                let mut a = acc[r];
+                a = $dp(a, _mm256_and_si256(_mm256_srli_epi16::<6>(v), m), y0);
+                a = $dp(a, _mm256_and_si256(_mm256_srli_epi16::<4>(v), m), y1);
+                a = $dp(a, _mm256_and_si256(_mm256_srli_epi16::<2>(v), m), y2);
+                a = $dp(a, _mm256_and_si256(v, m), y3);
+                acc[r] = a;
+            }
+        }
+        // the 8 horizontal sums at once: hadd pairs up rows, the last step adds the two halves
+        let s01 = _mm256_hadd_epi32(acc[0], acc[1]);
+        let s23 = _mm256_hadd_epi32(acc[2], acc[3]);
+        let s45 = _mm256_hadd_epi32(acc[4], acc[5]);
+        let s67 = _mm256_hadd_epi32(acc[6], acc[7]);
+        let t0 = _mm256_hadd_epi32(s01, s23); // [r0 r1 r2 r3 | r0 r1 r2 r3] (half sums)
+        let t1 = _mm256_hadd_epi32(s45, s67);
+        let s = _mm256_add_epi32(_mm256_permute2x128_si256::<0x20>(t0, t1), _mm256_permute2x128_si256::<0x31>(t0, t1));
+        let mut out = [0i32; 8];
+        _mm256_storeu_si256(out.as_mut_ptr() as *mut __m256i, s);
+        out
+    }
+
     // ---- float rows ----
 
     /// float dot product with two 8-wide accumulators

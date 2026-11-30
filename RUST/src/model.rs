@@ -1,5 +1,6 @@
 // The model: config + weights + KV cache + buffers, and the forward pass.
-// Architectures: gemma* (Gemma 2/3/3n/4) / qwen2 / qwen3 / qwen3moe / llama (includes Mistral).
+// Architectures: gemma* (Gemma 2/3/3n/4) / qwen2 / qwen3 / qwen3moe / llama (includes Mistral) /
+// bitnet-b1.58 (BitNet b1.58 2B-4T, ternary I2_S weights).
 
 use crate::batch;
 use crate::gguf::{Gguf, KvVal, Tensor};
@@ -29,6 +30,8 @@ pub struct Layer {
     q_norm: Option<Vec<f32>>, // per-head norms (Gemma/Qwen3)
     k_norm: Option<Vec<f32>>,
     attn_post_norm: Option<Vec<f32>>, // Gemma
+    attn_sub_norm: Option<Vec<f32>>,  // BitNet: on the attention output, before attn_output
+    ffn_sub_norm: Option<Vec<f32>>,   // BitNet: on relu²(gate)·up, before ffn_down
     ffn_norm: Vec<f32>,
     ffn_gate: Option<usize>,
     ffn_up: Option<usize>,
@@ -59,6 +62,7 @@ pub struct Model {
     attn_scale: f32, // 0 = 1/sqrt(head_dim)
     rope_scale: f64, // freq_scale for global layers only
     act_gelu: bool,
+    act_relu2: bool, // BitNet b1.58: relu(gate)²·up
     rope_neox: bool,
     embd_scale: f32,
     pub n_layer: usize,
@@ -143,7 +147,10 @@ impl Model {
         let key = |s: &str| format!("{arch}.{s}");
 
         let is_gemma = arch.starts_with("gemma");
-        if !is_gemma && !arch.starts_with("qwen") && arch != "llama" && arch != "mistral" {
+        // BitNet b1.58 (bitnet.cpp's llama.cpp fork, build_bitnet_158): Llama with an RMSNorm
+        // before attn_output and one before ffn_down, relu² instead of SiLU, NEOX RoPE, tied output
+        let is_bitnet = arch == "bitnet-b1.58" || arch == "bitnet-25";
+        if !is_gemma && !is_bitnet && !arch.starts_with("qwen") && arch != "llama" && arch != "mistral" {
             eprintln!("[warn] arch '{arch}' is untested - continuing with the standard llama path");
         }
         // Gemma 3: the differences as llama.cpp implements them; the Gemma 4 path is unchanged
@@ -340,6 +347,17 @@ impl Model {
                 ff_dim = rows(gt);
             }
             let ffn_post_norm = gemma_needs(g.load_f32(&blk("post_ffw_norm.weight")), "post_ffw_norm.weight")?;
+            let (mut attn_sub_norm, mut ffn_sub_norm) = (None, None);
+            if is_bitnet {
+                attn_sub_norm = Some(must_f(&blk("attn_sub_norm.weight"))?);
+                ffn_sub_norm = Some(must_f(&blk("ffn_sub_norm.weight"))?);
+                // other converters store a float per matrix that the fork multiplies the output by
+                for s in ["attn_q", "attn_k", "attn_v", "attn_output", "ffn_gate", "ffn_up", "ffn_down"] {
+                    if g.tensor_index(&blk(&format!("{s}.scale"))).is_some() {
+                        return Err(format!("L{i}: {s}.scale tensors are not supported"));
+                    }
+                }
+            }
 
             let (mut ple_inp_gate, mut ple_proj, mut ple_post_norm) = (None, None, None);
             if n_ple > 0 {
@@ -364,6 +382,8 @@ impl Model {
                 q_norm,
                 k_norm,
                 attn_post_norm,
+                attn_sub_norm,
+                ffn_sub_norm,
                 ffn_norm,
                 ffn_gate,
                 ffn_up,
@@ -462,6 +482,7 @@ impl Model {
             attn_scale,
             rope_scale,
             act_gelu: is_gemma,
+            act_relu2: is_bitnet,
             rope_neox: !(arch == "llama" || arch == "mistral"),
             embd_scale: if is_gemma { (n_embd as f32).sqrt() } else { 1.0 },
             n_layer,
@@ -796,6 +817,9 @@ impl Model {
                 // the value sum is in rotated space: rotate it back before the output projection
                 out.chunks_exact_mut(hd).for_each(kvq::unrotate);
             }
+            if let Some(sn) = &l.attn_sub_norm {
+                ops::rmsnorm_w(out, sn, eps);
+            }
 
             // output projection + post-attention norm + residual
             matvec(&tensors[l.wo], &self.attn_out[..q_dim], &mut self.ao)?;
@@ -825,8 +849,13 @@ impl Model {
                 matvec_multi(&self.f, &mut [(&tensors[l.ffn_gate.unwrap()], &mut *gate), (&tensors[l.ffn_up.unwrap()], &mut *up)])?;
                 if self.act_gelu {
                     ops::gelu_mul(gate, up);
+                } else if self.act_relu2 {
+                    ops::relu2_mul(gate, up);
                 } else {
                     ops::silu_mul(gate, up);
+                }
+                if let Some(sn) = &l.ffn_sub_norm {
+                    ops::rmsnorm_w(gate, sn, eps);
                 }
                 matvec(&tensors[l.ffn_down.unwrap()], gate, &mut self.ffn_out)?;
             }
@@ -1071,6 +1100,9 @@ impl Model {
                     arow[..q_dim].par_chunks_mut(hd).enumerate().for_each(|(h, oh)| head(b, h, oh));
                 });
             }
+            if let Some(sn) = &l.attn_sub_norm {
+                each_row(&mut bb.att, lq, nb, |_, a| ops::rmsnorm_w(&mut a[..q_dim], sn, eps));
+            }
 
             // output projection + post-attention norm + residual, then the FFN norm
             batch::matmul(&tensors[l.wo], &bb.att, lq, &mut bb.ao, e, nb)?;
@@ -1102,14 +1134,19 @@ impl Model {
             } else {
                 let (wg, wu) = (&tensors[l.ffn_gate.unwrap()], &tensors[l.ffn_up.unwrap()]);
                 batch::matmul_multi(&bb.f, e, nb, &mut [(wg, &mut bb.gate[..], lf), (wu, &mut bb.up[..], lf)])?;
-                let (fd, gelu) = (l.ff_dim, self.act_gelu);
+                let (fd, gelu, relu2) = (l.ff_dim, self.act_gelu, self.act_relu2);
                 let up = &bb.up;
                 each_row(&mut bb.gate, lf, nb, |b, g| {
                     let u = &up[b * lf..b * lf + fd];
                     if gelu {
                         ops::gelu_mul(&mut g[..fd], u);
+                    } else if relu2 {
+                        ops::relu2_mul(&mut g[..fd], u);
                     } else {
                         ops::silu_mul(&mut g[..fd], u);
+                    }
+                    if let Some(sn) = &l.ffn_sub_norm {
+                        ops::rmsnorm_w(&mut g[..fd], sn, eps);
                     }
                 });
                 batch::matmul(&tensors[l.ffn_down.unwrap()], &bb.gate, lf, &mut bb.ffn, e, nb)?;

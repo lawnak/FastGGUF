@@ -33,9 +33,11 @@ fastgguf selftest
 |---|---|
 | GGUF reader (mmap), `inspect`, `dump` | done — output identical to the C version |
 | All quant types: F32 F16 BF16 Q4_0 Q4_1 Q5_0 Q5_1 Q8_0 Q2_K Q3_K Q4_K Q5_K Q6_K IQ4_NL IQ4_XS | done |
+| I2_S — BitNet b1.58 ternary weights (bitnet.cpp's format), 8 rows per kernel call | Rust only |
 | CPU kernels: AVX2, AVX-VNNI, AVX-512 VNNI — all in one binary, the best one picked at start-up | done |
 | Q4_K / Q6_K / Q4_0 8-row repacked kernels | done (Q6_K: Rust only) |
 | Gemma 3/4, Qwen2/3, Qwen3 MoE, Llama/Mistral forward pass (see [Supported models](#supported-models)) | done |
+| BitNet b1.58 2B-4T forward pass (`bitnet-b1.58`) | Rust only |
 | Tokenizer (SPM + BPE), chat templates, sampler, terminal chat | done |
 | TurboQuant KV cache (`FASTGGUF_KV=turbo…`) | done |
 | Batched prompt reading: int8 GEMM for Q4_K/Q6_K/Q4_0/Q4_1/Q5_0/Q5_1 (+ Q8_0 with VNNI), tiles for the rest | done |
@@ -82,6 +84,11 @@ What made the kernels fast (worth knowing before changing `simd.rs`):
   call" tiling from bitnet.cpp. The -32 offset of Q6_K is folded into the integer sums by
   starting each sub-block at -32·Σy (the activation's block sums). Llama's Q6_K `ffn_down` went
   from ~31 to ~39 GB/s.
+- **I2_S: 8 rows per call** (`dot_i2s_codes_x8`). At 2 bits per weight there is about twice as
+  much dot work per byte as in Q4_K, and the one-row kernel managed only ~35–43 GB/s even with the
+  rows in cache (Q4_K's 8-row kernel: ~95), as slow as memory itself. Sharing each
+  activation load between 8 rows and making one call per 8 rows took the 30 BitNet layers from
+  ~20 to ~17 ms per token.
 
 Differences from the C server: requests are parsed with a real JSON parser (`content` may also be
 a list of text parts), and a streamed reply never splits a UTF-8 character across two chunks.
@@ -116,6 +123,23 @@ just before those changes, measured in a second round that alternated old and ne
 At `--temp 0` the replies of Rust before and after are the same word for word for Qwen Q4_K_M; for
 Llama and Qwen Q6_K they part after about 46–51 words (float rounding: `ops::exp` differs from
 libm by ~1e-7, which tips a near-tie between two tokens).
+
+**BitNet b1.58 2B-4T, measured 2026-11-30** (Rust only; `FASTGGUF_GPU=off`, the same command,
+298-token prompt, guessing on and off alternated, 3 runs each, best kept). In the same session
+Llama 3.2 1B Q4_K_M ran at 197 / 44.5 tok/s with guessing off, close to the table above.
+
+| Model | Weights | File | Guessing | Prompt | Generation |
+|---|---|---|---|---|---|
+| BitNet b1.58 2B-4T | I2_S (+ F16 output head) | 1.19 GB | on (default) | 124.5 | 28.4 |
+| BitNet b1.58 2B-4T | I2_S (+ F16 output head) | 1.19 GB | off | 125.1 | 27.0 |
+
+Runs: guessing on 27.1–28.4, off 24.7–27.0 tok/s. A token of this 2.4B-parameter model costs
+~38 ms. The 30 ternary layers are ~17 ms: 521 MB at ~30 GB/s, close to what this laptop streams
+(~35 GB/s). The F16 output head (the tied token embedding, 128256 × 2560) is ~19 ms, because
+it is 657 MB, more than all the ternary layers together. Everything else is ~2 ms. bitnet.cpp
+also keeps this head in F16. Storing it in 8 bits at load time would save about 9 ms per token,
+but the logits would no longer be those of the file (not done). bitnet.cpp itself was not
+measured here: building it needs clang, which is not installed on this machine.
 
 **Earlier measurements** (GPU and Gemma; the CPU rows are before the changes above):
 
@@ -185,14 +209,48 @@ path (`fastgguf inspect model.gguf` shows it).
 | `qwen3moe` | Qwen3 MoE (30B-A3B, 235B-A22B) | experts read from disk only when the router picks them |
 | `gemma3` | Gemma 3 (1B – 27B), text only | sliding-window attention, RoPE scaling |
 | `gemma4` | Gemma 4 | per-layer embeddings, shared KV layers |
+| `bitnet-b1.58` (also `bitnet-25`) | Microsoft BitNet b1.58 2B-4T: [`microsoft/bitnet-b1.58-2B-4T-gguf`](https://huggingface.co/microsoft/bitnet-b1.58-2B-4T-gguf), `ggml-model-i2_s.gguf` | Rust only. Ternary I2_S weights; extra RMSNorms before `attn_output` and `ffn_down`, relu² FFN, `User: …<\|eot_id\|>Assistant: ` template |
 
 Any other architecture prints a warning and is tried with the Llama path; that usually does not
 work. **Not supported:** Gemma 1/2/3n, Phi, DeepSeek V2/V3, Qwen2 MoE (shared experts), GPT-OSS,
-vision projectors, embedding models.
+vision projectors, embedding models, the older `bitnet` architecture (1bitLLM 0.7B/3B), and
+bitnet.cpp's TL1/TL2 files (only I2_S).
 
-Weight types: F32 F16 BF16 Q4_0 Q4_1 Q5_0 Q5_1 Q8_0 Q2_K Q3_K Q4_K Q5_K Q6_K IQ4_NL IQ4_XS on the
-CPU. On the GPU everything except Q2_K, Q3_K and IQ4_XS; layers with those types stay on the CPU.
-**Q4_K_M** files are the best size/quality balance.
+Weight types: F32 F16 BF16 Q4_0 Q4_1 Q5_0 Q5_1 Q8_0 Q2_K Q3_K Q4_K Q5_K Q6_K IQ4_NL IQ4_XS, and
+I2_S (Rust only) on the CPU. On the GPU everything except Q2_K, Q3_K, IQ4_XS and I2_S; layers
+with those types stay on the CPU. **Q4_K_M** files are the best size/quality balance.
+
+### BitNet b1.58 (I2_S)
+
+BitNet models are trained with weights of −1, 0 or +1 (1.58 bits of information each) and 8-bit
+activations, so the weights take very little memory and little memory traffic per token. The
+format and the math follow bitnet.cpp (`src/ggml-bitnet-mad.cpp`) and its llama.cpp fork
+(`build_bitnet_158`):
+
+- **I2_S** (GGML type 36): 2 bits per weight, codes 0/1/2 = −1/0/+1. 128 weights in 32 bytes;
+  byte j holds weights j, j+32, j+64, j+96 in bits 7-6, 5-4, 3-2, 1-0. One float scale for the
+  whole tensor is stored after the packed rows.
+- **Activations**: one int8 scale for the whole vector, `s = 127 / max|x|` (`quantize_i8s`, the
+  same float steps as bitnet.cpp). A row is `(Σ code·q − Σq) / s · scale`: the codes are
+  unsigned, so they go straight into `dpbusd` / `maddubs`, and `−Σq` takes off their +1.
+- **Kernel** (`simd::dot_i2s_codes_x8`): 8 rows per call on the file's own layout (no copy),
+  each activation load shared by 8 rows, prefetching a group ahead. All integer, so it gives the
+  same sums as the one-row kernel and the portable code (`selftest` checks this exactly).
+- **Model**: Llama-like with an RMSNorm on the attention output before `attn_output`
+  (`attn_sub_norm`) and one on relu²(gate)·up before `ffn_down` (`ffn_sub_norm`), NEOX RoPE, and
+  the F16 token embedding as the output head. bitnet.cpp's current submodule fork builds this
+  architecture with SiLU; the fork the GGUF was made with uses relu², which matches the model's
+  own `config.json` (`hidden_act: relu2`).
+
+How it was checked: an independent NumPy forward pass written from bitnet.cpp's code (int8
+activations, exact integer sums, float64 elsewhere) gives the same greedy reply to "What is the
+capital of France? Answer in one sentence." (`The capital of France is Paris.`, 8 tokens), with
+the same two best tokens at each of the first three steps (logits within 1.5 %). The hidden
+states after each of the 30 layers match to about 7
+digits at the third token. Further in, the two differ by int8 rounding flips: one activation
+that lands on the other side of .5 shifts a whole output column. Perturbing the reference's own
+input by 1e-6 moves it just as much, so that is noise and not a bug. Speed:
+[Benchmark](#benchmark).
 
 ## Supported CPUs
 

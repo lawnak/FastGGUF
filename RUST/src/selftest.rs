@@ -92,6 +92,7 @@ fn test_kernels(rng: &mut Rng, fails: &mut i32) {
         let xq: Vec<f32> = match kind {
             Act::Q8 => (0..n).map(|i| a.q8[i / 32].d * a.q8[i / 32].qs[i % 32] as f32).collect(),
             Act::Q8K => (0..n).map(|i| a.q8k[i / 256].d * a.q8k[i / 256].qs[i % 256] as f32).collect(),
+            Act::I8 => (0..n).map(|i| a.i8[i] as f32 / a.i8s).collect(),
             Act::F32 => x.clone(),
         };
         let mut w = vec![0.0f32; n];
@@ -234,6 +235,121 @@ fn test_few(rng: &mut Rng, fails: &mut i32) {
             fails,
         );
     }
+}
+
+/// an I2_S row of n weights: codes 0..2 only (3 never occurs in a real file)
+fn ternary_row(rng: &mut Rng, n: usize) -> Vec<u8> {
+    (0..n / 4).map(|_| (0..4).fold(0u8, |b, _| (b << 2) | (rng.next() % 3) as u8)).collect()
+}
+
+/// BitNet I2_S: the kernel on every kernel set against dequantize + float dot with the same int8
+/// activation; then a whole tensor (rows + its scale) through matvec and the batch paths
+fn test_i2s(rng: &mut Rng, fails: &mut i32) {
+    // an odd block count (the AVX2 kernel takes blocks in pairs) and the 2B-4T row lengths
+    for n in [1152usize, 2560, 6912] {
+        let row = ternary_row(rng, n);
+        let x: Vec<f32> = (0..n).map(|_| rng.x()).collect();
+        let a = QAct::new(act_kind(T_I2_S, n), &x);
+        let mut w = vec![0.0f32; n];
+        let deq = dequantize_row(T_I2_S, &row, &mut w);
+        // the reference: the ternary weights times the activation as the kernel sees it (q / s)
+        let (mut r, mut mag, mut rf) = (0.0f64, 0.0f64, 0.0f64);
+        for i in 0..n {
+            let t = w[i] as f64 * a.i8[i] as f64 / a.i8s as f64;
+            r += t;
+            mag += t.abs();
+            rf += w[i] as f64 * x[i] as f64;
+        }
+        let (mut worst, mut detail) = (0.0f64, String::new());
+        for l in levels() {
+            simd::set_level(l);
+            let v = dot_row(T_I2_S, Act::I8, &row, &a, &x).unwrap();
+            worst = worst.max((v as f64 - r).abs() / (mag + 1e-9));
+            detail += &format!("{}={v:.4} ", short(l));
+        }
+        // and the int8 activation stays close to the float dot (absmax over the whole vector)
+        let qerr = (r - rf).abs() / (mag + 1e-9);
+        report(
+            &format!("I2_S I8 n={n}"),
+            deq && worst < 1e-6 && qerr < 1e-2,
+            format!("{detail}ref={r:.4} err={worst:.1e} float={rf:.4}"),
+            fails,
+        );
+    }
+
+    // the 8-row kernel: the integer sums of the portable kernel, row by row
+    #[cfg(target_arch = "x86_64")]
+    for n in [1152usize, 6912] {
+        let rows: Vec<u8> = (0..8).flat_map(|_| ternary_row(rng, n)).collect();
+        let x: Vec<f32> = (0..n).map(|_| rng.x()).collect();
+        let a = QAct::new(Act::I8, &x);
+        let want: Vec<i32> = (0..8).map(|r| dot_i2s_codes(&rows[r * n / 4..(r + 1) * n / 4], &a.i8, n / 128)).collect();
+        let mut bad = 0;
+        for l in levels().into_iter().filter(|&l| l >= Level::Avx2) {
+            simd::set_level(l);
+            // SAFETY: the CPU supports this kernel set; 8 whole rows and one whole input
+            let got = unsafe { simd::simd_call!(dot_i2s_codes_x8(&rows, n / 4, &a.i8, n / 128, 4096)) };
+            bad += (0..8).filter(|&r| got[r] != want[r]).count();
+        }
+        report(&format!("I2_S 8-row kernel n={n}"), bad == 0, format!("{bad} row sums differ from the portable kernel"), fails);
+    }
+
+    // a tensor: packed rows, then the scale and 28 bytes of padding, as in the file
+    let (cols, rows, scale) = (640, 21, 0.4375f32);
+    let mut data = Vec::new();
+    for _ in 0..rows {
+        data.extend(ternary_row(rng, cols));
+    }
+    data.extend(scale.to_le_bytes());
+    data.resize(data.len() + 28, 0);
+    let data = leak(data);
+    let t = Tensor {
+        name: "selftest".into(),
+        typ: T_I2_S,
+        n_dims: 2,
+        ne: [cols as u64, rows as u64, 1, 1],
+        data,
+        nbytes: data.len() as u64,
+        rp: None,
+        gpu: None,
+    };
+    let ok_size = tensor_nbytes(T_I2_S, (cols * rows) as u64) == data.len() as u64 && t.scale() == scale;
+    let (mut worst, mut diff, mut total) = (0.0f64, 0, 0);
+    for l in levels() {
+        simd::set_level(l);
+        for nb in [1usize, 5, 13] {
+            // nb = 5: the few-token path (generation threads), 13: the prompt tiles
+            let (ldx, ldy) = (cols + 3, rows + 2);
+            let x: Vec<f32> = (0..nb * ldx).map(|_| rng.x()).collect();
+            let mut y = vec![0.0f32; nb * ldy];
+            crate::batch::matmul(&t, &x, ldx, &mut y, ldy, nb).unwrap();
+            for b in 0..nb {
+                let xb = &x[b * ldx..b * ldx + cols];
+                let mut r1 = vec![0.0f32; rows];
+                matvec(&t, xb, &mut r1).unwrap();
+                let a = QAct::new(Act::I8, xb);
+                let mut w = vec![0.0f32; cols];
+                for r in 0..rows {
+                    dequantize_row(T_I2_S, &data[r * cols / 4..(r + 1) * cols / 4], &mut w);
+                    let (mut s, mut mag) = (0.0f64, 0.0f64);
+                    for i in 0..cols {
+                        let v = scale as f64 * w[i] as f64 * a.i8[i] as f64 / a.i8s as f64;
+                        s += v;
+                        mag += v.abs();
+                    }
+                    worst = worst.max((r1[r] as f64 - s).abs() / (mag + 1e-9));
+                    diff += (y[b * ldy + r].to_bits() != r1[r].to_bits()) as usize;
+                    total += 1;
+                }
+            }
+        }
+    }
+    report(
+        "I2_S tensor matvec/matmul",
+        ok_size && worst < 1e-6 && diff == 0,
+        format!("scale ok={ok_size} matvec err={worst:.1e}, batch {diff} of {total} differ"),
+        fails,
+    );
 }
 
 /// speculative decoding: the guesses copied from the conversation
@@ -525,6 +641,7 @@ pub fn cmd_selftest() -> i32 {
     test_repack(&mut rng, &mut fails);
     test_few(&mut rng, &mut fails);
     test_matmul(&mut rng, &mut fails);
+    test_i2s(&mut rng, &mut fails);
     test_draft(&mut fails);
     test_sampler(&mut fails);
     test_rope(&mut rng, &mut fails);

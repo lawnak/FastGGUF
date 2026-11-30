@@ -13,10 +13,12 @@ pub enum Act {
     F32, // no integer kernel: float path
     Q8,  // 32-value blocks
     Q8K, // 256-value blocks (K-quants)
+    I8,  // one scale for the whole vector (BitNet I2_S, as bitnet.cpp)
 }
 
 pub fn act_kind(typ: u32, cols: usize) -> Act {
     match typ {
+        T_I2_S if cols % 128 == 0 => Act::I8,
         T_Q4_K | T_Q5_K | T_Q6_K if cols % 256 == 0 => Act::Q8K,
         T_Q4_0 | T_Q8_0 | T_IQ4_NL | T_Q4_1 | T_Q5_0 | T_Q5_1 if cols % 32 == 0 => Act::Q8,
         T_Q2_K | T_Q3_K | T_IQ4_XS if cols % 256 == 0 => Act::Q8,
@@ -29,6 +31,9 @@ pub fn act_kind(typ: u32, cols: usize) -> Act {
 pub struct QAct {
     pub q8: Vec<Q8Blk>,
     pub q8k: Vec<Q8KBlk>,
+    pub i8: Vec<i8>,
+    pub i8s: f32,   // I8: x ≈ q / i8s
+    pub i8sum: i32, // I8: Σq
 }
 
 impl QAct {
@@ -48,6 +53,10 @@ impl QAct {
                 self.q8k = vec![Q8KBlk::default(); x.len() / 256];
                 quantize_q8k(x, &mut self.q8k);
             }
+            Act::I8 if self.i8.is_empty() => {
+                self.i8 = vec![0; x.len()];
+                (self.i8s, self.i8sum) = quantize_i8s(x, &mut self.i8);
+            }
             _ => {}
         }
     }
@@ -57,7 +66,8 @@ thread_local! {
     static SCRATCH: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
 }
 
-/// dot(W row, x) — None for a type without a kernel or dequantizer
+/// dot(W row, x) — None for a type without a kernel or dequantizer. I2_S rows are taken as
+/// −1/0/+1: the caller multiplies by the tensor's scale (Tensor::scale)
 #[inline]
 pub fn dot_row(typ: u32, kind: Act, rb: &[u8], a: &QAct, x: &[f32]) -> Option<f32> {
     let cols = x.len();
@@ -68,6 +78,10 @@ pub fn dot_row(typ: u32, kind: Act, rb: &[u8], a: &QAct, x: &[f32]) -> Option<f3
         // SAFETY: the CPU has AVX2/FMA/F16C, and rb holds a whole row of this type
         unsafe {
             match (kind, typ) {
+                (Act::I8, T_I2_S) => {
+                    let c = simd_call!(dot_i2s_codes(rb, &a.i8, cols / 128));
+                    return Some(i2s_finish(c, a.i8s, a.i8sum));
+                }
                 (Act::Q8K, T_Q4_K) => return Some(simd_call!(dot_q4_k(rb, &a.q8k, nb256))),
                 (Act::Q8K, T_Q5_K) => return Some(simd_call!(dot_q5_k(rb, &a.q8k, nb256))),
                 (Act::Q8K, T_Q6_K) => return Some(simd_call!(dot_q6_k(rb, &a.q8k, nb256))),
@@ -87,6 +101,7 @@ pub fn dot_row(typ: u32, kind: Act, rb: &[u8], a: &QAct, x: &[f32]) -> Option<f3
         }
     }
     Some(match (kind, typ) {
+        (Act::I8, T_I2_S) => i2s_finish(dot_i2s_codes(rb, &a.i8, cols / 128), a.i8s, a.i8sum),
         (Act::Q8K, T_Q4_K) => dot_q4_k(rb, &a.q8k, nb256),
         (Act::Q8K, T_Q5_K) => dot_q5_k(rb, &a.q8k, nb256),
         (Act::Q8K, T_Q6_K) => dot_q6_k(rb, &a.q8k, nb256),
@@ -126,7 +141,7 @@ fn dot_row_many(typ: u32, kind: Act, rb: &[u8], y8: &[&[Q8Blk]], y8k: &[&[Q8KBlk
         let cols = match kind {
             Act::Q8 => y8[0].len() * 32,
             Act::Q8K => y8k[0].len() * 256,
-            Act::F32 => return false,
+            Act::F32 | Act::I8 => return false,
         };
         let (nb32, nb256) = (cols / 32, cols / 256);
         // SAFETY: the CPU has AVX2/FMA/F16C, rb holds a whole row of this type, and every input
@@ -182,6 +197,32 @@ fn prefetch_row(p: &[u8]) {
             c += 64;
         }
     }
+}
+
+/// I2_S with AVX2: rows r0..r0+nr in groups of 8, one kernel call per group
+/// (simd::dot_i2s_codes_x8); put(i, v) gets row r0+i's value without the tensor's scale, as
+/// dot_row gives it. Returns how many rows were done (a multiple of 8; 0 for other types or CPUs)
+#[inline]
+pub fn i2s_groups(t: &Tensor, kind: Act, a: &QAct, r0: usize, nr: usize, mut put: impl FnMut(usize, f32)) -> usize {
+    #[cfg(target_arch = "x86_64")]
+    if kind == Act::I8 && crate::simd::avx2() {
+        let cols = t.cols();
+        let stride = cols / 4;
+        // prefetch the same rows at least 8 KB (one or more groups) ahead
+        let pf = 8 * stride * 8192usize.div_ceil(8 * stride);
+        let mut i = 0;
+        while i + 8 <= nr {
+            let w = &t.data[(r0 + i) * stride..(r0 + i + 8) * stride];
+            // SAFETY: AVX2 checked above; w holds 8 whole rows and a.i8 one whole input
+            let c = unsafe { crate::simd::simd_call!(dot_i2s_codes_x8(w, stride, &a.i8, cols / 128, pf)) };
+            for (k, v) in c.into_iter().enumerate() {
+                put(i + k, i2s_finish(v, a.i8s, a.i8sum));
+            }
+            i += 8;
+        }
+        return i;
+    }
+    0
 }
 
 /// rows per unit of work: about 8 units per thread, a multiple of 8 (the repacked row groups)
@@ -344,11 +385,14 @@ pub fn matvec_many(x: &[f32], ldx: usize, nb: usize, mats: &mut [(&Tensor, &mut 
                 // columns) feel any extra work per row
                 let (t, kind, a, x) = (p.t, act_kind(p.t.typ, cols), &acts[0], xs(0));
                 let stride = row_stride(t.typ, cols as u64) as usize;
-                for (i, v) in unsafe { p.out.part(r0, nr) }.iter_mut().enumerate() {
+                let ws = t.scale();
+                let out = unsafe { p.out.part(r0, nr) };
+                let done = i2s_groups(t, kind, a, r0, nr, |i, v| out[i] = v * ws);
+                for (i, v) in out.iter_mut().enumerate().skip(done) {
                     let rb = &t.data[(r0 + i) * stride..(r0 + i + 1) * stride];
                     prefetch_row(rb);
                     match dot_row(t.typ, kind, rb, a, x) {
-                        Some(s) => *v = s,
+                        Some(s) => *v = s * ws,
                         None => fail.store(pi + 1, Ordering::Relaxed),
                     }
                 }
@@ -356,8 +400,14 @@ pub fn matvec_many(x: &[f32], ldx: usize, nb: usize, mats: &mut [(&Tensor, &mut 
             None => {
                 let (t, kind) = (p.t, act_kind(p.t.typ, cols));
                 let stride = row_stride(t.typ, cols as u64) as usize;
+                let ws = t.scale();
                 let o = &mut o8[0];
-                for r in r0..r0 + nr {
+                let mut done = 0;
+                for (b, a) in acts.iter().enumerate() {
+                    // SAFETY: as above
+                    done = i2s_groups(t, kind, a, r0, nr, |i, v| unsafe { p.out.set(b * p.ld + r0 + i, v * ws) });
+                }
+                for r in r0 + done..r0 + nr {
                     let rb = &t.data[r * stride..(r + 1) * stride];
                     prefetch_row(rb);
                     if many && dot_row_many(t.typ, kind, rb, &y8, &y8k, &mut o[..nb]) {
@@ -368,7 +418,7 @@ pub fn matvec_many(x: &[f32], ldx: usize, nb: usize, mats: &mut [(&Tensor, &mut 
                     }
                     for (b, a) in acts.iter().enumerate() {
                         match dot_row(t.typ, kind, rb, a, xs(b)) {
-                            Some(s) => unsafe { p.out.set(b * p.ld + r, s) },
+                            Some(s) => unsafe { p.out.set(b * p.ld + r, s * ws) },
                             None => fail.store(pi + 1, Ordering::Relaxed),
                         }
                     }

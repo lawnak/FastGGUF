@@ -87,10 +87,11 @@ fn matmul_big(t: &Tensor, x: &[f32], ldx: usize, y: &mut [f32], ldy: usize, nb: 
 
     let stride = row_stride(t.typ, cols as u64) as usize;
     let fail = AtomicBool::new(false);
+    let ws = t.scale(); // I2_S: rows are −1/0/+1
     let put = |b: usize, r: usize, v: f32| {
         let o = out;
         // SAFETY: b < nb and r < rows, checked by the assert above; each cell has one writer
-        unsafe { *o.0.add(b * ldy + r) = v }
+        unsafe { *o.0.add(b * ldy + r) = v * ws }
     };
     if kind == Act::F32 && !matches!(t.typ, T_F32 | T_F16 | T_BF16) {
         // no integer kernel: dequantize each row once, then float dots with every input
@@ -111,6 +112,7 @@ fn matmul_big(t: &Tensor, x: &[f32], ldx: usize, y: &mut [f32], ldy: usize, nb: 
         // tiles: a block of rows × a group of inputs small enough to stay in L1
         let abytes = match kind {
             Act::Q8K => cols / 256 * std::mem::size_of::<Q8KBlk>(),
+            Act::I8 => cols,
             _ => cols / 32 * std::mem::size_of::<Q8Blk>(),
         };
         let tt = ((24 * 1024 / abytes.max(1)) & !3).clamp(4, nb.max(4)).min(nb);
@@ -124,7 +126,12 @@ fn matmul_big(t: &Tensor, x: &[f32], ldx: usize, y: &mut [f32], ldy: usize, nb: 
             let mut b0 = 0;
             while b0 < nb {
                 let b1 = (b0 + tt).min(nb);
-                for r in r0..r1 {
+                // I2_S: 8 rows per kernel call for each input (0 rows for the other types)
+                let mut rs = r0;
+                for b in b0..b1 {
+                    rs = r0 + crate::matvec::i2s_groups(t, kind, &acts[b], r0, r1 - r0, |i, v| put(b, r0 + i, v));
+                }
+                for r in rs..r1 {
                     let rb = &t.data[r * stride..(r + 1) * stride];
                     let mut b = b0;
                     #[cfg(target_arch = "x86_64")]

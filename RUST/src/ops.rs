@@ -136,6 +136,14 @@ pub fn gelu_mul(g: &mut [f32], u: &[f32]) {
     gelu_mul_loop(g, u)
 }
 
+/// g[i] = relu(g[i])² · u[i] (BitNet b1.58; llama.cpp LLM_FFN_RELU_SQR, LLM_FFN_PAR)
+pub fn relu2_mul(g: &mut [f32], u: &[f32]) {
+    g.iter_mut().zip(u).for_each(|(g, u)| {
+        let r = g.max(0.0);
+        *g = r * r * u;
+    });
+}
+
 /// v[i] = cp · tanh(v[i] / cp) (final logit soft-capping)
 pub fn softcap(v: &mut [f32], cp: f32) {
     #[cfg(target_arch = "x86_64")]

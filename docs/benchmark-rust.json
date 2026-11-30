@@ -1104,6 +1104,74 @@
           }
         ]
       }
+    },
+    {
+      "model": "ggml-model-i2_s.gguf (microsoft/bitnet-b1.58-2B-4T-gguf)",
+      "date": "2026-11-30",
+      "engines": {
+        "Rust": "fastgguf-rs, branch claude/bitnet-i2s (rust-port @ 7ab2ba5 + I2_S / bitnet-b1.58 support with the 8-row I2_S kernel)"
+      },
+      "note": "BitNet b1.58 2B-4T: 210 I2_S tensors, F16 token_embd used as the output head, F32 norms. Prompt 298 tokens (a ~230-word text about the history of computing + a question). Guessing on and off alternated run by run. Same session: Llama 3.2 1B Q4_K_M ran at 197 / 44.5 tok/s (prompt / generation, guessing off), README table 182 / 46.5.",
+      "file_gb": 1.19,
+      "gpu": "off",
+      "generated_tokens": 64,
+      "spec": "default (up to 7)",
+      "best": {
+        "Rust": {
+          "prompt_tok_s": 124.5,
+          "gen_tok_s": 28.42
+        }
+      },
+      "runs": {
+        "Rust": [
+          {
+            "prompt_tok_s": 123.08,
+            "gen_tok_s": 28.42
+          },
+          {
+            "prompt_tok_s": 124.5,
+            "gen_tok_s": 28.22
+          },
+          {
+            "prompt_tok_s": 124.4,
+            "gen_tok_s": 27.05
+          }
+        ]
+      }
+    },
+    {
+      "model": "ggml-model-i2_s.gguf (microsoft/bitnet-b1.58-2B-4T-gguf)",
+      "date": "2026-11-30",
+      "engines": {
+        "Rust": "fastgguf-rs, branch claude/bitnet-i2s (rust-port @ 7ab2ba5 + I2_S / bitnet-b1.58 support with the 8-row I2_S kernel)"
+      },
+      "note": "BitNet b1.58 2B-4T: 210 I2_S tensors, F16 token_embd used as the output head, F32 norms. Prompt 298 tokens (a ~230-word text about the history of computing + a question). Guessing on and off alternated run by run. Same session: Llama 3.2 1B Q4_K_M ran at 197 / 44.5 tok/s (prompt / generation, guessing off), README table 182 / 46.5.",
+      "file_gb": 1.19,
+      "gpu": "off",
+      "generated_tokens": 64,
+      "spec": "off (FASTGGUF_SPEC=0)",
+      "best": {
+        "Rust": {
+          "prompt_tok_s": 125.12,
+          "gen_tok_s": 26.99
+        }
+      },
+      "runs": {
+        "Rust": [
+          {
+            "prompt_tok_s": 125.09,
+            "gen_tok_s": 26.99
+          },
+          {
+            "prompt_tok_s": 125.12,
+            "gen_tok_s": 26.06
+          },
+          {
+            "prompt_tok_s": 103.2,
+            "gen_tok_s": 24.67
+          }
+        ]
+      }
     }
   ]
 }
