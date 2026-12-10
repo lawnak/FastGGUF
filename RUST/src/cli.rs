@@ -31,6 +31,11 @@ fn read_line() -> Option<String> {
             while s.ends_with('\n') || s.ends_with('\r') {
                 s.pop();
             }
+            // PowerShell starts text piped into a program with a UTF-8 BOM: it would become extra
+            // tokens in front of the first message
+            if let Some(t) = s.strip_prefix('\u{feff}') {
+                s = t.to_string();
+            }
             Some(s)
         }
     }
