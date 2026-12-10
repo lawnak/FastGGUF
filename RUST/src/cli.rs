@@ -214,6 +214,29 @@ pub fn fmt_g(v: f64) -> String {
     }
 }
 
+/// the token ids of a text (from the command line, or all of stdin), without BOS or template
+pub fn cmd_tokenize(path: &Path, text: Option<String>) -> Result<(), String> {
+    let g = Gguf::open(path)?;
+    let tk = Tokenizer::load(&g)?;
+    let text = match text {
+        Some(t) => t,
+        None => {
+            let mut b = Vec::new();
+            std::io::Read::read_to_end(&mut std::io::stdin().lock(), &mut b).map_err(|e| e.to_string())?;
+            let s = String::from_utf8_lossy(&b).into_owned();
+            // PowerShell puts a UTF-8 BOM in front of piped text
+            s.strip_prefix('\u{feff}').map(str::to_string).unwrap_or(s)
+        }
+    };
+    let t0 = Instant::now();
+    let ids = tk.encode(&text, false);
+    let ms = t0.elapsed().as_secs_f64() * 1e3;
+    println!("{} tokens from {} bytes in {ms:.2} ms", ids.len(), text.len());
+    let line: Vec<String> = ids.iter().map(|i| i.to_string()).collect();
+    println!("{}", line.join(" "));
+    Ok(())
+}
+
 pub fn cmd_dump(path: &Path) -> Result<(), String> {
     let g = Gguf::open(path)?;
     let mut out = std::io::stdout().lock();

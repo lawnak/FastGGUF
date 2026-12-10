@@ -53,7 +53,7 @@ fn random_row(rng: &mut Rng, typ: u32, n: usize) -> Vec<u8> {
     row
 }
 
-fn report(name: &str, ok: bool, detail: String, fails: &mut i32) {
+pub(crate) fn report(name: &str, ok: bool, detail: String, fails: &mut i32) {
     println!("{name:<28} {detail} {}", if ok { "OK" } else { "FAIL" });
     if !ok {
         *fails += 1;
@@ -621,7 +621,7 @@ fn test_kvq(rng: &mut Rng, fails: &mut i32) {
     }
 }
 
-pub fn cmd_selftest() -> i32 {
+pub fn cmd_selftest(models: &[std::ffi::OsString]) -> i32 {
     let start = simd::level();
     println!("kernels: {} | testing: {}", simd::cpu_name(), levels().iter().map(|l| short(*l)).collect::<Vec<_>>().join(", "));
     let mut rng = Rng(42);
@@ -649,7 +649,12 @@ pub fn cmd_selftest() -> i32 {
     #[cfg(target_arch = "x86_64")]
     test_attn(&mut rng, &mut fails);
     test_kvq(&mut rng, &mut fails);
+    crate::toktest::test_pretok(&mut fails);
+    crate::toktest::test_bpe_merges(&mut fails);
     simd::set_level(start);
+    for m in models {
+        crate::toktest::test_model(std::path::Path::new(m), &mut fails);
+    }
 
     if fails == 0 {
         println!("\nALL TESTS PASSED");
