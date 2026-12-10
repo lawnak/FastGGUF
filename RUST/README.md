@@ -138,8 +138,14 @@ Runs: guessing on 27.1–28.4, off 24.7–27.0 tok/s. A token of this 2.4B-param
 (~35 GB/s). The F16 output head (the tied token embedding, 128256 × 2560) is ~19 ms, because
 it is 657 MB, more than all the ternary layers together. Everything else is ~2 ms. bitnet.cpp
 also keeps this head in F16. Storing it in 8 bits at load time would save about 9 ms per token,
-but the logits would no longer be those of the file (not done). bitnet.cpp itself was not
-measured here: building it needs clang, which is not installed on this machine.
+but the logits would no longer be those of the file (not done). The 298 prompt tokens include
+one extra token at the front: a UTF-8 BOM that PowerShell puts in front of piped text, which
+`chat` ignores since 2026-12-10 (the same prompt is now 297 tokens).
+
+**Against bitnet.cpp: speed not measured yet.** bitnet.cpp was built on this laptop on
+2026-12-10 (see [BitNet b1.58](#bitnet-b158-i2_s)), but both times the CPU was not in a state
+fit for timing. Once it ran under ~94 % background load, once on battery at about half clock
+speed. Those runs are left out.
 
 **Earlier measurements** (GPU and Gemma; the CPU rows are before the changes above):
 
@@ -251,6 +257,25 @@ digits at the third token. Further in, the two differ by int8 rounding flips: on
 that lands on the other side of .5 shifts a whole output column. Perturbing the reference's own
 input by 1e-6 moves it just as much, so that is noise and not a bug. Speed:
 [Benchmark](#benchmark).
+
+**Against bitnet.cpp itself** (main `0b341e5`, its llama.cpp fork at `390c307`, built with clang
+23.1.6 from llvm-mingw, `-march=native`, I2_S, greedy, prompts written in the template above):
+
+- **Stock bitnet.cpp gives broken output for this model.** Its current fork builds the
+  `bitnet-b1.58` FFN with SiLU (`src/models/bitnet.cpp`, `LLM_FFN_SILU`). Replies loop ("The sky is
+  blue because it is a color that is a color that is …") and never end the turn.
+- **With that one line changed to `LLM_FFN_RELU_SQR`**, bitnet.cpp and fastgguf give the same
+  greedy tokens when they start from the same token ids. That holds for "What is the capital of
+  France?" (`The capital of France is Paris.<|eot_id|>`) and for all 64 tokens of the 298-token
+  text about the history of computing. For "Explain in a short paragraph why the sky is blue."
+  the replies match for 24 tokens, then part at a near-tie: fastgguf's best two tokens there, " the"
+  and " molecules", are 0.054 apart. At two earlier near-ties (fastgguf's best two 0.21 and
+  0.03 apart), fastgguf, bitnet.cpp and the NumPy reference picked the same token.
+- **Tokenizer**: fastgguf's BPE tokenizer is greedy longest-match and does not use the merge
+  list. Usually that gives llama.cpp's tokens, but not always: "transistors" becomes
+  ` transistor` + `s` instead of ` trans` + `ist` + `ors`, so that prompt is 297 tokens
+  instead of 298. This affects every BPE model (Llama 3, Qwen), not only BitNet. Also, bitnet.cpp
+  warns that the file has no pre-tokenizer type and falls back to its default one.
 
 ## Supported CPUs
 
