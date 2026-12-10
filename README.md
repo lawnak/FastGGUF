@@ -125,7 +125,8 @@ fastgguf serve    model.gguf [model2.gguf ... up to 4] [port 8080] [ctx 4096]
 fastgguf inspect  model.gguf      # architecture, weight types, MoE size
 fastgguf dump     model.gguf      # every metadata key
 fastgguf gpu                      # list GPUs and check OpenCL
-fastgguf selftest                 # check the math kernels
+fastgguf tokenize model.gguf [text]   # token ids of a text (without text: stdin)
+fastgguf selftest [model.gguf ...]    # check the math kernels (and the tokenizer of the files given)
 ```
 
 `ctx` is the context length in tokens (chat default 2048, server default 4096). Chat
@@ -498,8 +499,10 @@ real model's, because speed depends only on the sizes and weight types.
   No ARM NEON kernels yet.
 - The server handles one request at a time.
 - Text only: no images/audio, no tool calling / JSON mode, no embeddings endpoint.
-- GGUF tokenizers are matched greedily (longest token first) instead of applying BPE merges,
-  so prompts can be split into slightly different tokens than the reference tokenizer.
+- SentencePiece tokenizers (Gemma) are matched greedily (longest token first) instead of by
+  piece scores, so their prompts can be split into slightly different tokens than llama.cpp's.
+  BPE tokenizers (Llama 3, Qwen2, BitNet) give llama.cpp's ids
+  ([details](RUST/README.md#tokenizer)).
 
 ## Project layout
 

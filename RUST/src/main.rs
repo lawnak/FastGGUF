@@ -5,7 +5,8 @@
 //   fastgguf serve    model.gguf [model2.gguf ...] [port 8080] [ctx 4096]
 //   fastgguf inspect  model.gguf
 //   fastgguf dump     model.gguf
-//   fastgguf selftest
+//   fastgguf selftest [model.gguf ...]
+//   fastgguf tokenize model.gguf [text]
 //
 //   fastgguf gpu
 //
@@ -28,6 +29,8 @@ mod server;
 mod simd;
 mod spec;
 mod tokenizer;
+mod toktest;
+mod ucd;
 
 use sampler::Sampler;
 use std::ffi::OsString;
@@ -96,9 +99,11 @@ fn parse_chat_args(args: &[String], ctx: &mut usize, max_tokens: &mut i64, smp: 
 
 fn usage() {
     print!(
-        "Usage: fastgguf <chat|serve|inspect|dump|gpu|selftest> <model.gguf> [...]
+        "Usage: fastgguf <chat|serve|inspect|dump|tokenize|gpu|selftest> <model.gguf> [...]
   chat:  fastgguf chat model.gguf [ctx] [options]
   serve: fastgguf serve model1.gguf [model2.gguf ... up to 4] [port 8080] [ctx 4096]
+  tokenize: fastgguf tokenize model.gguf [text]   token ids of the text (or stdin), no BOS
+  selftest: fastgguf selftest [model.gguf ...]    kernels; with models also their tokenizer
 {CHAT_OPTIONS_HELP}  GPU: FASTGGUF_GPU=on|off|auto  FASTGGUF_GPU_DEVICE=<n>  FASTGGUF_GPU_MEM=<GB>
        FASTGGUF_GPU_LAYERS=<n>
   SPEC: FASTGGUF_SPEC=<n>|off   tokens guessed per step (speculative decoding, default 7 on CPU)
@@ -118,7 +123,7 @@ fn run(args: Vec<OsString>) -> Result<i32, String> {
         return Ok(1);
     }
     match text[1].as_str() {
-        "selftest" => return Ok(selftest::cmd_selftest()),
+        "selftest" => return Ok(selftest::cmd_selftest(&args[2..])),
         "gpu" => return Ok(gpu::cmd_info()),
         "serve" => {
             // numbers = port then context; everything else = model paths
@@ -164,6 +169,7 @@ fn run(args: Vec<OsString>) -> Result<i32, String> {
         }
         "inspect" => cli::cmd_inspect(&path)?,
         "dump" => cli::cmd_dump(&path)?,
+        "tokenize" => cli::cmd_tokenize(&path, (text.len() > 3).then(|| text[3..].join(" ")))?,
         cmd => {
             println!("unknown command {cmd}");
             return Ok(1);

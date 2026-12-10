@@ -17,12 +17,13 @@ fastgguf serve    model.gguf [model2.gguf ... up to 4] [port 8080] [ctx 4096]
 fastgguf inspect  model.gguf
 fastgguf dump     model.gguf
 fastgguf gpu      list GPUs / check OpenCL support
-fastgguf selftest
+fastgguf tokenize model.gguf [text]        token ids of the text (without text: stdin)
+fastgguf selftest [model.gguf ...]
 ```
 
 - [What is ported](#what-is-ported)
 - [Benchmark](#benchmark)
-- [Supported models](#supported-models)
+- [Supported models](#supported-models) · [Tokenizer](#tokenizer)
 - [Supported CPUs](#supported-cpus)
 - [Supported GPUs](#supported-gpus)
 - [Build](#build) · [Settings](#settings) · [Layout](#layout)
@@ -38,12 +39,12 @@ fastgguf selftest
 | Q4_K / Q6_K / Q4_0 8-row repacked kernels | done (Q6_K: Rust only) |
 | Gemma 3/4, Qwen2/3, Qwen3 MoE, Llama/Mistral forward pass (see [Supported models](#supported-models)) | done |
 | BitNet b1.58 2B-4T forward pass (`bitnet-b1.58`) | Rust only |
-| Tokenizer (SPM + BPE), chat templates, sampler, terminal chat | done |
+| Tokenizer: SPM, and BPE with the merge list and llama.cpp's pre-tokenizer split — the same ids as llama.cpp ([details](#tokenizer)); chat templates, sampler, terminal chat | done |
 | TurboQuant KV cache (`FASTGGUF_KV=turbo…`) | done |
 | Batched prompt reading: int8 GEMM for Q4_K/Q6_K/Q4_0/Q4_1/Q5_0/Q5_1 (+ Q8_0 with VNNI), tiles for the rest | done |
 | `serve`: web UI, `/v1/chat/completions` (stream + non-stream), `/v1/models`, up to 4 models, parallel / chain / loop modes, prompt-cache reuse, `FASTGGUF_API_KEY` | done |
 | GPU (OpenCL, loaded at run time): F32 F16 BF16 Q4_0 Q4_1 Q5_0 Q5_1 Q8_0 Q4_K Q5_K Q6_K IQ4_NL, self-check before use, models larger than VRAM split between GPU and CPU, `gpu` command | done |
-| `selftest`: every kernel on every kernel set the CPU has | done |
+| `selftest`: every kernel on every kernel set the CPU has; given model files, also the tokenizer against llama.cpp's ids | done |
 | Several tokens per step: speculative decoding from the conversation (prompt lookup), in chat and the server ([details](../README.md#several-tokens-per-step-speculative-decoding)) | done — same replies as token by token |
 
 ### How it was checked
@@ -146,7 +147,8 @@ it is 657 MB, more than all the ternary layers together. Everything else is ~2 m
 also keeps this head in F16. Storing it in 8 bits at load time would save about 9 ms per token,
 but the logits would no longer be those of the file (not done). The 298 prompt tokens include
 one extra token at the front: a UTF-8 BOM that PowerShell puts in front of piped text, which
-`chat` ignores since 2026-12-10 (the same prompt is now 297 tokens).
+`chat` ignores since 2026-12-10. Without the BOM the old greedy tokenizer made it 297 tokens;
+with the merge list (see [Tokenizer](#tokenizer)) it is 298, the same as llama.cpp.
 
 **Against bitnet.cpp, measured 2026-12-10.** bitnet.cpp is stock main `0b341e5` (see
 [BitNet b1.58](#bitnet-b158-i2_s)), run as `llama-completion -n 64 --temp 0 -c 2048 -no-cnv`.
@@ -324,11 +326,41 @@ input by 1e-6 moves it just as much, so that is noise and not a bug. Speed:
   the replies match for 24 tokens, then part at a near-tie: fastgguf's best two tokens there, " the"
   and " molecules", are 0.054 apart. At two earlier near-ties (fastgguf's best two 0.21 and
   0.03 apart), fastgguf, bitnet.cpp and the NumPy reference picked the same token.
-- **Tokenizer**: fastgguf's BPE tokenizer is greedy longest-match and does not use the merge
-  list. Usually that gives llama.cpp's tokens, but not always: "transistors" becomes
-  ` transistor` + `s` instead of ` trans` + `ist` + `ors`, so that prompt is 297 tokens
-  instead of 298. This affects every BPE model (Llama 3, Qwen), not only BitNet. Also, bitnet.cpp
-  warns that the file has no pre-tokenizer type and falls back to its default one.
+- **Tokenizer**: at the time of this check fastgguf matched BPE tokens greedily (longest first),
+  so "transistors" became ` transistor` + `s` instead of ` trans` + `ist` + `ors` and that
+  prompt was 297 tokens instead of 298. The tokenizer now applies the merge list and gives
+  llama.cpp's ids ([Tokenizer](#tokenizer)). The file has no pre-tokenizer type: bitnet.cpp warns
+  and uses llama.cpp's default split, and fastgguf uses the same split.
+
+## Tokenizer
+
+For BPE models (Llama 3, Qwen2, BitNet) the tokenizer gives the same token ids as llama.cpp:
+
+- **Split into words** by the rule llama.cpp uses for the file's `tokenizer.ggml.pre`:
+  `llama-bpe` (Llama 3: numbers in groups of up to 3 digits), `qwen2` (one digit at a time),
+  `gpt-2`, and llama.cpp's default split when the key is missing (BitNet). Other names print a
+  warning and use the default split. Letters, numbers, punctuation and spaces are told apart with
+  llama.cpp's own Unicode table (`src/ucd.rs`, made by `tools/gen_unicode_table.py`).
+- **Merges**: each word starts as single bytes, and the pair with the lowest rank in
+  `tokenizer.ggml.merges` is joined first (the leftmost one on a tie) until no pair is left. For
+  Llama 3, a word that is a token as a whole is taken as it is, as llama.cpp does.
+- **Special tokens**: user-defined tokens (Qwen's `<tool_call>`) are found in the text first.
+  Control tokens (`<|eot_id|>`, `<|im_end|>`) never come from the text: the chat template adds
+  them by id, so typing them cannot break the template. llama.cpp's tools read them from the
+  prompt, so on text that contains them the ids differ on purpose.
+- SentencePiece files (Gemma) still use greedy longest match.
+
+`fastgguf tokenize model.gguf "some text"` prints the ids (without BOS or template); without
+text it reads stdin. Tokenizing takes about 1 ms for 3,000 tokens; the whole command takes about
+0.2 s on Llama 3, most of it reading the file's 128k tokens and 280k merges.
+
+**How it was checked**: against `llama-completion --verbose-prompt` (the llama.cpp in
+bitnet.cpp) on 9 texts per model: English prose, Rust and C source, the main README, numbers,
+non-ASCII text (accents, Cyrillic, Arabic, CJK, emoji) and runs of spaces, tabs and CR LF. On
+Llama-3.2-1B, Qwen2.5-0.5B and BitNet b1.58 2B-4T all 27 give the same ids (up to 4,000 tokens
+each), in this version and in the C version. `fastgguf selftest model.gguf ...` repeats 5 of
+these texts for each Llama 3, Qwen2 or BitNet file it is given. Without model files it still
+checks the split and the merge order on small cases.
 
 ## Supported CPUs
 
@@ -372,6 +404,7 @@ A small GPU is not always faster than the CPU — see [Benchmark](#benchmark).
 ```sh
 cargo build --release          # → target/release/fastgguf(.exe)
 ./target/release/fastgguf selftest
+./target/release/fastgguf selftest Llama-3.2-1B-Instruct-Q4_K_M.gguf   # + the tokenizer against llama.cpp
 ```
 
 Two crates: `rayon` (thread pool) and `memmap2` (memory-mapped file). The binary itself has no
@@ -429,7 +462,9 @@ src/server.rs     HTTP server, OpenAI API, web UI
 src/json.rs       JSON reader / string escaping
 src/model.rs      model loading and forward pass (incl. MoE)
 src/ops.rs        RMSNorm, RoPE, softmax, TurboQuant
-src/tokenizer.rs  tokenizer + chat templates
+src/tokenizer.rs  tokenizer (pre-tokenizer split, BPE merges, SPM) + chat templates
+src/ucd.rs        Unicode classes from llama.cpp (made by tools/gen_unicode_table.py)
 src/sampler.rs    temperature / top-k / top-p / repeat penalty
 src/selftest.rs   kernel and sampler tests
+src/toktest.rs    tokenizer tests and llama.cpp's ids for the test texts
 ```
