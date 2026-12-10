@@ -738,6 +738,62 @@ macro_rules! x86_kernels {
         out
     }
 
+    /// dot_i2s_codes for 4 rows (stride bytes apart) and T inputs at once: each 32-byte block
+    /// of a row is unpacked into its 4 planes once and used for all T inputs, whose bytes the
+    /// dot instruction reads straight from memory. 4·T accumulators (16 for T = 4: AVX-512 keeps
+    /// them in its 32 registers). Integer sums, so the same results as dot_i2s_codes row by row
+    #[inline]
+    #[target_feature(enable = $feat)]
+    unsafe fn dot_i2s_x4_t<const T: usize>(w: *const u8, stride: usize, y: [*const i8; T], nb: usize, pf: usize, out: [*mut i32; T]) {
+        let m = _mm256_set1_epi8(3);
+        let mut acc = [[_mm256_setzero_si256(); 4]; T];
+        for b in 0..nb {
+            let p = w.add(32 * b);
+            if b % 2 == 0 {
+                for r in 0..4 {
+                    prefetch(p.wrapping_add(pf + r * stride)); // never faults, even past the end
+                }
+            }
+            for r in 0..4 {
+                let v = ldu(p.add(r * stride));
+                let c0 = _mm256_and_si256(_mm256_srli_epi16::<6>(v), m);
+                let c1 = _mm256_and_si256(_mm256_srli_epi16::<4>(v), m);
+                let c2 = _mm256_and_si256(_mm256_srli_epi16::<2>(v), m);
+                let c3 = _mm256_and_si256(v, m);
+                for t in 0..T {
+                    let yb = y[t].add(128 * b);
+                    let mut a = acc[t][r];
+                    a = $dp(a, c0, ldi8(yb));
+                    a = $dp(a, c1, ldi8(yb.add(32)));
+                    a = $dp(a, c2, ldi8(yb.add(64)));
+                    a = $dp(a, c3, ldi8(yb.add(96)));
+                    acc[t][r] = a;
+                }
+            }
+        }
+        for t in 0..T {
+            // the 4 horizontal sums at once: [r0 r1 r2 r3 | r0 r1 r2 r3] half sums, then the halves
+            let s = _mm256_hadd_epi32(_mm256_hadd_epi32(acc[t][0], acc[t][1]), _mm256_hadd_epi32(acc[t][2], acc[t][3]));
+            let s = _mm_add_epi32(_mm256_castsi256_si128(s), _mm256_extracti128_si256::<1>(s));
+            _mm_storeu_si128(out[t] as *mut __m128i, s);
+        }
+    }
+
+    /// out[i] = the 4 row sums of input i, for the 4 I2_S rows in w (stride bytes apart): the
+    /// inputs go 4 at a time through dot_i2s_x4_t (prompt batches, checking guesses)
+    #[target_feature(enable = $feat)]
+    pub unsafe fn dot_i2s_codes_x4_many(w: &[u8], stride: usize, y: &[&[i8]], nb: usize, pf: usize, out: &mut [[i32; 4]]) {
+        let (w, o) = (w.as_ptr(), out.as_mut_ptr());
+        let p = |i: usize| y[i].as_ptr();
+        let o = |i: usize| (*o.add(i)).as_mut_ptr();
+        chunks4(y.len(), |i, c| match c {
+            4 => dot_i2s_x4_t::<4>(w, stride, [p(i), p(i + 1), p(i + 2), p(i + 3)], nb, pf, [o(i), o(i + 1), o(i + 2), o(i + 3)]),
+            3 => dot_i2s_x4_t::<3>(w, stride, [p(i), p(i + 1), p(i + 2)], nb, pf, [o(i), o(i + 1), o(i + 2)]),
+            2 => dot_i2s_x4_t::<2>(w, stride, [p(i), p(i + 1)], nb, pf, [o(i), o(i + 1)]),
+            _ => dot_i2s_x4_t::<1>(w, stride, [p(i)], nb, pf, [o(i)]),
+        });
+    }
+
     // ---- float rows ----
 
     /// float dot product with two 8-wide accumulators

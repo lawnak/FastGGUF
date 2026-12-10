@@ -294,6 +294,30 @@ fn test_i2s(rng: &mut Rng, fails: &mut i32) {
         report(&format!("I2_S 8-row kernel n={n}"), bad == 0, format!("{bad} row sums differ from the portable kernel"), fails);
     }
 
+    // the 4-row kernel for several inputs (1..=8: chunks of 4, 3, 2 and 1)
+    #[cfg(target_arch = "x86_64")]
+    for n in [1152usize, 6912] {
+        let rows: Vec<u8> = (0..4).flat_map(|_| ternary_row(rng, n)).collect();
+        let acts: Vec<QAct> = (0..8).map(|_| QAct::new(Act::I8, &(0..n).map(|_| rng.x()).collect::<Vec<f32>>())).collect();
+        let (mut bad, mut total) = (0, 0);
+        for l in levels().into_iter().filter(|&l| l >= Level::Avx2) {
+            simd::set_level(l);
+            for ni in 1..=8 {
+                let ys: Vec<&[i8]> = acts[..ni].iter().map(|a| &a.i8[..]).collect();
+                let mut out = vec![[0i32; 4]; ni];
+                // SAFETY: the CPU supports this kernel set; 4 whole rows and whole inputs
+                unsafe { simd::simd_call!(dot_i2s_codes_x4_many(&rows, n / 4, &ys, n / 128, 4096, &mut out)) };
+                for (i, o) in out.iter().enumerate() {
+                    for r in 0..4 {
+                        bad += (o[r] != dot_i2s_codes(&rows[r * n / 4..(r + 1) * n / 4], ys[i], n / 128)) as usize;
+                        total += 1;
+                    }
+                }
+            }
+        }
+        report(&format!("I2_S 4-row × inputs n={n}"), bad == 0, format!("{bad} of {total} sums differ from the portable kernel"), fails);
+    }
+
     // a tensor: packed rows, then the scale and 28 bytes of padding, as in the file
     let (cols, rows, scale) = (640, 21, 0.4375f32);
     let mut data = Vec::new();

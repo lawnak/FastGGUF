@@ -126,11 +126,9 @@ fn matmul_big(t: &Tensor, x: &[f32], ldx: usize, y: &mut [f32], ldy: usize, nb: 
             let mut b0 = 0;
             while b0 < nb {
                 let b1 = (b0 + tt).min(nb);
-                // I2_S: 8 rows per kernel call for each input (0 rows for the other types)
-                let mut rs = r0;
-                for b in b0..b1 {
-                    rs = r0 + crate::matvec::i2s_groups(t, kind, &acts[b], r0, r1 - r0, |i, v| put(b, r0 + i, v));
-                }
+                // I2_S: 4 rows × 4 inputs per kernel call, each weight block unpacked once for the
+                // 4 inputs (0 rows for the other types)
+                let rs = r0 + crate::matvec::i2s_groups_many(t, kind, &acts[b0..b1], r0, r1 - r0, |b, i, v| put(b0 + b, r0 + i, v));
                 for r in rs..r1 {
                     let rb = &t.data[r * stride..(r + 1) * stride];
                     let mut b = b0;

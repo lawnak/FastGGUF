@@ -225,6 +225,37 @@ pub fn i2s_groups(t: &Tensor, kind: Act, a: &QAct, r0: usize, nr: usize, mut put
     0
 }
 
+/// i2s_groups for several inputs (prompt batches, checking guesses): rows r0..r0+nr in groups of
+/// 4, each weight block unpacked once for up to 4 inputs (simd::dot_i2s_codes_x4_many);
+/// put(input, i, v) as in i2s_groups. The same values as dot_row input by input. Returns how many
+/// rows were done (a multiple of 4; 0 for other types or CPUs)
+pub fn i2s_groups_many(t: &Tensor, kind: Act, acts: &[QAct], r0: usize, nr: usize, mut put: impl FnMut(usize, usize, f32)) -> usize {
+    #[cfg(target_arch = "x86_64")]
+    if kind == Act::I8 && crate::simd::avx2() {
+        let cols = t.cols();
+        let stride = cols / 4;
+        let pf = 4 * stride * 8192usize.div_ceil(4 * stride);
+        let n4 = nr / 4 * 4;
+        let mut o = [[0i32; 4]; 4];
+        for g in (0..n4).step_by(4) {
+            // the 4 rows come from memory once and stay in L1 for every chunk of inputs
+            let w = &t.data[(r0 + g) * stride..(r0 + g + 4) * stride];
+            for (c, ch) in acts.chunks(4).enumerate() {
+                let ys: [&[i8]; 4] = std::array::from_fn(|i| ch.get(i).map_or(&[][..], |a| &a.i8[..]));
+                // SAFETY: AVX2 checked above; w holds 4 whole rows and every input a whole row
+                unsafe { crate::simd::simd_call!(dot_i2s_codes_x4_many(w, stride, &ys[..ch.len()], cols / 128, pf, &mut o[..ch.len()])) };
+                for (i, a) in ch.iter().enumerate() {
+                    for (k, &v) in o[i].iter().enumerate() {
+                        put(4 * c + i, g + k, i2s_finish(v, a.i8s, a.i8sum));
+                    }
+                }
+            }
+        }
+        return n4;
+    }
+    0
+}
+
 /// rows per unit of work: about 8 units per thread, a multiple of 8 (the repacked row groups)
 fn unit_rows(rows: usize) -> usize {
     let nt = crate::pool::threads().max(rayon::current_num_threads()).max(1);
@@ -402,11 +433,9 @@ pub fn matvec_many(x: &[f32], ldx: usize, nb: usize, mats: &mut [(&Tensor, &mut 
                 let stride = row_stride(t.typ, cols as u64) as usize;
                 let ws = t.scale();
                 let o = &mut o8[0];
-                let mut done = 0;
-                for (b, a) in acts.iter().enumerate() {
-                    // SAFETY: as above
-                    done = i2s_groups(t, kind, a, r0, nr, |i, v| unsafe { p.out.set(b * p.ld + r0 + i, v * ws) });
-                }
+                // I2_S: 4 rows × up to 4 inputs per kernel call (0 rows for the other types)
+                // SAFETY: as above
+                let done = i2s_groups_many(t, kind, &acts, r0, nr, |b, i, v| unsafe { p.out.set(b * p.ld + r0 + i, v * ws) });
                 for r in r0 + done..r0 + nr {
                     let rb = &t.data[r * stride..(r + 1) * stride];
                     prefetch_row(rb);

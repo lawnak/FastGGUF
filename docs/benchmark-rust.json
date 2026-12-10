@@ -1260,6 +1260,113 @@
           }
         ]
       }
+    },
+    {
+      "model": "ggml-model-i2_s.gguf (microsoft/bitnet-b1.58-2B-4T-gguf)",
+      "date": "2026-12-11",
+      "engines": {
+        "fastgguf new": "fastgguf-rs, branch claude/bitnet-i2s, 1016629 + the 4-row x 4-token I2_S kernel (dot_i2s_codes_x4_many) for prompt batches and checking guesses, chat, 8 threads",
+        "fastgguf 1016629": "fastgguf-rs @ 1016629 (I2_S prompts and guesses on the 8-row kernel, token by token)",
+        "bitnet.cpp": "microsoft/BitNet main 0b341e5 (llama.cpp fork 390c307), stock, clang 23.1.6 llvm-mingw -march=native, llama-completion -t 8 -n 64 --temp 0 -c 2048 -no-cnv"
+      },
+      "note": "Alternated run by run in this order: new off, old off, bitnet.cpp, new on, old on; 3 rounds. Same text as 2026-12-10 (297 prompt tokens fastgguf, 298 bitnet.cpp), 64 tokens generated. Windows reported battery power (PowerLineStatus Offline) throughout; processor performance 50-55 % before every run.",
+      "file_gb": 1.19,
+      "gpu": "off",
+      "generated_tokens": 64,
+      "best": {
+        "fastgguf new guessing off": {
+          "prompt_tok_s": 175.86,
+          "gen_tok_s": 24.18
+        },
+        "fastgguf 1016629 guessing off": {
+          "prompt_tok_s": 127.14,
+          "gen_tok_s": 24.27
+        },
+        "bitnet.cpp 8 threads": {
+          "prompt_tok_s": 212.84,
+          "gen_tok_s": 23.5
+        },
+        "fastgguf new guessing on": {
+          "prompt_tok_s": 176.61,
+          "gen_tok_s": 25.38
+        },
+        "fastgguf 1016629 guessing on": {
+          "prompt_tok_s": 127.16,
+          "gen_tok_s": 25.23
+        }
+      },
+      "runs": {
+        "fastgguf new guessing off": [
+          {
+            "prompt_tok_s": 163.1,
+            "gen_tok_s": 24.18
+          },
+          {
+            "prompt_tok_s": 169.29,
+            "gen_tok_s": 23.57
+          },
+          {
+            "prompt_tok_s": 175.86,
+            "gen_tok_s": 23.94
+          }
+        ],
+        "fastgguf 1016629 guessing off": [
+          {
+            "prompt_tok_s": 126.04,
+            "gen_tok_s": 24.27
+          },
+          {
+            "prompt_tok_s": 127.14,
+            "gen_tok_s": 23.15
+          },
+          {
+            "prompt_tok_s": 125.72,
+            "gen_tok_s": 23.93
+          }
+        ],
+        "bitnet.cpp 8 threads": [
+          {
+            "prompt_tok_s": 202.35,
+            "gen_tok_s": 23.34
+          },
+          {
+            "prompt_tok_s": 212.84,
+            "gen_tok_s": 23.5
+          },
+          {
+            "prompt_tok_s": 200.22,
+            "gen_tok_s": 23.47
+          }
+        ],
+        "fastgguf new guessing on": [
+          {
+            "prompt_tok_s": 173.61,
+            "gen_tok_s": 24.67
+          },
+          {
+            "prompt_tok_s": 173.07,
+            "gen_tok_s": 25.38
+          },
+          {
+            "prompt_tok_s": 176.61,
+            "gen_tok_s": 25.2
+          }
+        ],
+        "fastgguf 1016629 guessing on": [
+          {
+            "prompt_tok_s": 126.17,
+            "gen_tok_s": 24.28
+          },
+          {
+            "prompt_tok_s": 126.86,
+            "gen_tok_s": 25.23
+          },
+          {
+            "prompt_tok_s": 127.16,
+            "gen_tok_s": 21.96
+          }
+        ]
+      }
     }
   ]
 }

@@ -33,7 +33,7 @@ fastgguf selftest
 |---|---|
 | GGUF reader (mmap), `inspect`, `dump` | done — output identical to the C version |
 | All quant types: F32 F16 BF16 Q4_0 Q4_1 Q5_0 Q5_1 Q8_0 Q2_K Q3_K Q4_K Q5_K Q6_K IQ4_NL IQ4_XS | done |
-| I2_S — BitNet b1.58 ternary weights (bitnet.cpp's format), 8 rows per kernel call | Rust only |
+| I2_S — BitNet b1.58 ternary weights (bitnet.cpp's format): 8 rows per kernel call, 4 rows × 4 tokens for prompts and guesses | Rust only |
 | CPU kernels: AVX2, AVX-VNNI, AVX-512 VNNI — all in one binary, the best one picked at start-up | done |
 | Q4_K / Q6_K / Q4_0 8-row repacked kernels | done (Q6_K: Rust only) |
 | Gemma 3/4, Qwen2/3, Qwen3 MoE, Llama/Mistral forward pass (see [Supported models](#supported-models)) | done |
@@ -89,6 +89,12 @@ What made the kernels fast (worth knowing before changing `simd.rs`):
   rows in cache (Q4_K's 8-row kernel: ~95), as slow as memory itself. Sharing each
   activation load between 8 rows and making one call per 8 rows took the 30 BitNet layers from
   ~20 to ~17 ms per token.
+- **I2_S: 4 rows × 4 tokens per call for prompts and guesses** (`dot_i2s_codes_x4_many`). Several
+  tokens on the 8-row kernel unpacked every weight block (3 shifts, 4 masks) again for each
+  token. Now each block is unpacked once for up to 4 tokens, and the 16 sums stay in registers
+  (AVX-512 has 32). 64 tokens through one matrix went from ~310 to 455–637 billion
+  multiply-adds per second, and prompts got 39 % faster. The sums are integers, so the results are the same bits as
+  token by token.
 
 Differences from the C server: requests are parsed with a real JSON parser (`content` may also be
 a list of text parts), and a streamed reply never splits a UTF-8 character across two chunks.
@@ -159,14 +165,36 @@ numbers are below the ones above.
 - **Generation: fastgguf is about 10 % faster** (24.2 vs 21.7 tok/s; per round, guessing off
   against bitnet.cpp's 8 threads: 23.3 vs 21.2, 21.9 vs 21.7, 24.2 vs 19.2). Both read the same
   657 MB F16 output head per token. bitnet.cpp keeps the KV cache in F16, fastgguf in f32.
-- **Prompt: bitnet.cpp is about 40 % faster** (176.5 vs 125.7 tok/s). It multiplies I2_S
-  prompts as a GEMM. fastgguf has no I2_S GEMM yet: in a prompt batch it runs the 8-row
-  kernel once per token, so each group of weights is unpacked again for every token.
-- **Guessing does not help BitNet** (22.7 on vs 24.2 off here, 28.4 vs 27.0 on 2026-11-30):
-  there is no several-inputs I2_S kernel, so checking guesses costs about as much as generating
-  the tokens one at a time.
+- **Prompt: bitnet.cpp was about 40 % faster** (176.5 vs 125.7 tok/s). It multiplies I2_S
+  prompts as a GEMM. fastgguf then ran the 8-row kernel once per token in a prompt batch, so
+  each group of weights was unpacked again for every token (changed the next day, see below).
+- **Guessing did not help BitNet** (22.7 on vs 24.2 off here, 28.4 vs 27.0 on 2026-11-30):
+  without a several-inputs I2_S kernel, checking guesses cost about as much as generating the
+  tokens one at a time.
 - Stock bitnet.cpp's text was a loop (SiLU, see below). That does not change its speed per
   token.
+
+**Update 2026-12-11: the several-tokens I2_S kernel.** This was the same comparison, with fastgguf
+before this kernel (`1016629`) added to the rotation (new, old, bitnet.cpp 8 threads, new and old
+with guessing, 3 rounds). Windows again reported battery power, but processor performance held
+steady at 50–55 % this time.
+
+| Engine | Prompt tok/s | Generation, guessing off / on |
+|---|---|---|
+| fastgguf with the new kernel | 176.6 | **24.2** / **25.4** |
+| fastgguf before (`1016629`) | 127.2 | 24.3 / 25.2 |
+| bitnet.cpp, 8 threads | **212.8** | 23.5 |
+
+- **Prompts: +39 %** (176.6 vs 127.2 tok/s), and bitnet.cpp's lead is down from ~40 % to ~20 %.
+  Within a 64-token chunk the matrix multiplies are now ~75 % of the time; attention, norms
+  and activation quantization are most of the rest. fastgguf's prompt time also includes the
+  first read of the memory-mapped I2_S weights (5–10 % on the first prompt). llama.cpp reads
+  them in a warm-up pass at load.
+- **Generation is unchanged** (one token still uses the 8-row kernel) and about even with
+  bitnet.cpp in this session (24.2 vs 23.5; the 10 % lead of 2026-12-10 was measured while the
+  clock swung between 53 and 87 %).
+- **Guessing** now checks guesses with the new kernel: 25.4 on vs 24.2 off, a small gain on
+  this prompt.
 
 Raw runs: [`docs/benchmark-rust.json`](../docs/benchmark-rust.json).
 
@@ -263,8 +291,10 @@ format and the math follow bitnet.cpp (`src/ggml-bitnet-mad.cpp`) and its llama.
   same float steps as bitnet.cpp). A row is `(Σ code·q − Σq) / s · scale`: the codes are
   unsigned, so they go straight into `dpbusd` / `maddubs`, and `−Σq` takes off their +1.
 - **Kernel** (`simd::dot_i2s_codes_x8`): 8 rows per call on the file's own layout (no copy),
-  each activation load shared by 8 rows, prefetching a group ahead. All integer, so it gives the
-  same sums as the one-row kernel and the portable code (`selftest` checks this exactly).
+  each activation load shared by 8 rows, prefetching a group ahead. Prompt batches and the
+  checking of guesses use `dot_i2s_codes_x4_many` instead: 4 rows × up to 4 tokens, each weight
+  block unpacked once for all of them. All integer, so both give the same sums as the one-row
+  kernel and the portable code (`selftest` checks this exactly).
 - **Model**: Llama-like with an RMSNorm on the attention output before `attn_output`
   (`attn_sub_norm`) and one on relu²(gate)·up before `ffn_down` (`ffn_sub_norm`), NEOX RoPE, and
   the F16 token embedding as the output head. bitnet.cpp's current submodule fork builds this
