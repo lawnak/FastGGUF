@@ -1172,6 +1172,94 @@
           }
         ]
       }
+    },
+    {
+      "model": "ggml-model-i2_s.gguf (microsoft/bitnet-b1.58-2B-4T-gguf)",
+      "date": "2026-12-10",
+      "engines": {
+        "fastgguf": "fastgguf-rs, branch claude/bitnet-i2s @ f44f1f0, chat, 8 threads",
+        "bitnet.cpp": "microsoft/BitNet main 0b341e5 (llama.cpp fork 390c307), stock, clang 23.1.6 llvm-mingw -march=native, I2_S, llama-completion -n 64 --temp 0 -c 2048 -no-cnv"
+      },
+      "note": "fastgguf vs bitnet.cpp alternated run by run (fastgguf off, bitnet.cpp 8t, fastgguf on, bitnet.cpp 4t), 3 rounds. Same text about the history of computing in the BitNet template: 297 prompt tokens for fastgguf (greedy BPE), 298 for bitnet.cpp. 64 tokens generated (bitnet.cpp counts 63 eval runs + the first token in the prompt pass). Windows reported battery power (PowerLineStatus Offline) during every run, processor performance 53-87 %, so both are below the 2026-11-30 fastgguf numbers. bitnet.cpp stock uses SiLU for this model, so its text was a loop; speed per token does not depend on the text.",
+      "file_gb": 1.19,
+      "gpu": "off",
+      "generated_tokens": 64,
+      "best": {
+        "fastgguf guessing off": {
+          "prompt_tok_s": 110.87,
+          "gen_tok_s": 24.2
+        },
+        "fastgguf guessing on": {
+          "prompt_tok_s": 125.71,
+          "gen_tok_s": 22.74
+        },
+        "bitnet.cpp 8 threads": {
+          "prompt_tok_s": 176.53,
+          "gen_tok_s": 21.71
+        },
+        "bitnet.cpp 4 threads": {
+          "prompt_tok_s": 130.65,
+          "gen_tok_s": 19.66
+        }
+      },
+      "runs": {
+        "fastgguf guessing off": [
+          {
+            "prompt_tok_s": 75.52,
+            "gen_tok_s": 23.28
+          },
+          {
+            "prompt_tok_s": 110.87,
+            "gen_tok_s": 21.89
+          },
+          {
+            "prompt_tok_s": 96.07,
+            "gen_tok_s": 24.2
+          }
+        ],
+        "fastgguf guessing on": [
+          {
+            "prompt_tok_s": 115.29,
+            "gen_tok_s": 19.15
+          },
+          {
+            "prompt_tok_s": 112.27,
+            "gen_tok_s": 22.42
+          },
+          {
+            "prompt_tok_s": 125.71,
+            "gen_tok_s": 22.74
+          }
+        ],
+        "bitnet.cpp 8 threads": [
+          {
+            "prompt_tok_s": 176.53,
+            "gen_tok_s": 21.23
+          },
+          {
+            "prompt_tok_s": 167.6,
+            "gen_tok_s": 21.71
+          },
+          {
+            "prompt_tok_s": 167.96,
+            "gen_tok_s": 19.19
+          }
+        ],
+        "bitnet.cpp 4 threads": [
+          {
+            "prompt_tok_s": 125.95,
+            "gen_tok_s": 19.66
+          },
+          {
+            "prompt_tok_s": 130.65,
+            "gen_tok_s": 18.65
+          },
+          {
+            "prompt_tok_s": 123.89,
+            "gen_tok_s": 18.21
+          }
+        ]
+      }
     }
   ]
 }

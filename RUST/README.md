@@ -142,10 +142,33 @@ but the logits would no longer be those of the file (not done). The 298 prompt t
 one extra token at the front: a UTF-8 BOM that PowerShell puts in front of piped text, which
 `chat` ignores since 2026-12-10 (the same prompt is now 297 tokens).
 
-**Against bitnet.cpp: speed not measured yet.** bitnet.cpp was built on this laptop on
-2026-12-10 (see [BitNet b1.58](#bitnet-b158-i2_s)), but both times the CPU was not in a state
-fit for timing. Once it ran under ~94 % background load, once on battery at about half clock
-speed. Those runs are left out.
+**Against bitnet.cpp, measured 2026-12-10.** bitnet.cpp is stock main `0b341e5` (see
+[BitNet b1.58](#bitnet-b158-i2_s)), run as `llama-completion -n 64 --temp 0 -c 2048 -no-cnv`.
+Both engines got the same text in the BitNet template (297 prompt tokens for fastgguf, 298 for
+bitnet.cpp) and generated 64 tokens. They alternated run by run, 3 rounds, best kept. Windows
+reported battery power in every run, with processor performance between 53 and 87 %, so all
+numbers are below the ones above.
+
+| Engine | Setting | Prompt tok/s | Generation tok/s |
+|---|---|---|---|
+| fastgguf | guessing off | 110.9 | **24.2** |
+| fastgguf | guessing on (default) | 125.7 | 22.7 |
+| bitnet.cpp | 8 threads | **176.5** | 21.7 |
+| bitnet.cpp | 4 threads | 130.7 | 19.7 |
+
+- **Generation: fastgguf is about 10 % faster** (24.2 vs 21.7 tok/s; per round, guessing off
+  against bitnet.cpp's 8 threads: 23.3 vs 21.2, 21.9 vs 21.7, 24.2 vs 19.2). Both read the same
+  657 MB F16 output head per token. bitnet.cpp keeps the KV cache in F16, fastgguf in f32.
+- **Prompt: bitnet.cpp is about 40 % faster** (176.5 vs 125.7 tok/s). It multiplies I2_S
+  prompts as a GEMM. fastgguf has no I2_S GEMM yet: in a prompt batch it runs the 8-row
+  kernel once per token, so each group of weights is unpacked again for every token.
+- **Guessing does not help BitNet** (22.7 on vs 24.2 off here, 28.4 vs 27.0 on 2026-11-30):
+  there is no several-inputs I2_S kernel, so checking guesses costs about as much as generating
+  the tokens one at a time.
+- Stock bitnet.cpp's text was a loop (SiLU, see below). That does not change its speed per
+  token.
+
+Raw runs: [`docs/benchmark-rust.json`](../docs/benchmark-rust.json).
 
 **Earlier measurements** (GPU and Gemma; the CPU rows are before the changes above):
 
