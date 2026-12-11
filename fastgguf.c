@@ -4929,8 +4929,9 @@ static int moe_ffn(model_t *m, layer_t *L, const float *x, float *out) {
 //    attention with QSA on every full_attention_interval-th layer: a small indexer scores blocks of
 //    `ratio` tokens and the token attends to the top_k/ratio best blocks plus its unfinished block
 //  * PLE n-gram hash embeddings on one layer, and MoE with a sigmoid-gated shared expert
-// The recurrent state only moves forward: tokens go one at a time, starting at position 0 or
-// exactly where the state is. Vision and the MTP head are not used.
+// The recurrent state only moves forward, starting at position 0 or exactly where the state is:
+// generation goes one token at a time (q4_forward), the prompt in batches (q4_forward_chunk).
+// Vision and the MTP head are not used.
 // =========================================================================
 
 #define Q4_MAX_PLE_HEADS 64
@@ -4982,6 +4983,7 @@ typedef struct q4_s {
     int *isel, *cells;
     float *pemb, *pkey, *pval, *pg, *pn;
     float *sh_g, *sh_u, *sh_o;
+    struct q4batch_s *B;              // prompt batch buffers (q4_forward_chunk), allocated on first use
 } q4_t;
 
 static inline float sigmoid_f(float x) { return 1.0f / (1.0f + expf(-x)); }
@@ -5065,25 +5067,12 @@ static void q4_hc_combine(model_t *m) {
     }
 }
 
-// Gated DeltaNet layer: x → Q->blk
-static int q4_gdn(model_t *m, q4layer_t *QL, const float *x, int pos) {
+// Gated DeltaNet, the part that runs token by token: convolution, the delta rule and the gated
+// norm. qkv/z/beta/alpha are this token's projections; the output goes to core [n_v_heads·S]
+static void q4_gdn_step(model_t *m, q4layer_t *QL, const float *qkv, const float *z, const float *beta,
+                        const float *alpha, int pos, float *core) {
     q4_t *Q = m->q4;
     int S = Q->hk, nk = Q->n_kh, nv = Q->n_vh, kd = Q->key_dim, cd = Q->conv_dim, K = Q->d_conv;
-    float *qkv = Q->proj, *z = Q->proj + cd, *beta = Q->bab, *alpha = Q->bab + nv;
-    if (QL->qkvz) {
-        if (matvec(QL->qkvz, x, Q->proj) != 0) return -1;
-    } else {
-        tensor_t *t[2] = { QL->qkv, QL->z };
-        float *o[2] = { qkv, z };
-        if (matvec_multi(2, t, x, o) != 0) return -1;
-    }
-    if (QL->ba) {
-        if (matvec(QL->ba, x, Q->bab) != 0) return -1;
-    } else {
-        tensor_t *t[2] = { QL->beta, QL->alpha };
-        float *o[2] = { beta, alpha };
-        if (matvec_multi(2, t, x, o) != 0) return -1;
-    }
     // causal depthwise convolution over the last K inputs, then SiLU
     int Kc = K - 1;
     for (int c = 0; c < cd; c++) {
@@ -5106,52 +5095,69 @@ static int q4_gdn(model_t *m, q4layer_t *QL, const float *x, int pos) {
         float eg = expf(softplus_f(alpha[h] + QL->dt_b[h]) * QL->ssm_a[h]);
         const float *q = Q->conv + (size_t)(h % nk) * S, *k = Q->conv + kd + (size_t)(h % nk) * S;
         const float *v = Q->conv + 2 * kd + (size_t)h * S;
-        float *M = QL->ssm_st + (size_t)h * S * S, *o = Q->core + (size_t)h * S;
-        for (int j = 0; j < S; j++) {
+        float *M = QL->ssm_st + (size_t)h * S * S, *o = core + (size_t)h * S;
+        for (int j = 0; j < S; j++) {   // decay, read with k, write back the correction, read with q
             float *row = M + (size_t)j * S;
-            float d = 0.0f;
-            for (int i = 0; i < S; i++) { row[i] *= eg; d += row[i] * k[i]; }
-            float delta = (v[j] - d) * b, oq = 0.0f;
-            for (int i = 0; i < S; i++) { row[i] += delta * k[i]; oq += row[i] * q[i]; }
-            o[j] = oq * scale;
+            for (int i = 0; i < S; i++) row[i] *= eg;
+            float delta = (v[j] - dot_f32v(row, k, S)) * b;
+            for (int i = 0; i < S; i++) row[i] += delta * k[i];
+            o[j] = dot_f32v(row, q, S) * scale;
         }
         // gated RMSNorm: norm(o) · w · sigmoid(z)
         rmsnorm_w(o, QL->ssm_norm, S, m->norm_eps);
         const float *zh = z + (size_t)h * S;
         for (int j = 0; j < S; j++) o[j] *= sigmoid_f(zh[j]);
     }
+}
+
+// Gated DeltaNet layer: x → Q->blk
+static int q4_gdn(model_t *m, q4layer_t *QL, const float *x, int pos) {
+    q4_t *Q = m->q4;
+    int nv = Q->n_vh, cd = Q->conv_dim;
+    float *qkv = Q->proj, *z = Q->proj + cd, *beta = Q->bab, *alpha = Q->bab + nv;
+    if (QL->qkvz) {
+        if (matvec(QL->qkvz, x, Q->proj) != 0) return -1;
+    } else {
+        tensor_t *t[2] = { QL->qkv, QL->z };
+        float *o[2] = { qkv, z };
+        if (matvec_multi(2, t, x, o) != 0) return -1;
+    }
+    if (QL->ba) {
+        if (matvec(QL->ba, x, Q->bab) != 0) return -1;
+    } else {
+        tensor_t *t[2] = { QL->beta, QL->alpha };
+        float *o[2] = { beta, alpha };
+        if (matvec_multi(2, t, x, o) != 0) return -1;
+    }
+    q4_gdn_step(m, QL, qkv, z, beta, alpha, pos, Q->core);
     return matvec(QL->ssm_out, Q->core, Q->blk);
 }
 
-// full attention layer (QSA when the indexer is present): x → Q->blk
-static int q4_attn(model_t *m, int il, const float *x, int pos) {
+// full attention for one token, after the projections: qfull = [q | gate] per head, k, v, and
+// (with the indexer) iq = the indexer query, with this token's raw indexer key already stored in
+// QL->idx_raw[pos]. Stores k/v in the cache, pools a finished indexer block, and writes the gated
+// attention output (before wo) to out [n_head·head_dim]
+static void q4_attn_tok(model_t *m, int il, const float *qfull, float *k, const float *v, float *iq,
+                        int pos, float *out) {
     q4_t *Q = m->q4;
     layer_t *L = &m->layers[il];
     q4layer_t *QL = &Q->L[il];
     int hd = L->head_dim, nh = L->n_head, nkv = L->n_head_kv, kvd = L->kv_dim;
     int n_rot = m->n_rot > 0 && m->n_rot <= hd ? m->n_rot : hd;
-    tensor_t *t[3] = { L->wq, L->wk, L->wv };
-    float *o3[3] = { Q->qfull, m->k, m->v };
-    if (matvec_multi(3, t, x, o3) != 0) return -1;
-    // wq holds [q | gate] per head
     for (int h = 0; h < nh; h++) {
-        memcpy(m->q + (size_t)h * hd, Q->qfull + (size_t)h * 2 * hd, (size_t)hd * sizeof(float));
+        memcpy(m->q + (size_t)h * hd, qfull + (size_t)h * 2 * hd, (size_t)hd * sizeof(float));
         rmsnorm_w(m->q + (size_t)h * hd, L->q_norm, hd, m->norm_eps);
     }
-    for (int h = 0; h < nkv; h++) rmsnorm_w(m->k + (size_t)h * hd, L->k_norm, hd, m->norm_eps);
+    for (int h = 0; h < nkv; h++) rmsnorm_w(k + (size_t)h * hd, L->k_norm, hd, m->norm_eps);
     q4_rope(Q, m->q, L->q_dim, hd, n_rot, pos, 0, m->rope_base);
-    q4_rope(Q, m->k, kvd, hd, n_rot, pos, 0, m->rope_base);
-    memcpy(m->cache_k[il] + (size_t)pos * kvd, m->k, (size_t)kvd * sizeof(float));
-    memcpy(m->cache_v[il] + (size_t)pos * kvd, m->v, (size_t)kvd * sizeof(float));
+    q4_rope(Q, k, kvd, hd, n_rot, pos, 0, m->rope_base);
+    memcpy(m->cache_k[il] + (size_t)pos * kvd, k, (size_t)kvd * sizeof(float));
+    memcpy(m->cache_v[il] + (size_t)pos * kvd, v, (size_t)kvd * sizeof(float));
 
     // which positions this token attends to: all of 0..pos, unless the indexer narrows them
     int nc = -1;
     if (QL->idx_q && QL->ratio > 1) {
         int kp = QL->ratio, idim = Q->idx_dim, inh = Q->idx_nh;
-        float *kraw = QL->idx_raw + (size_t)pos * idim;
-        tensor_t *ti[2] = { QL->idx_k, QL->idx_q };
-        float *oi[2] = { kraw, Q->iq };
-        if (matvec_multi(2, ti, x, oi) != 0) return -1;
         if ((pos + 1) % kp == 0) {   // this token finishes a block: pool its raw keys
             int b = pos / kp;
             float *pk = QL->idx_pool + (size_t)b * idim;
@@ -5165,15 +5171,15 @@ static int q4_attn(model_t *m, int il, const float *x, int pos) {
         }
         int nvis = (pos + 1) / kp, ntop = Q->top_k / kp;
         if (nvis > ntop) {
-            for (int h = 0; h < inh; h++) rmsnorm_w(Q->iq + (size_t)h * idim, QL->idx_qn, idim, m->norm_eps);
-            q4_rope(Q, Q->iq, inh * idim, idim, n_rot <= idim ? n_rot : idim, pos, 0, m->rope_base);
+            for (int h = 0; h < inh; h++) rmsnorm_w(iq + (size_t)h * idim, QL->idx_qn, idim, m->norm_eps);
+            q4_rope(Q, iq, inh * idim, idim, n_rot <= idim ? n_rot : idim, pos, 0, m->rope_base);
             float isc = 1.0f / sqrtf((float)idim);
             #pragma omp parallel for schedule(static) if(nvis >= 256)
             for (int b = 0; b < nvis; b++) {
                 const float *pk = QL->idx_pool + (size_t)b * idim;
                 float sc = 0.0f;
                 for (int h = 0; h < inh; h++) {
-                    float d = dot_f32v(Q->iq + (size_t)h * idim, pk, idim);
+                    float d = dot_f32v(iq + (size_t)h * idim, pk, idim);
                     if (d > 0.0f) sc += d;
                 }
                 Q->isc[b] = sc * isc;
@@ -5213,7 +5219,7 @@ static int q4_attn(model_t *m, int il, const float *x, int pos) {
             sc[j] = dot_f32v(qh, ck + (size_t)p * kvd + (size_t)kvh * hd, hd) * qk_scale;
         }
         softmax_inplace(sc, np);
-        float *oh = m->attn_out + (size_t)h * hd;
+        float *oh = out + (size_t)h * hd;
         memset(oh, 0, (size_t)hd * sizeof(float));
         for (int j = 0; j < np; j++) {
             int p = nc >= 0 ? Q->cells[j] : j;
@@ -5221,16 +5227,32 @@ static int q4_attn(model_t *m, int il, const float *x, int pos) {
             float w = sc[j];
             for (int i = 0; i < hd; i++) oh[i] += w * pv[i];
         }
-        const float *gate = Q->qfull + (size_t)h * 2 * hd + hd;
+        const float *gate = qfull + (size_t)h * 2 * hd + hd;
         for (int i = 0; i < hd; i++) oh[i] *= sigmoid_f(gate[i]);
     }
+}
+
+// full attention layer (QSA when the indexer is present): x → Q->blk
+static int q4_attn(model_t *m, int il, const float *x, int pos) {
+    q4_t *Q = m->q4;
+    layer_t *L = &m->layers[il];
+    q4layer_t *QL = &Q->L[il];
+    tensor_t *t[3] = { L->wq, L->wk, L->wv };
+    float *o3[3] = { Q->qfull, m->k, m->v };
+    if (matvec_multi(3, t, x, o3) != 0) return -1;
+    if (QL->idx_q && QL->ratio > 1) {
+        tensor_t *ti[2] = { QL->idx_k, QL->idx_q };
+        float *oi[2] = { QL->idx_raw + (size_t)pos * Q->idx_dim, Q->iq };
+        if (matvec_multi(2, ti, x, oi) != 0) return -1;
+    }
+    q4_attn_tok(m, il, Q->qfull, m->k, m->v, Q->iq, pos, m->attn_out);
     return matvec(L->wo, m->attn_out, Q->blk);
 }
 
-// PLE n-gram hash embedding, added to the streams of Q->res before layer il
-static int q4_ple(model_t *m, q4layer_t *QL, int token, int pos) {
+// PLE n-gram hash embedding of one token: the table rows of its hash heads → pemb [n_heads·ple_hd]
+static int q4_ple_emb(model_t *m, int token, int pos, float *pemb) {
     q4_t *Q = m->q4;
-    int E = m->n_embd, hc = Q->hc, hcd = Q->hc_dim, ng = Q->ple_ngram, hd = Q->ple_hd;
+    int ng = Q->ple_ngram, hd = Q->ple_hd;
     // the token and the ones before it; a missing one or an end-of-text cuts the window there
     int64_t ctx[Q4_MAX_NGRAM];
     int cut = 0;
@@ -5248,25 +5270,30 @@ static int q4_ple(model_t *m, q4layer_t *QL, int token, int pos) {
         for (int g = 0; g < Q->ple_per; g++) {
             int h = (n - 2) * Q->ple_per + g;
             uint64_t row = mixed % (uint64_t)Q->ple_voc[h] + (uint64_t)Q->ple_off[h];
-            if (dequantize_row(tab->type, tab->data + row * stride, Q->pemb + (size_t)h * hd, hd) != 0) return -1;
+            if (dequantize_row(tab->type, tab->data + row * stride, pemb + (size_t)h * hd, hd) != 0) return -1;
         }
     }
     if (Q->ple_scale != 1.0f)
-        for (int i = 0; i < Q->ple_nh * hd; i++) Q->pemb[i] *= Q->ple_scale;
-    tensor_t *t[2] = { QL->ple_key, QL->ple_value };
-    float *o[2] = { Q->pkey, Q->pval };
-    if (matvec_multi(2, t, Q->pemb, o) != 0) return -1;
+        for (int i = 0; i < Q->ple_nh * hd; i++) pemb[i] *= Q->ple_scale;
+    return 0;
+}
+
+// the rest of PLE for one token: gate each stream of res by key·query, convolve, add to res.
+// pkey [hc_dim] is normalized in place
+static void q4_ple_apply(model_t *m, q4layer_t *QL, float *pkey, const float *pval, float *res, int pos) {
+    q4_t *Q = m->q4;
+    int E = m->n_embd, hc = Q->hc, hcd = Q->hc_dim, ng = Q->ple_ngram;
     float isq = 1.0f / sqrtf((float)E);
     for (int s = 0; s < hc; s++) {
-        float *ks = Q->pkey + (size_t)s * E, *qs = Q->pn + (size_t)s * E;
+        float *ks = pkey + (size_t)s * E, *qs = Q->pn + (size_t)s * E;
         rmsnorm_w(ks, QL->ple_nk + (size_t)s * E, E, m->norm_eps);
-        memcpy(qs, Q->res + (size_t)s * E, (size_t)E * sizeof(float));
+        memcpy(qs, res + (size_t)s * E, (size_t)E * sizeof(float));
         rmsnorm_w(qs, QL->ple_nq + (size_t)s * E, E, m->norm_eps);
         float sc = dot_f32v(ks, qs, E) * isq;
         float mag = sqrtf(fabsf(sc) > 1e-6f ? fabsf(sc) : 1e-6f);
         float gate = sigmoid_f(sc > 0.0f ? mag : sc < 0.0f ? -mag : 0.0f);
         float *gs = Q->pg + (size_t)s * E, *ns = Q->pn + (size_t)s * E;
-        for (int i = 0; i < E; i++) gs[i] = Q->pval[i] * gate;
+        for (int i = 0; i < E; i++) gs[i] = pval[i] * gate;
         memcpy(ns, gs, (size_t)E * sizeof(float));
         rmsnorm_w(ns, QL->ple_nc + (size_t)s * E, E, m->norm_eps);
     }
@@ -5281,8 +5308,18 @@ static int q4_ple(model_t *m, q4layer_t *QL, int token, int pos) {
             acc += w[k] * Q->ple_st[(size_t)slot * hcd + c];
         }
         if (H > 0) Q->ple_st[(size_t)(pos % H) * hcd + c] = Q->pn[c];
-        Q->res[c] += Q->pg[c] + silu_f(acc);
+        res[c] += Q->pg[c] + silu_f(acc);
     }
+}
+
+// PLE n-gram hash embedding, added to the streams of Q->res before layer il
+static int q4_ple(model_t *m, q4layer_t *QL, int token, int pos) {
+    q4_t *Q = m->q4;
+    if (q4_ple_emb(m, token, pos, Q->pemb) != 0) return -1;
+    tensor_t *t[2] = { QL->ple_key, QL->ple_value };
+    float *o[2] = { Q->pkey, Q->pval };
+    if (matvec_multi(2, t, Q->pemb, o) != 0) return -1;
+    q4_ple_apply(m, QL, Q->pkey, Q->pval, Q->res, pos);
     return 0;
 }
 
@@ -5337,6 +5374,324 @@ static float *q4_forward(model_t *m, int token, int pos) {
     if (q4_hc_mix(m, Q->head_norm, NULL, Q->head_down, NULL, Q->head_up, 0) != 0) return NULL;
     if (matvec(m->output, Q->mix, m->logits) != 0) return NULL;
     return m->logits;
+}
+
+// -------------------------------------------------------------------------
+// Qwen 4 prompt in batches: up to Q4_BATCH tokens go through each layer together, so every weight
+// matrix is read once per batch instead of once per token (and the output head only for the last
+// token). The matrix products are batched; the recurrent parts (DeltaNet convolution and state,
+// attention over the cache, the PLE convolution) still run token by token in order, with the same
+// code as q4_forward. The routed experts are batched per expert: the tokens that picked an expert
+// go through it together; batches larger than the generic FG_BATCH let each expert see more of
+// them (with many experts, a 64-token batch reads nearly every expert for a few tokens each).
+// -------------------------------------------------------------------------
+
+#define Q4_BATCH 256
+
+typedef struct q4batch_s {
+    float *res, *xn, *lo, *gt, *mix, *inj, *blk;
+    float *proj, *bab, *core;
+    float *qf, *kk, *vv, *iq, *att;
+    float *pemb, *pkey, *pval;
+    float *prob, *w, *xe, *ge, *he, *de, *dsum;
+    int *sel, *etok;
+    float *sg, *su, *so;
+    float *logits;
+    int lw, pw, qfw, kvw, iqw, attw, ffs;
+} q4batch_t;
+
+static int q4_batch_alloc(model_t *m) {
+    q4_t *Q = m->q4;
+    if (Q->B) return 0;
+    q4batch_t *B = (q4batch_t *)calloc(1, sizeof(q4batch_t));
+    if (!B) return -1;
+    int E = m->n_embd, hcd = Q->hc_dim, k = m->n_expert_used, ff = m->ff_exp;
+    size_t N = Q4_BATCH;
+    B->lw = Q->lr + Q->hc;
+    B->pw = Q->conv_dim + Q->value_dim;
+    B->iqw = Q->idx_nh * Q->idx_dim;
+    for (int il = 0; il < m->n_layer; il++) {
+        layer_t *L = &m->layers[il];
+        if (!Q->L[il].recr) {
+            if (2 * L->q_dim > B->qfw) B->qfw = 2 * L->q_dim;
+            if (L->kv_dim > B->kvw) B->kvw = L->kv_dim;
+            if (L->q_dim > B->attw) B->attw = L->q_dim;
+        }
+        if (L->ffn_gate && (int)tensor_rows(L->ffn_gate) > B->ffs) B->ffs = (int)tensor_rows(L->ffn_gate);
+    }
+    int ok = 1;
+#define QB_ALLOC(f, n) do { B->f = (float *)malloc((size_t)(n) * N * sizeof(float) + 64); ok = ok && B->f; } while (0)
+    QB_ALLOC(res, hcd); QB_ALLOC(xn, hcd); QB_ALLOC(lo, B->lw); QB_ALLOC(gt, hcd); QB_ALLOC(mix, E);
+    QB_ALLOC(inj, Q->hc); QB_ALLOC(blk, E);
+    QB_ALLOC(proj, B->pw); QB_ALLOC(bab, 2 * Q->n_vh); QB_ALLOC(core, Q->value_dim);
+    QB_ALLOC(qf, B->qfw); QB_ALLOC(kk, B->kvw); QB_ALLOC(vv, B->kvw); QB_ALLOC(iq, B->iqw); QB_ALLOC(att, B->attw);
+    QB_ALLOC(pemb, E); QB_ALLOC(pkey, hcd); QB_ALLOC(pval, E);
+    QB_ALLOC(prob, m->n_expert); QB_ALLOC(w, k); QB_ALLOC(xe, E); QB_ALLOC(ge, 2 * ff); QB_ALLOC(he, ff);
+    QB_ALLOC(de, E); QB_ALLOC(dsum, (size_t)k * E);
+    QB_ALLOC(sg, B->ffs); QB_ALLOC(su, B->ffs); QB_ALLOC(so, E);
+#undef QB_ALLOC
+    B->sel = (int *)malloc((size_t)k * N * sizeof(int));
+    B->etok = (int *)malloc((size_t)k * N * sizeof(int));
+    if (!ok || !B->sel || !B->etok) return -1;   // the parts stay allocated; the caller falls back
+    Q->B = B;
+    return 0;
+}
+
+// matmul for any nb ≤ Q4_BATCH: the batch kernels take up to FG_BATCH inputs per call
+static int q4_mm(tensor_t *t, const float *X, int ldx, float *Y, int ldy, int nb) {
+    for (int b = 0; b < nb; b += FG_BATCH)
+        if (matmul(t, X + (size_t)b * ldx, ldx, Y + (size_t)b * ldy, ldy, nb - b < FG_BATCH ? nb - b : FG_BATCH) != 0)
+            return -1;
+    return 0;
+}
+
+// rows r0 .. r0+n of a matrix as a matrix of its own (one expert of a 3-D expert tensor)
+static tensor_t q4_rows(const tensor_t *t, int64_t r0, int64_t n) {
+    tensor_t v = *t;
+    uint64_t st = row_stride(t->type, t->ne[0]);
+    v.data = t->data + (uint64_t)r0 * st;
+    v.n_dims = 2;
+    v.ne[1] = (uint64_t)n;
+    v.ne[2] = v.ne[3] = 1;
+    v.nbytes = (uint64_t)n * st;
+    v.gpu = NULL;
+    v.rp = NULL;
+    return v;
+}
+
+// q4_hc_mix for nb tokens: B->res → B->mix (and B->inj)
+static int q4b_hc_mix(model_t *m, int nb, const float *gam, tensor_t *dinj, tensor_t *down, tensor_t *inj,
+                      tensor_t *up, int want_inj) {
+    q4_t *Q = m->q4;
+    q4batch_t *B = Q->B;
+    int E = m->n_embd, hc = Q->hc, lr = Q->lr, hcd = Q->hc_dim, lw = B->lw;
+    float ih = 1.0f / (float)hc;
+    #pragma omp parallel for schedule(static)
+    for (int i = 0; i < nb * hc; i++) {
+        int b = i / hc, s = i % hc;
+        float *xn = B->xn + (size_t)b * hcd + (size_t)s * E;
+        memcpy(xn, B->res + (size_t)b * hcd + (size_t)s * E, (size_t)E * sizeof(float));
+        rmsnorm_w(xn, gam + (size_t)s * E, E, m->norm_eps);
+    }
+    if (dinj) {
+        if (q4_mm(dinj, B->xn, hcd, B->lo, lw, nb) != 0) return -1;
+    } else {
+        if (q4_mm(down, B->xn, hcd, B->lo, lw, nb) != 0) return -1;
+        if (want_inj && q4_mm(inj, B->xn, hcd, B->lo + lr, lw, nb) != 0) return -1;
+    }
+    for (int b = 0; b < nb; b++) {
+        float *lo = B->lo + (size_t)b * lw;
+        for (int i = 0; i < lr; i++) lo[i] = silu_f(lo[i] * ih);
+        if (want_inj) for (int s = 0; s < hc; s++) B->inj[(size_t)b * hc + s] = 2.0f * sigmoid_f(lo[lr + s] * ih);
+    }
+    if (q4_mm(up, B->lo, lw, B->gt, hcd, nb) != 0) return -1;
+    #pragma omp parallel for schedule(static)
+    for (int b = 0; b < nb; b++) {
+        const float *xn = B->xn + (size_t)b * hcd, *gt = B->gt + (size_t)b * hcd;
+        float *mix = B->mix + (size_t)b * E;
+        for (int i = 0; i < E; i++) {
+            float acc = 0.0f;
+            for (int s = 0; s < hc; s++) acc += xn[(size_t)s * E + i] * sigmoid_f(gt[(size_t)s * E + i]);
+            mix[i] = acc * ih;
+        }
+    }
+    return 0;
+}
+
+static void q4b_hc_combine(model_t *m, int nb) {
+    q4_t *Q = m->q4;
+    q4batch_t *B = Q->B;
+    int E = m->n_embd, hc = Q->hc;
+    #pragma omp parallel for schedule(static)
+    for (int i = 0; i < nb * hc; i++) {
+        int b = i / hc, s = i % hc;
+        float w = B->inj[i];
+        float *r = B->res + (size_t)b * Q->hc_dim + (size_t)s * E;
+        const float *o = B->blk + (size_t)b * E;
+        for (int j = 0; j < E; j++) r[j] += w * o[j];
+    }
+}
+
+static int q4b_gdn(model_t *m, q4layer_t *QL, int nb, int pos0) {
+    q4_t *Q = m->q4;
+    q4batch_t *B = Q->B;
+    int E = m->n_embd, nv = Q->n_vh, cd = Q->conv_dim, pw = B->pw, vd = Q->value_dim;
+    if (QL->qkvz) {
+        if (q4_mm(QL->qkvz, B->mix, E, B->proj, pw, nb) != 0) return -1;
+    } else {
+        if (q4_mm(QL->qkv, B->mix, E, B->proj, pw, nb) != 0) return -1;
+        if (q4_mm(QL->z, B->mix, E, B->proj + cd, pw, nb) != 0) return -1;
+    }
+    if (QL->ba) {
+        if (q4_mm(QL->ba, B->mix, E, B->bab, 2 * nv, nb) != 0) return -1;
+    } else {
+        if (q4_mm(QL->beta, B->mix, E, B->bab, 2 * nv, nb) != 0) return -1;
+        if (q4_mm(QL->alpha, B->mix, E, B->bab + nv, 2 * nv, nb) != 0) return -1;
+    }
+    for (int b = 0; b < nb; b++) {
+        const float *pr = B->proj + (size_t)b * pw, *ba = B->bab + (size_t)b * 2 * nv;
+        q4_gdn_step(m, QL, pr, pr + cd, ba, ba + nv, pos0 + b, B->core + (size_t)b * vd);
+    }
+    return q4_mm(QL->ssm_out, B->core, vd, B->blk, E, nb);
+}
+
+static int q4b_attn(model_t *m, int il, int nb, int pos0) {
+    q4_t *Q = m->q4;
+    q4batch_t *B = Q->B;
+    layer_t *L = &m->layers[il];
+    q4layer_t *QL = &Q->L[il];
+    int E = m->n_embd;
+    if (q4_mm(L->wq, B->mix, E, B->qf, B->qfw, nb) != 0) return -1;
+    if (q4_mm(L->wk, B->mix, E, B->kk, B->kvw, nb) != 0) return -1;
+    if (q4_mm(L->wv, B->mix, E, B->vv, B->kvw, nb) != 0) return -1;
+    int idx = QL->idx_q && QL->ratio > 1;
+    if (idx) {
+        int idim = Q->idx_dim;
+        if (q4_mm(QL->idx_k, B->mix, E, QL->idx_raw + (size_t)pos0 * idim, idim, nb) != 0) return -1;
+        if (q4_mm(QL->idx_q, B->mix, E, B->iq, B->iqw, nb) != 0) return -1;
+    }
+    for (int b = 0; b < nb; b++)
+        q4_attn_tok(m, il, B->qf + (size_t)b * B->qfw, B->kk + (size_t)b * B->kvw, B->vv + (size_t)b * B->kvw,
+                    B->iq + (size_t)b * B->iqw, pos0 + b, B->att + (size_t)b * B->attw);
+    return q4_mm(L->wo, B->att, B->attw, B->blk, E, nb);
+}
+
+static int q4b_ple(model_t *m, q4layer_t *QL, const int *toks, int nb, int pos0) {
+    q4_t *Q = m->q4;
+    q4batch_t *B = Q->B;
+    int E = m->n_embd, hcd = Q->hc_dim;
+    for (int b = 0; b < nb; b++)
+        if (q4_ple_emb(m, toks[b], pos0 + b, B->pemb + (size_t)b * E) != 0) return -1;
+    if (q4_mm(QL->ple_key, B->pemb, E, B->pkey, hcd, nb) != 0) return -1;
+    if (q4_mm(QL->ple_value, B->pemb, E, B->pval, E, nb) != 0) return -1;
+    for (int b = 0; b < nb; b++)
+        q4_ple_apply(m, QL, B->pkey + (size_t)b * hcd, B->pval + (size_t)b * E, B->res + (size_t)b * hcd, pos0 + b);
+    return 0;
+}
+
+// routed experts + the gated shared expert for nb tokens: B->mix → B->blk
+static int q4b_ffn(model_t *m, layer_t *L, q4layer_t *QL, int nb) {
+    q4_t *Q = m->q4;
+    q4batch_t *B = Q->B;
+    int E = m->n_embd, ne = m->n_expert, k = m->n_expert_used, ff = m->ff_exp;
+    if (q4_mm(L->ffn_gate_inp, B->mix, E, B->prob, ne, nb) != 0) return -1;
+    float wsc = m->moe_wscale != 0.0f ? m->moe_wscale : 1.0f;
+    for (int b = 0; b < nb; b++) {   // the same choice and weights as moe_ffn
+        float *p = B->prob + (size_t)b * ne, *w = B->w + (size_t)b * k;
+        int *sel = B->sel + (size_t)b * k;
+        softmax_inplace(p, ne);
+        float wsum = 0.0f;
+        for (int j = 0; j < k; j++) {
+            int e = argmax_f(p, ne);
+            sel[j] = e;
+            w[j] = p[e];
+            wsum += p[e];
+            p[e] = -1.0f;
+        }
+        if (wsum < 6.103515625e-5f) wsum = 6.103515625e-5f;
+        for (int j = 0; j < k; j++) w[j] = w[j] / wsum * wsc;
+    }
+    // each expert once, with the tokens that picked it
+    tensor_t *tg = L->ffn_gate_exps, *tu = L->ffn_up_exps, *td = L->ffn_down_exps;
+    int64_t per_e = L->exps_gu ? 2 * (int64_t)ff : ff;
+    for (int e = 0; e < ne; e++) {
+        int cnt = 0;
+        for (int i = 0; i < nb * k; i++)
+            if (B->sel[i] == e) {
+                B->etok[cnt] = i;
+                memcpy(B->xe + (size_t)cnt * E, B->mix + (size_t)(i / k) * E, (size_t)E * sizeof(float));
+                cnt++;
+            }
+        if (!cnt) continue;
+        int gw = 2 * ff;   // B->ge rows: [gate | up]
+        if (L->exps_gu) {
+            tensor_t v = q4_rows(tg, (int64_t)e * per_e, 2 * (int64_t)ff);
+            if (q4_mm(&v, B->xe, E, B->ge, gw, cnt) != 0) return -1;
+        } else {
+            tensor_t vg = q4_rows(tg, (int64_t)e * ff, ff), vu = q4_rows(tu, (int64_t)e * ff, ff);
+            if (q4_mm(&vg, B->xe, E, B->ge, gw, cnt) != 0) return -1;
+            if (q4_mm(&vu, B->xe, E, B->ge + ff, gw, cnt) != 0) return -1;
+        }
+        for (int c = 0; c < cnt; c++) {
+            const float *g = B->ge + (size_t)c * gw;
+            float *h = B->he + (size_t)c * ff;
+            for (int i = 0; i < ff; i++) h[i] = silu_f(g[i]) * g[ff + i];
+        }
+        tensor_t vd = q4_rows(td, (int64_t)e * E, E);
+        if (q4_mm(&vd, B->he, ff, B->de, E, cnt) != 0) return -1;
+        for (int c = 0; c < cnt; c++)
+            memcpy(B->dsum + (size_t)B->etok[c] * E, B->de + (size_t)c * E, (size_t)E * sizeof(float));
+    }
+    // shared expert
+    int fs = L->ff_dim;
+    if (q4_mm(L->ffn_gate, B->mix, E, B->sg, B->ffs, nb) != 0) return -1;
+    if (q4_mm(L->ffn_up, B->mix, E, B->su, B->ffs, nb) != 0) return -1;
+    for (int b = 0; b < nb; b++) {
+        float *g = B->sg + (size_t)b * B->ffs;
+        const float *u = B->su + (size_t)b * B->ffs;
+        for (int i = 0; i < fs; i++) g[i] = silu_f(g[i]) * u[i];
+    }
+    if (q4_mm(L->ffn_down, B->sg, B->ffs, B->so, E, nb) != 0) return -1;
+    #pragma omp parallel for schedule(static)
+    for (int b = 0; b < nb; b++) {
+        const float *mix = B->mix + (size_t)b * E, *so = B->so + (size_t)b * E, *w = B->w + (size_t)b * k;
+        float *o = B->blk + (size_t)b * E;
+        for (int i = 0; i < E; i++) {
+            float s = 0.0f;
+            for (int j = 0; j < k; j++) s += w[j] * B->dsum[((size_t)b * k + j) * E + i];
+            o[i] = s;
+        }
+        float sg = sigmoid_f(dot_f32v(QL->shexp_gate, mix, E));
+        for (int i = 0; i < E; i++) o[i] += sg * so[i];
+    }
+    return 0;
+}
+
+// nb ≤ Q4_BATCH prompt tokens at positions pos0.. . want_logits: 0 none, 1 the last token's in
+// m->logits, 2 every token's in Q->B->logits [nb][n_vocab]
+static int q4_forward_chunk(model_t *m, const int *toks, int nb, int pos0, int want_logits) {
+    q4_t *Q = m->q4;
+    int E = m->n_embd, hcd = Q->hc_dim;
+    if (nb <= 0 || nb > Q4_BATCH || q4_batch_alloc(m) != 0) return -1;
+    q4batch_t *B = Q->B;
+    if (pos0 == 0) q4_reset(m);
+    else if (pos0 != Q->rs_pos) {
+        fprintf(stderr, "qwen4: the recurrent state is at position %d, cannot continue at %d\n", Q->rs_pos, pos0);
+        return -1;
+    }
+    if (pos0 + nb > m->n_ctx) return -1;
+    for (int b = 0; b < nb; b++) {
+        if (toks[b] < 0 || toks[b] >= m->n_vocab) return -1;
+        Q->hist[pos0 + b] = toks[b];
+        float *r = B->res + (size_t)b * hcd;
+        if (read_embedding(m->tok_embd, toks[b], r, E, 1.0f) != 0) return -1;
+        for (int s = 1; s < Q->hc; s++) memcpy(r + (size_t)s * E, r, (size_t)E * sizeof(float));
+    }
+    for (int il = 0; il < m->n_layer; il++) {
+        layer_t *L = &m->layers[il];
+        q4layer_t *QL = &Q->L[il];
+        if (il == Q->ple_layer && q4b_ple(m, QL, toks, nb, pos0) != 0) return -1;
+        if (q4b_hc_mix(m, nb, QL->hc_norm[0], QL->hc_dinj[0], QL->hc_down[0], QL->hc_inj[0], QL->hc_up[0], 1) != 0)
+            return -1;
+        if (QL->recr ? q4b_gdn(m, QL, nb, pos0) : q4b_attn(m, il, nb, pos0)) return -1;
+        q4b_hc_combine(m, nb);
+        if (q4b_hc_mix(m, nb, QL->hc_norm[1], QL->hc_dinj[1], QL->hc_down[1], QL->hc_inj[1], QL->hc_up[1], 1) != 0)
+            return -1;
+        if (q4b_ffn(m, L, QL, nb) != 0) return -1;
+        q4b_hc_combine(m, nb);
+    }
+    Q->rs_pos = pos0 + nb;
+    if (want_logits == 2) {
+        if (!B->logits && !(B->logits = (float *)malloc((size_t)Q4_BATCH * m->n_vocab * sizeof(float)))) return -1;
+        if (q4b_hc_mix(m, nb, Q->head_norm, NULL, Q->head_down, NULL, Q->head_up, 0) != 0) return -1;
+        return q4_mm(m->output, B->mix, E, B->logits, m->n_vocab, nb);
+    }
+    if (want_logits) {   // only the last token: its streams through the final mixer, then the head
+        memcpy(Q->res, B->res + (size_t)(nb - 1) * hcd, (size_t)hcd * sizeof(float));
+        if (q4_hc_mix(m, Q->head_norm, NULL, Q->head_down, NULL, Q->head_up, 0) != 0) return -1;
+        if (matvec(m->output, Q->mix, m->logits) != 0) return -1;
+    }
+    return 0;
 }
 
 static float *f32_n(gguf_t *g, const char *name, int n, int *err) {
@@ -6207,11 +6562,19 @@ static int forward_chunk(model_t *m, const int *toks, int nb, int pos0, int want
 
 // feed n prompt tokens starting at position pos0; returns the logits after the last one (or NULL).
 // Gemma 4 per-layer embeddings and the KV debug mode go token by token through forward(), and so
-// does everything when FASTGGUF_BATCH=0 (same results, slower — a safety switch).
+// does everything when FASTGGUF_BATCH=0 (same results, slower — a safety switch). Qwen 4 has its
+// own batched path (q4_forward_chunk).
 static float *forward_batch(model_t *m, const int *tokens, int n, int pos0) {
     if (n <= 0) return NULL;
     const char *be = getenv("FASTGGUF_BATCH");
     int off = be && (strcmp(be, "0") == 0 || strcmp(be, "off") == 0);
+    if (m->q4 && n > 1 && !off && q4_batch_alloc(m) == 0) {
+        for (int c = 0; c < n; c += Q4_BATCH) {
+            int nb = n - c < Q4_BATCH ? n - c : Q4_BATCH;
+            if (q4_forward_chunk(m, tokens + c, nb, pos0 + c, c + nb == n) != 0) return NULL;
+        }
+        return m->logits;
+    }
     if (n == 1 || off || m->n_ple > 0 || m->kvq == 2 || m->q4 || batch_alloc(m) != 0) {
         float *lg = NULL;
         for (int i = 0; i < n; i++)

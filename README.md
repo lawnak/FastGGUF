@@ -159,11 +159,13 @@ Qwen2 MoE (shared experts), GPT-OSS, vision/multimodal projectors, embedding mod
 **Qwen 4 notes.** The math follows llama.cpp's `qwen4exp` implementation; on small random-weight
 test models (`tools/synth_qwen4.py`) fastgguf's logits match llama.cpp's to about 1e-5. It has
 not been tried on the real Qwen 4 weights yet. Images and the MTP (multi-token prediction) head
-are ignored. Most layers keep a recurrent state instead of a KV cache, which has three
-consequences: prompts are read one token at a time (no batched prompt kernels yet), speculative
-decoding is off, and the server can reuse its cache only when a new request continues exactly
-where the previous one ended (otherwise the prompt is read again from the start). The model runs
-on the CPU only (no GPU offload).
+are ignored. Prompts are read in batches of up to 256 tokens; on a test model with the same
+per-token work as Qwen 4 35B-A3B (random weights, 48 layers, 64 instead of 256 experts so it fits
+in 15 GB) and 4 CPU cores, fastgguf read a 512-token prompt at 50–53 tok/s and llama.cpp at
+48–49 tok/s, and both generated at about 7–9 tok/s. Most layers keep a recurrent state instead of a
+KV cache, so speculative decoding is off, and the server can reuse its cache only when a new request
+continues exactly where the previous one ended (otherwise the prompt is read again from the start).
+The model runs on the CPU only (no GPU offload).
 
 ### Weight (quantization) types
 
