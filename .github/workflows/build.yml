@@ -53,6 +53,7 @@ jobs:
             echo "$r" | grep -a '^qwen4exp>\|tok/s'
             [ "$(echo "$r" | grep -ac 'gen: 16 tok')" = 2 ]
           done
+      - uses: actions/upload-artifact@v4
         with:
           name: fastgguf-linux-x86_64
           path: |
