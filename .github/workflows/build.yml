@@ -44,6 +44,15 @@ jobs:
               [ -n "$a" ] && [ "$a" = "$b" ]
             done
           done
+      - name: Qwen 4 smoke test (tiny synthetic model, merged and split tensors)
+        run: |
+          python tools/synth_qwen4.py q4.gguf --quant q8_0
+          python tools/synth_qwen4.py q4s.gguf --quant q4_0 --split
+          for f in q4.gguf q4s.gguf; do
+            r=$(printf 'hello there\nand again\n' | ./fastgguf chat $f 512 --temp 0 --max-tokens 16 2>&1)
+            echo "$r" | grep -a '^qwen4exp>\|tok/s'
+            [ "$(echo "$r" | grep -ac 'gen: 16 tok')" = 2 ]
+          done
       - uses: actions/upload-artifact@v4
         with:
           name: fastgguf-linux-x86_64
