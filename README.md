@@ -150,10 +150,20 @@ fastgguf reads the architecture name stored inside the GGUF file
 | `qwen3moe` | Qwen3 MoE (30B-A3B, 235B-A22B) | Experts streamed from disk. |
 | `gemma3` | Gemma 3 (1B – 27B) text | Sliding-window attention, RoPE scaling. |
 | `gemma4` | Gemma 4 | Per-layer embeddings, shared KV layers. |
+| `qwen4exp` | Qwen 4 (35B-A3B), text only | Gated DeltaNet + QSA sparse attention, hyper-connections, n-gram embeddings, MoE with shared expert. CPU only, see below. |
 
 Anything else prints a warning and is tried with the Llama code path — it may work for
 close relatives, but usually will not. Supported chat templates: Llama 3, ChatML (Qwen), Mistral/Llama 2 `[INST]`, Gemma, Gemma 4 — models trained on another template (for example the DeepSeek-R1 distills) run, but answer worse. **Not supported:** Phi, Gemma 1/2, DeepSeek V2/V3,
 Qwen2 MoE (shared experts), GPT-OSS, vision/multimodal projectors, embedding models.
+
+**Qwen 4 notes.** The math follows llama.cpp's `qwen4exp` implementation; on small random-weight
+test models (`tools/synth_qwen4.py`) fastgguf's logits match llama.cpp's to about 1e-5. It has
+not been tried on the real Qwen 4 weights yet. Images and the MTP (multi-token prediction) head
+are ignored. Most layers keep a recurrent state instead of a KV cache, which has three
+consequences: prompts are read one token at a time (no batched prompt kernels yet), speculative
+decoding is off, and the server can reuse its cache only when a new request continues exactly
+where the previous one ended (otherwise the prompt is read again from the start). The model runs
+on the CPU only (no GPU offload).
 
 ### Weight (quantization) types
 
@@ -513,6 +523,7 @@ dispatch.c              start-up CPU check for the portable builds
 chat.bat, server.bat    Windows drag-and-drop launchers
 run.sh                  Linux/macOS launcher
 tools/synth_gguf.py     synthetic GGUF models for benchmarks and tests
+tools/synth_qwen4.py    tiny random Qwen 4 model for tests
 tools/bench.py          speed benchmark
 tools/spec_bench.py     speculative decoding benchmark (real models)
 docs/images/            pictures used in this README
