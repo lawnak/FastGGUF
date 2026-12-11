@@ -13,8 +13,9 @@
 //   fastgguf serve   model.gguf [model2.gguf ...] [port] [ctx]
 //   fastgguf inspect model.gguf
 //   fastgguf dump    model.gguf
+//   fastgguf tokenize model.gguf [text]
 //   fastgguf gpu
-//   fastgguf selftest
+//   fastgguf selftest [model.gguf ...]
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -34,6 +35,13 @@ static int omp_get_max_threads(void) { return 1; }
 #include <immintrin.h>
 #endif
 
+// AVX without AVX2 (AMD Jaguar in the PS4 / Xbox One, Intel Ivy Bridge): the integer kernels use
+// 128-bit SSSE3/SSE4.1 instructions and the float math 256-bit AVX. There is no FMA, so mul + add
+#if !defined(__AVX2__) && defined(__AVX__) && defined(__F16C__) && defined(__SSSE3__) && defined(__SSE4_1__)
+#define FG_AVX1 1
+#include <immintrin.h>
+#endif
+
 // which instruction set this build's kernels use (shown at start-up)
 #if defined(__AVX512VNNI__) && defined(__AVX512VL__)
 #define FG_CPU_BUILD "AVX-512 VNNI"
@@ -41,6 +49,8 @@ static int omp_get_max_threads(void) { return 1; }
 #define FG_CPU_BUILD "AVX2 + AVX-VNNI"
 #elif defined(__AVX2__)
 #define FG_CPU_BUILD "AVX2"
+#elif defined(FG_AVX1)
+#define FG_CPU_BUILD "AVX (no AVX2)"
 #else
 #define FG_CPU_BUILD "generic (no AVX2)"
 #endif
@@ -80,6 +90,8 @@ static int omp_get_max_threads(void) { return 1; }
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <shellapi.h>
+#include <io.h>
+#include <fcntl.h>
 #else
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -339,7 +351,9 @@ static double read_scalar(rdr_t *r, uint32_t vt) {
     }
 }
 
-static int gguf_open(gguf_t *g, const char *path) {
+// meta_only: read the metadata and skip the tensor table (enough for the tokenizer,
+// and it also works for files with tensor types this engine cannot run, such as I2_S)
+static int gguf_open_ex(gguf_t *g, const char *path, int meta_only) {
     memset(g, 0, sizeof(*g));
     g->alignment = 32;
     if (mmap_open(&g->map, path) != 0) {
@@ -398,6 +412,7 @@ static int gguf_open(gguf_t *g, const char *path) {
     for (size_t i = 0; i < g->n_kvs; i++)
         if (strcmp(g->kvs[i].key, "general.alignment") == 0 && g->kvs[i].kind == KV_NUM && g->kvs[i].num > 0)
             g->alignment = (uint64_t)g->kvs[i].num;
+    if (meta_only) return 0;
 
     g->tensors = (tensor_t *)calloc(n_tensors, sizeof(tensor_t));
     g->n_tensors = n_tensors;
@@ -438,6 +453,8 @@ static int gguf_open(gguf_t *g, const char *path) {
     free(offsets);
     return 0;
 }
+
+static int gguf_open(gguf_t *g, const char *path) { return gguf_open_ex(g, path, 0); }
 
 static kv_t *kv_find(gguf_t *g, const char *key) {
     for (size_t i = 0; i < g->n_kvs; i++)
@@ -829,6 +846,48 @@ static inline __m256i mul_sum_i8(__m256i a, __m256i b) {
 }
 #endif
 
+#if defined(FG_AVX1)
+// 128-bit helpers for the AVX-without-AVX2 kernels
+static inline float hsum128_f(__m128 v) {
+    __m128 sh = _mm_movehdup_ps(v);
+    __m128 s = _mm_add_ps(v, sh);
+    sh = _mm_movehl_ps(sh, s);
+    return _mm_cvtss_f32(_mm_add_ss(s, sh));
+}
+static inline float hsum256_f(__m256 v) {
+    return hsum128_f(_mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1)));
+}
+// four bytes from memory broadcast to all four 32-bit lanes
+static inline __m128i bcast4(const void *p) {
+    int32_t v;
+    memcpy(&v, p, 4);
+    return _mm_set1_epi32(v);
+}
+// int8 dot product of a and b in 4 int32 lanes, |a| via the sign trick so maddubs can be used
+static inline __m128i mul_sum_i8_128(__m128i a, __m128i b) {
+    return _mm_madd_epi16(_mm_maddubs_epi16(_mm_sign_epi8(a, a), _mm_sign_epi8(b, a)), _mm_set1_epi16(1));
+}
+static inline int hsum_i32_128(__m128i v) {
+    v = _mm_hadd_epi32(v, v);
+    return _mm_cvtsi128_si32(_mm_hadd_epi32(v, v));
+}
+// low 16 bits of x → 16 bytes: 0xFF where the bit is set, 0x00 otherwise (byte j = bit j)
+static inline __m128i bytes_from_bits_16(uint32_t x) {
+    const __m128i shuf = _mm_set_epi64x(0x0101010101010101LL, 0x0000000000000000LL);
+    __m128i bytes = _mm_shuffle_epi8(_mm_set1_epi32((int)x), shuf);
+    bytes = _mm_or_si128(bytes, _mm_set1_epi64x(0x7fbfdfeff7fbfdfeLL));
+    return _mm_cmpeq_epi8(bytes, _mm_set1_epi64x(-1));
+}
+// Σ(q·y) of one 32-value block whose 32 unsigned values (≤ 31) are lo (elements 0..15) and hi (16..31)
+static inline int dot32_u8s8(__m128i lo, __m128i hi, const int8_t *y) {
+    __m128i s16 = _mm_add_epi16(_mm_maddubs_epi16(lo, _mm_loadu_si128((const __m128i *)y)),
+                                _mm_maddubs_epi16(hi, _mm_loadu_si128((const __m128i *)(y + 16))));
+    return hsum_i32_128(_mm_madd_epi16(s16, _mm_set1_epi16(1)));   // |pair| ≤ 2·2·31·127 fits int16
+}
+// The row kernels below sum each block in integers and then do the float math in the same order as
+// the plain-C kernels, so their results are bit-identical to those (cheap: once per 32/256 values)
+#endif
+
 // dot(Q4_0 row, Q8-quantized x)
 static float dot_q4_0_q8(const uint8_t *row, const q8_blk_t *xq, int nb) {
 #if defined(__AVX2__)
@@ -842,6 +901,21 @@ static float dot_q4_0_q8(const uint8_t *row, const q8_blk_t *xq, int nb) {
         acc = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(s32), acc);
     }
     return hsum_ps(acc);
+#elif defined(FG_AVX1)
+    // nibbles are unsigned 0..15: q·y via maddubs, then the -8 offset as 8·Σy (s16 holds Σy)
+    const __m128i m4 = _mm_set1_epi8(0x0F), one16 = _mm_set1_epi16(1);
+    float sum = 0.0f;
+    for (int b = 0; b < nb; b++) {
+        const uint8_t *p = row + b * 18;
+        float d = FP16(rd_u16(p)) * xq[b].d;
+        __m128i t = _mm_loadu_si128((const __m128i *)(p + 2));
+        __m128i lo = _mm_and_si128(t, m4), hi = _mm_and_si128(_mm_srli_epi16(t, 4), m4);
+        __m128i s16 = _mm_add_epi16(_mm_maddubs_epi16(lo, _mm_loadu_si128((const __m128i *)xq[b].qs)),
+                                    _mm_maddubs_epi16(hi, _mm_loadu_si128((const __m128i *)(xq[b].qs + 16))));
+        int si = hsum_i32_128(_mm_madd_epi16(s16, one16)) - 8 * (xq[b].s16[0] + xq[b].s16[1]);
+        sum += d * (float)si;
+    }
+    return sum;
 #else
     float sum = 0.0f;
     for (int b = 0; b < nb; b++) {
@@ -900,6 +974,17 @@ static float dot_q8_0_q8(const uint8_t *row, const q8_blk_t *xq, int nb) {
         acc = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(s32), acc);
     }
     return hsum_ps(acc);
+#elif defined(FG_AVX1)
+    float sum = 0.0f;
+    for (int b = 0; b < nb; b++) {
+        const uint8_t *p = row + b * 34;
+        float d = FP16(rd_u16(p)) * xq[b].d;
+        __m128i s32 = _mm_add_epi32(
+            mul_sum_i8_128(_mm_loadu_si128((const __m128i *)(p + 2)), _mm_loadu_si128((const __m128i *)xq[b].qs)),
+            mul_sum_i8_128(_mm_loadu_si128((const __m128i *)(p + 18)), _mm_loadu_si128((const __m128i *)(xq[b].qs + 16))));
+        sum += d * (float)hsum_i32_128(s32);
+    }
+    return sum;
 #else
     float sum = 0.0f;
     for (int b = 0; b < nb; b++) {
@@ -956,6 +1041,20 @@ static float dot_q5_0_q8(const uint8_t *row, const q8_blk_t *xq, int nb) {
         acc = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(mul_sum_i8(bx, by)), acc);
     }
     return hsum_ps(acc);
+#elif defined(FG_AVX1)
+    // q5 unsigned (0..31) through maddubs, then the -16 offset as 16·Σy
+    const __m128i m4 = _mm_set1_epi8(0x0F), x10 = _mm_set1_epi8(0x10);
+    float sum = 0.0f;
+    for (int b = 0; b < nb; b++) {
+        const uint8_t *p = row + b * 22;
+        uint32_t qh = rd_u32(p + 2);
+        __m128i t = _mm_loadu_si128((const __m128i *)(p + 6));
+        __m128i lo = _mm_or_si128(_mm_and_si128(t, m4), _mm_and_si128(bytes_from_bits_16(qh), x10));
+        __m128i hi = _mm_or_si128(_mm_and_si128(_mm_srli_epi16(t, 4), m4), _mm_and_si128(bytes_from_bits_16(qh >> 16), x10));
+        int si = dot32_u8s8(lo, hi, xq[b].qs) - 16 * (xq[b].s16[0] + xq[b].s16[1]);
+        sum += FP16(rd_u16(p)) * xq[b].d * (float)si;
+    }
+    return sum;
 #else
     float sum = 0.0f;
     for (int b = 0; b < nb; b++) {
@@ -986,6 +1085,20 @@ static float dot_q5_1_q8(const uint8_t *row, const q8_blk_t *xq, int nb) {
         macc += FP16(rd_u16(p + 2)) * xd * (float)(xq[b].s16[0] + xq[b].s16[1]);
     }
     return hsum_ps(acc) + macc;
+#elif defined(FG_AVX1)
+    const __m128i m4 = _mm_set1_epi8(0x0F), x10 = _mm_set1_epi8(0x10);
+    float sum = 0.0f;
+    for (int b = 0; b < nb; b++) {
+        const uint8_t *p = row + b * 24;
+        uint32_t qh = rd_u32(p + 4);
+        __m128i t = _mm_loadu_si128((const __m128i *)(p + 8));
+        __m128i lo = _mm_or_si128(_mm_and_si128(t, m4), _mm_and_si128(bytes_from_bits_16(qh), x10));
+        __m128i hi = _mm_or_si128(_mm_and_si128(_mm_srli_epi16(t, 4), m4), _mm_and_si128(bytes_from_bits_16(qh >> 16), x10));
+        int si = dot32_u8s8(lo, hi, xq[b].qs);
+        sum += FP16(rd_u16(p)) * xq[b].d * (float)si +
+               FP16(rd_u16(p + 2)) * xq[b].d * (float)(xq[b].s16[0] + xq[b].s16[1]);
+    }
+    return sum;
 #else
     float sum = 0.0f;
     for (int b = 0; b < nb; b++) {
@@ -1015,6 +1128,17 @@ static float dot_q4_1_q8(const uint8_t *row, const q8_blk_t *xq, int nb) {
         macc += FP16(rd_u16(p + 2)) * xd * (float)(xq[b].s16[0] + xq[b].s16[1]);
     }
     return hsum_ps(acc) + macc;
+#elif defined(FG_AVX1)
+    const __m128i m4 = _mm_set1_epi8(0x0F);
+    float sum = 0.0f;
+    for (int b = 0; b < nb; b++) {
+        const uint8_t *p = row + b * 20;
+        __m128i t = _mm_loadu_si128((const __m128i *)(p + 4));
+        int si = dot32_u8s8(_mm_and_si128(t, m4), _mm_and_si128(_mm_srli_epi16(t, 4), m4), xq[b].qs);
+        sum += FP16(rd_u16(p)) * xq[b].d * (float)si +
+               FP16(rd_u16(p + 2)) * xq[b].d * (float)(xq[b].s16[0] + xq[b].s16[1]);
+    }
+    return sum;
 #else
     float sum = 0.0f;
     for (int b = 0; b < nb; b++) {
@@ -1151,6 +1275,34 @@ static float dot_q4_K_q8k(const uint8_t *row, const q8k_blk_t *y, int nb) {
                             _mm_cvtepi32_ps(k4_min_vec(_mm256_extracti128_si256(ms, 1), &y[b])), macc);
     }
     return hsum_ps(acc) - hsum128_ps(macc);
+#elif defined(FG_AVX1)
+    const __m128i m4 = _mm_set1_epi8(0x0F);
+    float sum = 0.0f;
+    for (int b = 0; b < nb; b++) {
+        const uint8_t *p = row + b * 144, *qs = p + 16;
+        const int8_t *q8 = y[b].qs;
+        uint8_t sm[16];
+        unpack_scales_k4(p + 4, sm);
+        __m128i sumi = _mm_setzero_si128();
+        for (int j = 0; j < 4; j++) {
+            const __m128i sl = _mm_set1_epi16(sm[2 * j]), sh = _mm_set1_epi16(sm[2 * j + 1]);
+            for (int h = 0; h < 2; h++) {     // two 16-byte halves of the 32 bytes of pair j
+                __m128i q4 = _mm_loadu_si128((const __m128i *)(qs + 32 * j + 16 * h));
+                __m128i lo = _mm_and_si128(q4, m4), hi = _mm_and_si128(_mm_srli_epi16(q4, 4), m4);
+                __m128i pl = _mm_maddubs_epi16(lo, _mm_loadu_si128((const __m128i *)(q8 + 64 * j + 16 * h)));
+                __m128i ph = _mm_maddubs_epi16(hi, _mm_loadu_si128((const __m128i *)(q8 + 64 * j + 32 + 16 * h)));
+                sumi = _mm_add_epi32(sumi, _mm_add_epi32(_mm_madd_epi16(pl, sl), _mm_madd_epi16(ph, sh)));
+            }
+        }
+        // min term: Σ_s m_s·Σy_s, the per-16 sums added in pairs with one hadd
+        __m128i q8s = _mm_hadd_epi16(_mm_loadu_si128((const __m128i *)y[b].bsums),
+                                     _mm_loadu_si128((const __m128i *)(y[b].bsums + 8)));
+        __m128i mi = _mm_madd_epi16(_mm_cvtepu8_epi16(_mm_loadl_epi64((const __m128i *)(sm + 8))), q8s);
+        float yd = y[b].d;
+        sum += FP16(rd_u16(p)) * yd * (float)hsum_i32_128(sumi);
+        sum -= FP16(rd_u16(p + 2)) * yd * (float)hsum_i32_128(mi);
+    }
+    return sum;
 #else
     float sum = 0.0f;
     for (int b = 0; b < nb; b++) {
@@ -1208,6 +1360,31 @@ static float dot_q5_K_q8k(const uint8_t *row, const q8k_blk_t *y, int nb) {
         acc = _mm256_fmadd_ps(_mm256_set1_ps(FP16(rd_u16(p)) * yd), _mm256_cvtepi32_ps(sumi), acc);
         __m128i mins16 = _mm_cvtepu8_epi16(_mm_loadl_epi64((const __m128i *)(sm + 8)));
         macc = _mm_fmadd_ps(_mm_set1_ps(FP16(rd_u16(p + 2)) * yd), _mm_cvtepi32_ps(k4_min_vec(mins16, &y[b])), macc);
+#elif defined(FG_AVX1)
+        // like Q4_K plus the 5th bit: sub-block 2j takes bit 2j of qh[l], 2j+1 bit 2j+1 (shift by 2 per j)
+        {
+            const __m128i m4 = _mm_set1_epi8(0x0F), one8 = _mm_set1_epi8(1);
+            __m128i hb[2] = { _mm_loadu_si128((const __m128i *)qh), _mm_loadu_si128((const __m128i *)(qh + 16)) };
+            __m128i sumi = _mm_setzero_si128();
+            for (int j = 0; j < 4; j++) {
+                const __m128i sl = _mm_set1_epi16(sm[2 * j]), sh = _mm_set1_epi16(sm[2 * j + 1]);
+                for (int h = 0; h < 2; h++) {
+                    __m128i q = _mm_loadu_si128((const __m128i *)(ql + 32 * j + 16 * h));
+                    __m128i lo = _mm_or_si128(_mm_and_si128(q, m4), _mm_slli_epi16(_mm_and_si128(hb[h], one8), 4));
+                    __m128i hi = _mm_or_si128(_mm_and_si128(_mm_srli_epi16(q, 4), m4),
+                                              _mm_slli_epi16(_mm_and_si128(_mm_srli_epi16(hb[h], 1), one8), 4));
+                    hb[h] = _mm_srli_epi16(hb[h], 2);
+                    __m128i pl = _mm_maddubs_epi16(lo, _mm_loadu_si128((const __m128i *)(q8 + 64 * j + 16 * h)));
+                    __m128i ph = _mm_maddubs_epi16(hi, _mm_loadu_si128((const __m128i *)(q8 + 64 * j + 32 + 16 * h)));
+                    sumi = _mm_add_epi32(sumi, _mm_add_epi32(_mm_madd_epi16(pl, sl), _mm_madd_epi16(ph, sh)));
+                }
+            }
+            __m128i q8s = _mm_hadd_epi16(_mm_loadu_si128((const __m128i *)y[b].bsums),
+                                         _mm_loadu_si128((const __m128i *)(y[b].bsums + 8)));
+            __m128i mi = _mm_madd_epi16(_mm_cvtepu8_epi16(_mm_loadl_epi64((const __m128i *)(sm + 8))), q8s);
+            sum += FP16(rd_u16(p)) * yd * (float)hsum_i32_128(sumi);
+            sum -= FP16(rd_u16(p + 2)) * yd * (float)hsum_i32_128(mi);
+        }
 #else
         int sumi = 0;
         for (int j = 0; j < 4; j++) {
@@ -1262,6 +1439,43 @@ static float dot_q6_K_q8k(const uint8_t *row, const q8k_blk_t *y, int nb) {
         cacc = _mm_fmadd_ps(_mm_set1_ps(dd * 32.0f), _mm_cvtepi32_ps(q6_corr_vec(sc16, &y[b])), cacc);
     }
     return hsum_ps(acc) - hsum128_ps(cacc);
+#elif defined(FG_AVX1)
+    // the scalar loop below, 16 values at a time: k = 0/1 low nibble of ql[l] / ql[l+32],
+    // k = 2/3 high nibble, plus qh bits 2k..2k+1 as bits 4..5; q ≤ 63, so maddubs cannot saturate
+    const __m128i m4 = _mm_set1_epi8(0x0F), m3 = _mm_set1_epi8(3);
+    float sum = 0.0f;
+    for (int b = 0; b < nb; b++) {
+        const uint8_t *p = row + b * 210;
+        const int8_t *sc = (const int8_t *)(p + 192);
+        float dd = FP16(rd_u16(p + 208)) * y[b].d;
+        __m128i sumi = _mm_setzero_si128();
+        for (int half = 0; half < 2; half++) {
+            const uint8_t *ql = p + half * 64, *qh = p + 128 + half * 32;
+            const int8_t *s = sc + half * 8, *q8 = y[b].qs + half * 128;
+            for (int part = 0; part < 2; part++) {
+                __m128i a0 = _mm_loadu_si128((const __m128i *)(ql + 16 * part));
+                __m128i a1 = _mm_loadu_si128((const __m128i *)(ql + 32 + 16 * part));
+                __m128i hh = _mm_loadu_si128((const __m128i *)(qh + 16 * part));
+                __m128i q[4];
+                q[0] = _mm_or_si128(_mm_and_si128(a0, m4), _mm_slli_epi16(_mm_and_si128(hh, m3), 4));
+                q[1] = _mm_or_si128(_mm_and_si128(a1, m4), _mm_slli_epi16(_mm_and_si128(_mm_srli_epi16(hh, 2), m3), 4));
+                q[2] = _mm_or_si128(_mm_and_si128(_mm_srli_epi16(a0, 4), m4), _mm_slli_epi16(_mm_and_si128(_mm_srli_epi16(hh, 4), m3), 4));
+                q[3] = _mm_or_si128(_mm_and_si128(_mm_srli_epi16(a1, 4), m4), _mm_slli_epi16(_mm_and_si128(_mm_srli_epi16(hh, 6), m3), 4));
+                for (int k = 0; k < 4; k++) {
+                    __m128i dt = _mm_maddubs_epi16(q[k], _mm_loadu_si128((const __m128i *)(q8 + 32 * k + 16 * part)));
+                    sumi = _mm_add_epi32(sumi, _mm_madd_epi16(dt, _mm_set1_epi16(s[2 * k + part])));
+                }
+            }
+        }
+        // the -32 offset: Σ_g sc_g·Σy_g
+        __m128i corr = _mm_add_epi32(
+            _mm_madd_epi16(_mm_cvtepi8_epi16(_mm_loadl_epi64((const __m128i *)sc)),
+                           _mm_loadu_si128((const __m128i *)y[b].bsums)),
+            _mm_madd_epi16(_mm_cvtepi8_epi16(_mm_loadl_epi64((const __m128i *)(sc + 8))),
+                           _mm_loadu_si128((const __m128i *)(y[b].bsums + 8))));
+        sum += dd * (float)(hsum_i32_128(sumi) - 32 * hsum_i32_128(corr));
+    }
+    return sum;
 #else
     float sum = 0.0f;
     for (int b = 0; b < nb; b++) {
@@ -1630,6 +1844,20 @@ static float dot_f32v(const float *a, const float *b, int n) {
     float s = hsum_ps(_mm256_add_ps(s0, s1));
     for (; i < n; i++) s += a[i] * b[i];
     return s;
+#elif defined(FG_AVX1)
+    __m256 s0 = _mm256_setzero_ps(), s1 = _mm256_setzero_ps();
+    int i = 0;
+    for (; i + 16 <= n; i += 16) {
+        s0 = _mm256_add_ps(s0, _mm256_mul_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i)));
+        s1 = _mm256_add_ps(s1, _mm256_mul_ps(_mm256_loadu_ps(a + i + 8), _mm256_loadu_ps(b + i + 8)));
+    }
+    if (i + 8 <= n) {
+        s0 = _mm256_add_ps(s0, _mm256_mul_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i)));
+        i += 8;
+    }
+    float s = hsum256_f(_mm256_add_ps(s0, s1));
+    for (; i < n; i++) s += a[i] * b[i];
+    return s;
 #else
     float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
     int i = 0;
@@ -1651,6 +1879,16 @@ static float dot_f16_row(const uint8_t *row, const float *x, int n) {
         acc = _mm256_fmadd_ps(w, _mm256_loadu_ps(x + i), acc);
     }
     float s = hsum_ps(acc);
+    for (; i < n; i++) s += FP16(rd_u16(row + i * 2)) * x[i];
+    return s;
+#elif defined(FG_AVX1)
+    __m256 acc = _mm256_setzero_ps();
+    int i = 0;
+    for (; i + 8 <= n; i += 8) {
+        __m256 w = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(row + i * 2)));
+        acc = _mm256_add_ps(acc, _mm256_mul_ps(w, _mm256_loadu_ps(x + i)));
+    }
+    float s = hsum256_f(acc);
     for (; i < n; i++) s += FP16(rd_u16(row + i * 2)) * x[i];
     return s;
 #else
@@ -2137,8 +2375,12 @@ static q8k_blk_t *g_xq8k;      // the same x as 256-element blocks, for K-quants
 // prompt batches: up to FG_BATCH tokens go through each layer together, so every weight row is
 // read from memory once per batch instead of once per token
 #define FG_BATCH 64
+// up to FG_FEW tokens (speculative decoding) take the single-token kernels instead of the GEMM:
+// unpacking the rows for the GEMM costs more than it saves for so few tokens
+#define FG_FEW 8
 static q8_blk_t *g_bxq8;       // [FG_BATCH][max_cols/32 + 1]
 static q8k_blk_t *g_bxq8k;     // [FG_BATCH][max_cols/256 + 1]
+static int32_t *g_fewbsp;      // [FG_FEW][(max_cols/256 + 1) * 4] min-term sums for repacked Q4_K
 static int g_max_cols;
 
 static void matvec_init_scratch(int max_cols) {
@@ -2151,6 +2393,7 @@ static void matvec_init_scratch(int max_cols) {
         free(g_xq8k);
         free(g_bxq8);
         free(g_bxq8k);
+        free(g_fewbsp);
     }
     g_max_cols = max_cols;
     g_scratch = (float **)malloc(nt * sizeof(float *));
@@ -2159,6 +2402,7 @@ static void matvec_init_scratch(int max_cols) {
     g_xq8k = (q8k_blk_t *)malloc(((size_t)max_cols / 256 + 1) * sizeof(q8k_blk_t));
     g_bxq8 = (q8_blk_t *)malloc((size_t)FG_BATCH * ((size_t)max_cols / 32 + 1) * sizeof(q8_blk_t));
     g_bxq8k = (q8k_blk_t *)malloc((size_t)FG_BATCH * ((size_t)max_cols / 256 + 1) * sizeof(q8k_blk_t));
+    g_fewbsp = (int32_t *)malloc((size_t)FG_FEW * ((size_t)max_cols / 256 + 1) * 4 * sizeof(int32_t));
 }
 
 // how x must be prepared for this weight type: ACT_Q8K (256-element blocks, K-quants),
@@ -2356,6 +2600,50 @@ static void dot_q4Kx8(const q4kx8_t *B, const q8k_blk_t *y, const int32_t *bsp, 
         macc = _mm256_fmadd_ps(_mm256_mul_ps(dm, yd), _mm256_cvtepi32_ps(mi), macc);
     }
     _mm256_storeu_ps(out, _mm256_sub_ps(acc, macc));
+#elif defined(FG_AVX1)
+    // 128 bits = 4 rows, so rows 0-3 and 4-7 run side by side. The maddubs results are summed in
+    // 16 bits over the 8 steps of a sub-block (|sum| ≤ 8·2·15·127 = 30480) and widened once, by a
+    // madd with the row's scale in both words of its pair
+    const __m128i m4 = _mm_set1_epi8(0x0F), z = _mm_setzero_si128();
+    __m256 acc = _mm256_setzero_ps();
+    for (int b = 0; b < nb; b++, B++) {
+        for (int c = 0; c < (int)sizeof(q4kx8_t); c += 64) __builtin_prefetch((const uint8_t *)B + PF_DIST + c, 0, 3);
+        const int8_t *q8 = y[b].qs;
+        __m128i s0 = z, s1 = z;                       // int32 sums, rows 0-3 / 4-7
+        for (int j = 0; j < 4; j++) {
+            __m128i l0 = z, l1 = z, h0 = z, h1 = z;   // int16: sub-block 2j (low) / 2j+1 (high)
+            for (int s = 0; s < 8; s++) {
+                const __m128i *v = (const __m128i *)B->qs[j][s];
+                __m128i v0 = _mm_loadu_si128(v), v1 = _mm_loadu_si128(v + 1);
+                __m128i a0 = bcast4(q8 + 64 * j + 4 * s), a1 = bcast4(q8 + 64 * j + 32 + 4 * s);
+                l0 = _mm_add_epi16(l0, _mm_maddubs_epi16(_mm_and_si128(v0, m4), a0));
+                l1 = _mm_add_epi16(l1, _mm_maddubs_epi16(_mm_and_si128(v1, m4), a0));
+                h0 = _mm_add_epi16(h0, _mm_maddubs_epi16(_mm_and_si128(_mm_srli_epi16(v0, 4), m4), a1));
+                h1 = _mm_add_epi16(h1, _mm_maddubs_epi16(_mm_and_si128(_mm_srli_epi16(v1, 4), m4), a1));
+            }
+            __m128i scl = _mm_cvtepu8_epi16(_mm_loadl_epi64((const __m128i *)B->sc[2 * j]));
+            __m128i sch = _mm_cvtepu8_epi16(_mm_loadl_epi64((const __m128i *)B->sc[2 * j + 1]));
+            s0 = _mm_add_epi32(s0, _mm_add_epi32(_mm_madd_epi16(l0, _mm_unpacklo_epi16(scl, scl)),
+                                                 _mm_madd_epi16(h0, _mm_unpacklo_epi16(sch, sch))));
+            s1 = _mm_add_epi32(s1, _mm_add_epi32(_mm_madd_epi16(l1, _mm_unpackhi_epi16(scl, scl)),
+                                                 _mm_madd_epi16(h1, _mm_unpackhi_epi16(sch, sch))));
+        }
+        __m128i m0 = z, m1 = z;
+        for (int p = 0; p < 4; p++) {
+            __m128i bs = _mm_set1_epi32(bsp[4 * b + p]);
+            m0 = _mm_add_epi32(m0, _mm_madd_epi16(_mm_cvtepu8_epi16(_mm_loadl_epi64((const __m128i *)B->mn[p][0])), bs));
+            m1 = _mm_add_epi32(m1, _mm_madd_epi16(_mm_cvtepu8_epi16(_mm_loadl_epi64((const __m128i *)B->mn[p][4])), bs));
+        }
+        __m256 yd = _mm256_set1_ps(y[b].d);
+        __m256 d  = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)B->d));
+        __m256 dm = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)B->dmin));
+        __m256 fs = _mm256_cvtepi32_ps(_mm256_insertf128_si256(_mm256_castsi128_si256(s0), s1, 1));
+        __m256 fm = _mm256_cvtepi32_ps(_mm256_insertf128_si256(_mm256_castsi128_si256(m0), m1, 1));
+        // per row exactly the plain-C expression: acc += d·yd·sumi - dmin·yd·mi
+        acc = _mm256_add_ps(acc, _mm256_sub_ps(_mm256_mul_ps(_mm256_mul_ps(d, yd), fs),
+                                               _mm256_mul_ps(_mm256_mul_ps(dm, yd), fm)));
+    }
+    _mm256_storeu_ps(out, acc);
 #else
     float acc[8] = {0};
     for (int b = 0; b < nb; b++, B++)
@@ -2448,6 +2736,32 @@ static void dot_q40x8(const q40x8_t *B, const q8_blk_t *y, int nb, float *out) {
         __m256 d = _mm256_loadu_ps(df);
 #endif
         acc = _mm256_fmadd_ps(_mm256_mul_ps(d, _mm256_set1_ps(y[b].d)), _mm256_cvtepi32_ps(isum), acc);
+    }
+    _mm256_storeu_ps(out, acc);
+#elif defined(FG_AVX1)
+    // rows 0-3 / 4-7 in two 128-bit halves, maddubs sums kept in 16 bits (≤ 4·2·2·15·127 = 30480)
+    const __m128i m4 = _mm_set1_epi8(0x0F), one16 = _mm_set1_epi16(1), z = _mm_setzero_si128();
+    __m256 acc = _mm256_setzero_ps();
+    for (int b = 0; b < nb; b++, B++) {
+        __builtin_prefetch((const uint8_t *)B + PF_DIST, 0, 3);
+        __builtin_prefetch((const uint8_t *)B + PF_DIST + 64, 0, 3);
+        __builtin_prefetch((const uint8_t *)B + PF_DIST + 128, 0, 3);
+        __m128i t0 = z, t1 = z;
+        for (int s = 0; s < 4; s++) {
+            const __m128i *v = (const __m128i *)B->qs[s];
+            __m128i v0 = _mm_loadu_si128(v), v1 = _mm_loadu_si128(v + 1);
+            __m128i a0 = bcast4(y[b].qs + 4 * s), a1 = bcast4(y[b].qs + 16 + 4 * s);
+            t0 = _mm_add_epi16(t0, _mm_add_epi16(_mm_maddubs_epi16(_mm_and_si128(v0, m4), a0),
+                                                 _mm_maddubs_epi16(_mm_and_si128(_mm_srli_epi16(v0, 4), m4), a1)));
+            t1 = _mm_add_epi16(t1, _mm_add_epi16(_mm_maddubs_epi16(_mm_and_si128(v1, m4), a0),
+                                                 _mm_maddubs_epi16(_mm_and_si128(_mm_srli_epi16(v1, 4), m4), a1)));
+        }
+        __m128i corr = _mm_set1_epi32(8 * (y[b].s16[0] + y[b].s16[1]));
+        __m128i i0 = _mm_sub_epi32(_mm_madd_epi16(t0, one16), corr);
+        __m128i i1 = _mm_sub_epi32(_mm_madd_epi16(t1, one16), corr);
+        __m256 d = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)B->d));
+        __m256 fi = _mm256_cvtepi32_ps(_mm256_insertf128_si256(_mm256_castsi128_si256(i0), i1, 1));
+        acc = _mm256_add_ps(acc, _mm256_mul_ps(_mm256_mul_ps(d, _mm256_set1_ps(y[b].d)), fi));
     }
     _mm256_storeu_ps(out, acc);
 #else
@@ -2999,15 +3313,42 @@ static void gemm_q32(tensor_t *t, int cols, int64_t rows, const q8_blk_t *xq, si
 }
 #endif
 
+// a few tokens through a repacked tensor: each group of 8 rows is read from memory once and
+// multiplied with every token by the 8-row kernel while it is in cache — the same sums as matvec
+static void matmul_rp_few(tensor_t *t, const float *X, int ldx, float *Y, int ldy, int nb) {
+    int cols = (int)t->ne[0], q4k = t->type == T_Q4_K, nbk = q4k ? cols / 256 : cols / 32;
+    int64_t ng = (int64_t)t->ne[1] / 8;
+    size_t s8 = (size_t)g_max_cols / 32 + 1, sk = (size_t)g_max_cols / 256 + 1;
+    for (int b = 0; b < nb; b++) {
+        if (q4k) {
+            quantize_q8k(X + (size_t)b * ldx, g_bxq8k + b * sk, cols);
+            q4kx8_bsums(g_bxq8k + b * sk, nbk, g_fewbsp + (size_t)b * sk * 4);
+        } else {
+            quantize_q8(X + (size_t)b * ldx, g_bxq8 + b * s8, cols);
+        }
+    }
+    #pragma omp parallel for schedule(guided, 4)
+    for (int64_t g = 0; g < ng; g++) {
+        float o[8];
+        for (int b = 0; b < nb; b++) {
+            if (q4k) dot_q4Kx8((const q4kx8_t *)t->rp + (size_t)g * nbk, g_bxq8k + b * sk,
+                               g_fewbsp + (size_t)b * sk * 4, nbk, o);
+            else     dot_q40x8((const q40x8_t *)t->rp + (size_t)g * nbk, g_bxq8 + b * s8, nbk, o);
+            for (int i = 0; i < 8; i++) Y[(size_t)b * ldy + 8 * g + i] = o[i];
+        }
+    }
+}
+
 // Y[b·ldy + r] = dot(W[r], X[b·ldx ...]) for b < nb (nb ≤ FG_BATCH) — each weight row is loaded once
 // and multiplied with all nb inputs while it is still in cache (prompt processing)
 static int matmul(tensor_t *t, const float *X, int ldx, float *Y, int ldy, int nb) {
     if (nb == 1) return matvec(t, X, Y);
-    if ((t->gpu && g_gpu.state == 1) || (t->rp && nb < 8)) {
+    if (t->gpu && g_gpu.state == 1) {
         for (int b = 0; b < nb; b++)
             if (matvec(t, X + (size_t)b * ldx, Y + (size_t)b * ldy) != 0) return -1;
         return 0;
     }
+    if (t->rp && nb <= FG_FEW) { matmul_rp_few(t, X, ldx, Y, ldy, nb); return 0; }
     int cols = (int)t->ne[0];
     int64_t rows = 1;
     for (int i = 1; i < t->n_dims; i++) rows *= (int64_t)t->ne[i];
@@ -3019,12 +3360,13 @@ static int matmul(tensor_t *t, const float *X, int ldx, float *Y, int ldy, int n
     for (int b = 0; b < nb; b++)
         quantize_act(kind, X + (size_t)b * ldx, g_bxq8 + b * s8, g_bxq8k + b * sk, cols);
 #if defined(__AVX2__)
-    // Q4_K / Q6_K with a real batch: unpack each row once, int8 GEMM with dpbusd
-    if (kind == ACT_Q8K && (t->type == T_Q4_K || t->type == T_Q6_K) && nb >= GV) {
+    // Q4_K / Q6_K with a real batch: unpack each row once, int8 GEMM with dpbusd (a few tokens
+    // go to the tiles below instead)
+    if (kind == ACT_Q8K && (t->type == T_Q4_K || t->type == T_Q6_K) && nb > FG_FEW) {
         gemm_kquant(t, cols, rows, g_bxq8k, sk, Y, ldy, nb);
         return 0;
     }
-    if (kind == ACT_Q8 && gemm_q32_type(t->type) && nb >= GV) {
+    if (kind == ACT_Q8 && gemm_q32_type(t->type) && nb > FG_FEW) {
         gemm_q32(t, cols, rows, g_bxq8, s8, Y, ldy, nb);
         return 0;
     }
@@ -3039,6 +3381,34 @@ static int matmul(tensor_t *t, const float *X, int ldx, float *Y, int ldy, int n
             if (dequantize_row(t->type, raw + (uint64_t)r * stride, scr, cols) != 0) { fail = 1; continue; }
             for (int b = 0; b < nb; b++)
                 Y[(size_t)b * ldy + r] = dot_f32v(scr, X + (size_t)b * ldx, cols);
+        }
+    } else if (nb <= FG_FEW) {
+        // a few tokens (speculative decoding): row by row like matvec, with the same prefetching
+        // (the step is memory-bound), and every token multiplied while the row is in cache
+        int x4k = kind == ACT_Q8K && (t->type == T_Q4_K || t->type == T_Q6_K);
+        int x4q = kind == ACT_Q8 && (t->type == T_Q8_0 || t->type == T_Q4_0 || t->type == T_Q5_0);
+        #pragma omp parallel for schedule(guided, 32)
+        for (int64_t r = 0; r < rows; r++) {
+            const uint8_t *rb = raw + (uint64_t)r * stride;
+            prefetch_ahead(rb, stride);
+            int b = 0;
+            for (; (x4k || x4q) && b + 4 <= nb; b += 4) {
+                float o[4];
+                if (x4k) {
+                    const q8k_blk_t *yk[4] = { g_bxq8k + b * sk, g_bxq8k + (b + 1) * sk,
+                                               g_bxq8k + (b + 2) * sk, g_bxq8k + (b + 3) * sk };
+                    if (t->type == T_Q4_K) dot_q4_K_q8k_x4(rb, yk, cols / 256, o);
+                    else                   dot_q6_K_q8k_x4(rb, yk, cols / 256, o);
+                } else {
+                    const q8_blk_t *yq[4] = { g_bxq8 + b * s8, g_bxq8 + (b + 1) * s8,
+                                              g_bxq8 + (b + 2) * s8, g_bxq8 + (b + 3) * s8 };
+                    dot_q32_q8_x4(t->type, rb, yq, cols / 32, o);
+                }
+                for (int i = 0; i < 4; i++) Y[(size_t)(b + i) * ldy + r] = o[i];
+            }
+            for (; b < nb; b++)
+                Y[(size_t)b * ldy + r] = dot_row(t->type, kind, rb, g_bxq8 + b * s8, g_bxq8k + b * sk,
+                                                 X + (size_t)b * ldx, cols, &fail);
         }
     } else {
         // tiles: a block of rows × a group of inputs small enough to stay in L1, so every input is
@@ -3536,6 +3906,15 @@ typedef struct {
     size_t ttype_n;
     uint16_t byte_cp[256];   // BPE: byte → codepoint (GPT-2 map)
     int16_t  cp_byte[512];   // BPE: codepoint → byte (or -1)
+    // BPE with tokenizer.ggml.merges, as llama.cpp does it (without merges: greedy longest match)
+    int has_merges;
+    int pre;                 // PRE_*: how text is cut into words first (tokenizer.ggml.pre)
+    int ignore_merges;       // Llama 3: a word that is a token as a whole is that token
+    uint64_t *mkey, *mval;   // merge table: (left << 32 | right) → (rank << 32 | merged), open addressing
+    size_t mcap, n_merges;   // mcap: power of 2; empty slots hold MERGE_EMPTY
+    int byte_sym[256];       // byte → the token of its GPT-2 character (-1: none)
+    int *user;               // USER_DEFINED tokens, longest first: matched in the text before anything else
+    int n_user;
 } tok_t;
 
 // GPT-2 map: printable bytes stay as-is, the rest are shifted to 256+
@@ -3570,6 +3949,500 @@ static int utf8_decode(const char *s, unsigned *cp) {
     *cp = c; return 1;
 }
 
+// --- unicode table begin ---
+// generated by tools/gen_unicode_table.py from llama.cpp src/unicode-data.cpp: 1801 ranges
+static const uint32_t ucd_ranges[1801] = {
+    0x00000000, 0x00000908, 0x00000E00, 0x00002008, 0x00002104, 0x00002400, 0x00002504, 0x00002B00,
+    0x00002C04, 0x00003002, 0x00003A04, 0x00003C00, 0x00003F04, 0x00004101, 0x00005B04, 0x00005E00,
+    0x00005F04, 0x00006000, 0x00006101, 0x00007B04, 0x00007C00, 0x00007D04, 0x00007E00, 0x00008508,
+    0x00008600, 0x0000A008, 0x0000A104, 0x0000A200, 0x0000A704, 0x0000A800, 0x0000AA01, 0x0000AB04,
+    0x0000AC00, 0x0000B202, 0x0000B400, 0x0000B501, 0x0000B604, 0x0000B800, 0x0000B902, 0x0000BA01,
+    0x0000BB04, 0x0000BC02, 0x0000BF04, 0x0000C001, 0x0000D700, 0x0000D801, 0x0000F700, 0x0000F801,
+    0x0002C200, 0x0002C601, 0x0002D200, 0x0002E001, 0x0002E500, 0x0002EC01, 0x0002ED00, 0x0002EE01,
+    0x0002EF00, 0x00037001, 0x00037500, 0x00037601, 0x00037800, 0x00037A01, 0x00037E04, 0x00037F01,
+    0x00038000, 0x00038601, 0x00038704, 0x00038801, 0x00038B00, 0x00038C01, 0x00038D00, 0x00038E01,
+    0x0003A200, 0x0003A301, 0x0003F600, 0x0003F701, 0x00048200, 0x00048A01, 0x00053000, 0x00053101,
+    0x00055700, 0x00055901, 0x00055A04, 0x00056001, 0x00058904, 0x00058B00, 0x0005BE04, 0x0005BF00,
+    0x0005C004, 0x0005C100, 0x0005C304, 0x0005C400, 0x0005C604, 0x0005C700, 0x0005D001, 0x0005EB00,
+    0x0005EF01, 0x0005F304, 0x0005F500, 0x00060904, 0x00060B00, 0x00060C04, 0x00060E00, 0x00061B04,
+    0x00061C00, 0x00061D04, 0x00062001, 0x00064B00, 0x00066002, 0x00066A04, 0x00066E01, 0x00067000,
+    0x00067101, 0x0006D404, 0x0006D501, 0x0006D600, 0x0006E501, 0x0006E700, 0x0006EE01, 0x0006F002,
+    0x0006FA01, 0x0006FD00, 0x0006FF01, 0x00070004, 0x00070E00, 0x00071001, 0x00071100, 0x00071201,
+    0x00073000, 0x00074D01, 0x0007A600, 0x0007B101, 0x0007B200, 0x0007C002, 0x0007CA01, 0x0007EB00,
+    0x0007F401, 0x0007F600, 0x0007F704, 0x0007FA01, 0x0007FB00, 0x00080001, 0x00081600, 0x00081A01,
+    0x00081B00, 0x00082401, 0x00082500, 0x00082801, 0x00082900, 0x00083004, 0x00083F00, 0x00084001,
+    0x00085900, 0x00085E04, 0x00085F00, 0x00086001, 0x00086B00, 0x00087001, 0x00088800, 0x00088901,
+    0x00088F00, 0x0008A001, 0x0008CA00, 0x00090401, 0x00093A00, 0x00093D01, 0x00093E00, 0x00095001,
+    0x00095100, 0x00095801, 0x00096200, 0x00096404, 0x00096602, 0x00097004, 0x00097101, 0x00098100,
+    0x00098501, 0x00098D00, 0x00098F01, 0x00099100, 0x00099301, 0x0009A900, 0x0009AA01, 0x0009B100,
+    0x0009B201, 0x0009B300, 0x0009B601, 0x0009BA00, 0x0009BD01, 0x0009BE00, 0x0009CE01, 0x0009CF00,
+    0x0009DC01, 0x0009DE00, 0x0009DF01, 0x0009E200, 0x0009E602, 0x0009F001, 0x0009F200, 0x0009F402,
+    0x0009FA00, 0x0009FC01, 0x0009FD04, 0x0009FE00, 0x000A0501, 0x000A0B00, 0x000A0F01, 0x000A1100,
+    0x000A1301, 0x000A2900, 0x000A2A01, 0x000A3100, 0x000A3201, 0x000A3400, 0x000A3501, 0x000A3700,
+    0x000A3801, 0x000A3A00, 0x000A5901, 0x000A5D00, 0x000A5E01, 0x000A5F00, 0x000A6602, 0x000A7000,
+    0x000A7201, 0x000A7500, 0x000A7604, 0x000A7700, 0x000A8501, 0x000A8E00, 0x000A8F01, 0x000A9200,
+    0x000A9301, 0x000AA900, 0x000AAA01, 0x000AB100, 0x000AB201, 0x000AB400, 0x000AB501, 0x000ABA00,
+    0x000ABD01, 0x000ABE00, 0x000AD001, 0x000AD100, 0x000AE001, 0x000AE200, 0x000AE602, 0x000AF004,
+    0x000AF100, 0x000AF901, 0x000AFA00, 0x000B0501, 0x000B0D00, 0x000B0F01, 0x000B1100, 0x000B1301,
+    0x000B2900, 0x000B2A01, 0x000B3100, 0x000B3201, 0x000B3400, 0x000B3501, 0x000B3A00, 0x000B3D01,
+    0x000B3E00, 0x000B5C01, 0x000B5E00, 0x000B5F01, 0x000B6200, 0x000B6602, 0x000B7000, 0x000B7101,
+    0x000B7202, 0x000B7800, 0x000B8301, 0x000B8400, 0x000B8501, 0x000B8B00, 0x000B8E01, 0x000B9100,
+    0x000B9201, 0x000B9600, 0x000B9901, 0x000B9B00, 0x000B9C01, 0x000B9D00, 0x000B9E01, 0x000BA000,
+    0x000BA301, 0x000BA500, 0x000BA801, 0x000BAB00, 0x000BAE01, 0x000BBA00, 0x000BD001, 0x000BD100,
+    0x000BE602, 0x000BF300, 0x000C0501, 0x000C0D00, 0x000C0E01, 0x000C1100, 0x000C1201, 0x000C2900,
+    0x000C2A01, 0x000C3A00, 0x000C3D01, 0x000C3E00, 0x000C5801, 0x000C5B00, 0x000C5D01, 0x000C5E00,
+    0x000C6001, 0x000C6200, 0x000C6602, 0x000C7000, 0x000C7704, 0x000C7802, 0x000C7F00, 0x000C8001,
+    0x000C8100, 0x000C8404, 0x000C8501, 0x000C8D00, 0x000C8E01, 0x000C9100, 0x000C9201, 0x000CA900,
+    0x000CAA01, 0x000CB400, 0x000CB501, 0x000CBA00, 0x000CBD01, 0x000CBE00, 0x000CDD01, 0x000CDF00,
+    0x000CE001, 0x000CE200, 0x000CE602, 0x000CF000, 0x000CF101, 0x000CF300, 0x000D0401, 0x000D0D00,
+    0x000D0E01, 0x000D1100, 0x000D1201, 0x000D3B00, 0x000D3D01, 0x000D3E00, 0x000D4E01, 0x000D4F00,
+    0x000D5401, 0x000D5700, 0x000D5802, 0x000D5F01, 0x000D6200, 0x000D6602, 0x000D7900, 0x000D7A01,
+    0x000D8000, 0x000D8501, 0x000D9700, 0x000D9A01, 0x000DB200, 0x000DB301, 0x000DBC00, 0x000DBD01,
+    0x000DBE00, 0x000DC001, 0x000DC700, 0x000DE602, 0x000DF000, 0x000DF404, 0x000DF500, 0x000E0101,
+    0x000E3100, 0x000E3201, 0x000E3400, 0x000E4001, 0x000E4700, 0x000E4F04, 0x000E5002, 0x000E5A04,
+    0x000E5C00, 0x000E8101, 0x000E8300, 0x000E8401, 0x000E8500, 0x000E8601, 0x000E8B00, 0x000E8C01,
+    0x000EA400, 0x000EA501, 0x000EA600, 0x000EA701, 0x000EB100, 0x000EB201, 0x000EB400, 0x000EBD01,
+    0x000EBE00, 0x000EC001, 0x000EC500, 0x000EC601, 0x000EC700, 0x000ED002, 0x000EDA00, 0x000EDC01,
+    0x000EE000, 0x000F0001, 0x000F0100, 0x000F0404, 0x000F1300, 0x000F1404, 0x000F1500, 0x000F2002,
+    0x000F3400, 0x000F3A04, 0x000F3E00, 0x000F4001, 0x000F4800, 0x000F4901, 0x000F6D00, 0x000F8504,
+    0x000F8600, 0x000F8801, 0x000F8D00, 0x000FD004, 0x000FD500, 0x000FD904, 0x000FDB00, 0x00100001,
+    0x00102B00, 0x00103F01, 0x00104002, 0x00104A04, 0x00105001, 0x00105600, 0x00105A01, 0x00105E00,
+    0x00106101, 0x00106200, 0x00106501, 0x00106700, 0x00106E01, 0x00107100, 0x00107501, 0x00108200,
+    0x00108E01, 0x00108F00, 0x00109002, 0x00109A00, 0x0010A001, 0x0010C600, 0x0010C701, 0x0010C800,
+    0x0010CD01, 0x0010CE00, 0x0010D001, 0x0010FB04, 0x0010FC01, 0x00124900, 0x00124A01, 0x00124E00,
+    0x00125001, 0x00125700, 0x00125801, 0x00125900, 0x00125A01, 0x00125E00, 0x00126001, 0x00128900,
+    0x00128A01, 0x00128E00, 0x00129001, 0x0012B100, 0x0012B201, 0x0012B600, 0x0012B801, 0x0012BF00,
+    0x0012C001, 0x0012C100, 0x0012C201, 0x0012C600, 0x0012C801, 0x0012D700, 0x0012D801, 0x00131100,
+    0x00131201, 0x00131600, 0x00131801, 0x00135B00, 0x00136004, 0x00136902, 0x00137D00, 0x00138001,
+    0x00139000, 0x0013A001, 0x0013F600, 0x0013F801, 0x0013FE00, 0x00140004, 0x00140101, 0x00166D00,
+    0x00166E04, 0x00166F01, 0x00168008, 0x00168101, 0x00169B04, 0x00169D00, 0x0016A001, 0x0016EB04,
+    0x0016EE02, 0x0016F101, 0x0016F900, 0x00170001, 0x00171200, 0x00171F01, 0x00173200, 0x00173504,
+    0x00173700, 0x00174001, 0x00175200, 0x00176001, 0x00176D00, 0x00176E01, 0x00177100, 0x00178001,
+    0x0017B400, 0x0017D404, 0x0017D701, 0x0017D804, 0x0017DB00, 0x0017DC01, 0x0017DD00, 0x0017E002,
+    0x0017EA00, 0x0017F002, 0x0017FA00, 0x00180004, 0x00180B00, 0x00181002, 0x00181A00, 0x00182001,
+    0x00187900, 0x00188001, 0x00188500, 0x00188701, 0x0018A900, 0x0018AA01, 0x0018AB00, 0x0018B001,
+    0x0018F600, 0x00190001, 0x00191F00, 0x00194404, 0x00194602, 0x00195001, 0x00196E00, 0x00197001,
+    0x00197500, 0x00198001, 0x0019AC00, 0x0019B001, 0x0019CA00, 0x0019D002, 0x0019DB00, 0x001A0001,
+    0x001A1700, 0x001A1E04, 0x001A2001, 0x001A5500, 0x001A8002, 0x001A8A00, 0x001A9002, 0x001A9A00,
+    0x001AA004, 0x001AA701, 0x001AA804, 0x001AAE00, 0x001B0501, 0x001B3400, 0x001B4501, 0x001B4D00,
+    0x001B5002, 0x001B5A04, 0x001B6100, 0x001B7D04, 0x001B7F00, 0x001B8301, 0x001BA100, 0x001BAE01,
+    0x001BB002, 0x001BBA01, 0x001BE600, 0x001BFC04, 0x001C0001, 0x001C2400, 0x001C3B04, 0x001C4002,
+    0x001C4A00, 0x001C4D01, 0x001C5002, 0x001C5A01, 0x001C7E04, 0x001C8001, 0x001C8900, 0x001C9001,
+    0x001CBB00, 0x001CBD01, 0x001CC004, 0x001CC800, 0x001CD304, 0x001CD400, 0x001CE901, 0x001CED00,
+    0x001CEE01, 0x001CF400, 0x001CF501, 0x001CF700, 0x001CFA01, 0x001CFB00, 0x001D0001, 0x001DC000,
+    0x001E0001, 0x001F1600, 0x001F1801, 0x001F1E00, 0x001F2001, 0x001F4600, 0x001F4801, 0x001F4E00,
+    0x001F5001, 0x001F5800, 0x001F5901, 0x001F5A00, 0x001F5B01, 0x001F5C00, 0x001F5D01, 0x001F5E00,
+    0x001F5F01, 0x001F7E00, 0x001F8001, 0x001FB500, 0x001FB601, 0x001FBD00, 0x001FBE01, 0x001FBF00,
+    0x001FC201, 0x001FC500, 0x001FC601, 0x001FCD00, 0x001FD001, 0x001FD400, 0x001FD601, 0x001FDC00,
+    0x001FE001, 0x001FED00, 0x001FF201, 0x001FF500, 0x001FF601, 0x001FFD00, 0x00200008, 0x00200B00,
+    0x00201004, 0x00202808, 0x00202A00, 0x00202F08, 0x00203004, 0x00204400, 0x00204504, 0x00205200,
+    0x00205304, 0x00205F08, 0x00206000, 0x00207002, 0x00207101, 0x00207200, 0x00207402, 0x00207A00,
+    0x00207D04, 0x00207F01, 0x00208002, 0x00208A00, 0x00208D04, 0x00208F00, 0x00209001, 0x00209D00,
+    0x00210201, 0x00210300, 0x00210701, 0x00210800, 0x00210A01, 0x00211400, 0x00211501, 0x00211600,
+    0x00211901, 0x00211E00, 0x00212401, 0x00212500, 0x00212601, 0x00212700, 0x00212801, 0x00212900,
+    0x00212A01, 0x00212E00, 0x00212F01, 0x00213A00, 0x00213C01, 0x00214000, 0x00214501, 0x00214A00,
+    0x00214E01, 0x00214F00, 0x00215002, 0x00218301, 0x00218502, 0x00218A00, 0x00230804, 0x00230C00,
+    0x00232904, 0x00232B00, 0x00246002, 0x00249C00, 0x0024EA02, 0x00250000, 0x00276804, 0x00277602,
+    0x00279400, 0x0027C504, 0x0027C700, 0x0027E604, 0x0027F000, 0x00298304, 0x00299900, 0x0029D804,
+    0x0029DC00, 0x0029FC04, 0x0029FE00, 0x002C0001, 0x002CE500, 0x002CEB01, 0x002CEF00, 0x002CF201,
+    0x002CF400, 0x002CF904, 0x002CFD02, 0x002CFE04, 0x002D0001, 0x002D2600, 0x002D2701, 0x002D2800,
+    0x002D2D01, 0x002D2E00, 0x002D3001, 0x002D6800, 0x002D6F01, 0x002D7004, 0x002D7100, 0x002D8001,
+    0x002D9700, 0x002DA001, 0x002DA700, 0x002DA801, 0x002DAF00, 0x002DB001, 0x002DB700, 0x002DB801,
+    0x002DBF00, 0x002DC001, 0x002DC700, 0x002DC801, 0x002DCF00, 0x002DD001, 0x002DD700, 0x002DD801,
+    0x002DDF00, 0x002E0004, 0x002E2F01, 0x002E3004, 0x002E5000, 0x002E5204, 0x002E5E00, 0x00300008,
+    0x00300104, 0x00300400, 0x00300501, 0x00300702, 0x00300804, 0x00301200, 0x00301404, 0x00302000,
+    0x00302102, 0x00302A00, 0x00303004, 0x00303101, 0x00303600, 0x00303802, 0x00303B01, 0x00303D04,
+    0x00303E00, 0x00304101, 0x00309700, 0x00309D01, 0x0030A004, 0x0030A101, 0x0030FB04, 0x0030FC01,
+    0x00310000, 0x00310501, 0x00313000, 0x00313101, 0x00318F00, 0x00319202, 0x00319600, 0x0031A001,
+    0x0031C000, 0x0031F001, 0x00320000, 0x00322002, 0x00322A00, 0x00324802, 0x00325000, 0x00325102,
+    0x00326000, 0x00328002, 0x00328A00, 0x0032B102, 0x0032C000, 0x00340001, 0x004DC000, 0x004E0001,
+    0x00A48D00, 0x00A4D001, 0x00A4FE04, 0x00A50001, 0x00A60D04, 0x00A61001, 0x00A62002, 0x00A62A01,
+    0x00A62C00, 0x00A64001, 0x00A66F00, 0x00A67304, 0x00A67400, 0x00A67E04, 0x00A67F01, 0x00A69E00,
+    0x00A6A001, 0x00A6E602, 0x00A6F000, 0x00A6F204, 0x00A6F800, 0x00A71701, 0x00A72000, 0x00A72201,
+    0x00A78900, 0x00A78B01, 0x00A7CB00, 0x00A7D001, 0x00A7D200, 0x00A7D301, 0x00A7D400, 0x00A7D501,
+    0x00A7DA00, 0x00A7F201, 0x00A80200, 0x00A80301, 0x00A80600, 0x00A80701, 0x00A80B00, 0x00A80C01,
+    0x00A82300, 0x00A83002, 0x00A83600, 0x00A84001, 0x00A87404, 0x00A87800, 0x00A88201, 0x00A8B400,
+    0x00A8CE04, 0x00A8D002, 0x00A8DA00, 0x00A8F201, 0x00A8F804, 0x00A8FB01, 0x00A8FC04, 0x00A8FD01,
+    0x00A8FF00, 0x00A90002, 0x00A90A01, 0x00A92600, 0x00A92E04, 0x00A93001, 0x00A94700, 0x00A95F04,
+    0x00A96001, 0x00A97D00, 0x00A98401, 0x00A9B300, 0x00A9C104, 0x00A9CE00, 0x00A9CF01, 0x00A9D002,
+    0x00A9DA00, 0x00A9DE04, 0x00A9E001, 0x00A9E500, 0x00A9E601, 0x00A9F002, 0x00A9FA01, 0x00A9FF00,
+    0x00AA0001, 0x00AA2900, 0x00AA4001, 0x00AA4300, 0x00AA4401, 0x00AA4C00, 0x00AA5002, 0x00AA5A00,
+    0x00AA5C04, 0x00AA6001, 0x00AA7700, 0x00AA7A01, 0x00AA7B00, 0x00AA7E01, 0x00AAB000, 0x00AAB101,
+    0x00AAB200, 0x00AAB501, 0x00AAB700, 0x00AAB901, 0x00AABE00, 0x00AAC001, 0x00AAC100, 0x00AAC201,
+    0x00AAC300, 0x00AADB01, 0x00AADE04, 0x00AAE001, 0x00AAEB00, 0x00AAF004, 0x00AAF201, 0x00AAF500,
+    0x00AB0101, 0x00AB0700, 0x00AB0901, 0x00AB0F00, 0x00AB1101, 0x00AB1700, 0x00AB2001, 0x00AB2700,
+    0x00AB2801, 0x00AB2F00, 0x00AB3001, 0x00AB5B00, 0x00AB5C01, 0x00AB6A00, 0x00AB7001, 0x00ABE300,
+    0x00ABEB04, 0x00ABEC00, 0x00ABF002, 0x00ABFA00, 0x00AC0001, 0x00D7A400, 0x00D7B001, 0x00D7C700,
+    0x00D7CB01, 0x00D7FC00, 0x00F90001, 0x00FA6E00, 0x00FA7001, 0x00FADA00, 0x00FB0001, 0x00FB0700,
+    0x00FB1301, 0x00FB1800, 0x00FB1D01, 0x00FB1E00, 0x00FB1F01, 0x00FB2900, 0x00FB2A01, 0x00FB3700,
+    0x00FB3801, 0x00FB3D00, 0x00FB3E01, 0x00FB3F00, 0x00FB4001, 0x00FB4200, 0x00FB4301, 0x00FB4500,
+    0x00FB4601, 0x00FBB200, 0x00FBD301, 0x00FD3E04, 0x00FD4000, 0x00FD5001, 0x00FD9000, 0x00FD9201,
+    0x00FDC800, 0x00FDF001, 0x00FDFC00, 0x00FE1004, 0x00FE1A00, 0x00FE3004, 0x00FE5300, 0x00FE5404,
+    0x00FE6200, 0x00FE6304, 0x00FE6400, 0x00FE6804, 0x00FE6900, 0x00FE6A04, 0x00FE6C00, 0x00FE7001,
+    0x00FE7500, 0x00FE7601, 0x00FEFD00, 0x00FF0104, 0x00FF0400, 0x00FF0504, 0x00FF0B00, 0x00FF0C04,
+    0x00FF1002, 0x00FF1A04, 0x00FF1C00, 0x00FF1F04, 0x00FF2101, 0x00FF3B04, 0x00FF3E00, 0x00FF3F04,
+    0x00FF4000, 0x00FF4101, 0x00FF5B04, 0x00FF5C00, 0x00FF5D04, 0x00FF5E00, 0x00FF5F04, 0x00FF6601,
+    0x00FFBF00, 0x00FFC201, 0x00FFC800, 0x00FFCA01, 0x00FFD000, 0x00FFD201, 0x00FFD800, 0x00FFDA01,
+    0x00FFDD00, 0x01000001, 0x01000C00, 0x01000D01, 0x01002700, 0x01002801, 0x01003B00, 0x01003C01,
+    0x01003E00, 0x01003F01, 0x01004E00, 0x01005001, 0x01005E00, 0x01008001, 0x0100FB00, 0x01010004,
+    0x01010300, 0x01010702, 0x01013400, 0x01014002, 0x01017900, 0x01018A02, 0x01018C00, 0x01028001,
+    0x01029D00, 0x0102A001, 0x0102D100, 0x0102E102, 0x0102FC00, 0x01030001, 0x01032002, 0x01032400,
+    0x01032D01, 0x01034102, 0x01034201, 0x01034A02, 0x01034B00, 0x01035001, 0x01037600, 0x01038001,
+    0x01039E00, 0x01039F04, 0x0103A001, 0x0103C400, 0x0103C801, 0x0103D004, 0x0103D102, 0x0103D600,
+    0x01040001, 0x01049E00, 0x0104A002, 0x0104AA00, 0x0104B001, 0x0104D400, 0x0104D801, 0x0104FC00,
+    0x01050001, 0x01052800, 0x01053001, 0x01056400, 0x01056F04, 0x01057001, 0x01057B00, 0x01057C01,
+    0x01058B00, 0x01058C01, 0x01059300, 0x01059401, 0x01059600, 0x01059701, 0x0105A200, 0x0105A301,
+    0x0105B200, 0x0105B301, 0x0105BA00, 0x0105BB01, 0x0105BD00, 0x01060001, 0x01073700, 0x01074001,
+    0x01075600, 0x01076001, 0x01076800, 0x01078001, 0x01078600, 0x01078701, 0x0107B100, 0x0107B201,
+    0x0107BB00, 0x01080001, 0x01080600, 0x01080801, 0x01080900, 0x01080A01, 0x01083600, 0x01083701,
+    0x01083900, 0x01083C01, 0x01083D00, 0x01083F01, 0x01085600, 0x01085704, 0x01085802, 0x01086001,
+    0x01087700, 0x01087902, 0x01088001, 0x01089F00, 0x0108A702, 0x0108B000, 0x0108E001, 0x0108F300,
+    0x0108F401, 0x0108F600, 0x0108FB02, 0x01090001, 0x01091602, 0x01091C00, 0x01091F04, 0x01092001,
+    0x01093A00, 0x01093F04, 0x01094000, 0x01098001, 0x0109B800, 0x0109BC02, 0x0109BE01, 0x0109C002,
+    0x0109D000, 0x0109D202, 0x010A0001, 0x010A0100, 0x010A1001, 0x010A1400, 0x010A1501, 0x010A1800,
+    0x010A1901, 0x010A3600, 0x010A4002, 0x010A4900, 0x010A5004, 0x010A5900, 0x010A6001, 0x010A7D02,
+    0x010A7F04, 0x010A8001, 0x010A9D02, 0x010AA000, 0x010AC001, 0x010AC800, 0x010AC901, 0x010AE500,
+    0x010AEB02, 0x010AF004, 0x010AF700, 0x010B0001, 0x010B3600, 0x010B3904, 0x010B4001, 0x010B5600,
+    0x010B5802, 0x010B6001, 0x010B7300, 0x010B7802, 0x010B8001, 0x010B9200, 0x010B9904, 0x010B9D00,
+    0x010BA902, 0x010BB000, 0x010C0001, 0x010C4900, 0x010C8001, 0x010CB300, 0x010CC001, 0x010CF300,
+    0x010CFA02, 0x010D0001, 0x010D2400, 0x010D3002, 0x010D3A00, 0x010E6002, 0x010E7F00, 0x010E8001,
+    0x010EAA00, 0x010EAD04, 0x010EAE00, 0x010EB001, 0x010EB200, 0x010F0001, 0x010F1D02, 0x010F2701,
+    0x010F2800, 0x010F3001, 0x010F4600, 0x010F5102, 0x010F5504, 0x010F5A00, 0x010F7001, 0x010F8200,
+    0x010F8604, 0x010F8A00, 0x010FB001, 0x010FC502, 0x010FCC00, 0x010FE001, 0x010FF700, 0x01100301,
+    0x01103800, 0x01104704, 0x01104E00, 0x01105202, 0x01107000, 0x01107101, 0x01107300, 0x01107501,
+    0x01107600, 0x01108301, 0x0110B000, 0x0110BB04, 0x0110BD00, 0x0110BE04, 0x0110C200, 0x0110D001,
+    0x0110E900, 0x0110F002, 0x0110FA00, 0x01110301, 0x01112700, 0x01113602, 0x01114004, 0x01114401,
+    0x01114500, 0x01114701, 0x01114800, 0x01115001, 0x01117300, 0x01117404, 0x01117601, 0x01117700,
+    0x01118301, 0x0111B300, 0x0111C101, 0x0111C504, 0x0111C900, 0x0111CD04, 0x0111CE00, 0x0111D002,
+    0x0111DA01, 0x0111DB04, 0x0111DC01, 0x0111DD04, 0x0111E000, 0x0111E102, 0x0111F500, 0x01120001,
+    0x01121200, 0x01121301, 0x01122C00, 0x01123804, 0x01123E00, 0x01123F01, 0x01124100, 0x01128001,
+    0x01128700, 0x01128801, 0x01128900, 0x01128A01, 0x01128E00, 0x01128F01, 0x01129E00, 0x01129F01,
+    0x0112A904, 0x0112AA00, 0x0112B001, 0x0112DF00, 0x0112F002, 0x0112FA00, 0x01130501, 0x01130D00,
+    0x01130F01, 0x01131100, 0x01131301, 0x01132900, 0x01132A01, 0x01133100, 0x01133201, 0x01133400,
+    0x01133501, 0x01133A00, 0x01133D01, 0x01133E00, 0x01135001, 0x01135100, 0x01135D01, 0x01136200,
+    0x01140001, 0x01143500, 0x01144701, 0x01144B04, 0x01145002, 0x01145A04, 0x01145C00, 0x01145D04,
+    0x01145E00, 0x01145F01, 0x01146200, 0x01148001, 0x0114B000, 0x0114C401, 0x0114C604, 0x0114C701,
+    0x0114C800, 0x0114D002, 0x0114DA00, 0x01158001, 0x0115AF00, 0x0115C104, 0x0115D801, 0x0115DC00,
+    0x01160001, 0x01163000, 0x01164104, 0x01164401, 0x01164500, 0x01165002, 0x01165A00, 0x01166004,
+    0x01166D00, 0x01168001, 0x0116AB00, 0x0116B801, 0x0116B904, 0x0116BA00, 0x0116C002, 0x0116CA00,
+    0x01170001, 0x01171B00, 0x01173002, 0x01173C04, 0x01173F00, 0x01174001, 0x01174700, 0x01180001,
+    0x01182C00, 0x01183B04, 0x01183C00, 0x0118A001, 0x0118E002, 0x0118F300, 0x0118FF01, 0x01190700,
+    0x01190901, 0x01190A00, 0x01190C01, 0x01191400, 0x01191501, 0x01191700, 0x01191801, 0x01193000,
+    0x01193F01, 0x01194000, 0x01194101, 0x01194200, 0x01194404, 0x01194700, 0x01195002, 0x01195A00,
+    0x0119A001, 0x0119A800, 0x0119AA01, 0x0119D100, 0x0119E101, 0x0119E204, 0x0119E301, 0x0119E400,
+    0x011A0001, 0x011A0100, 0x011A0B01, 0x011A3300, 0x011A3A01, 0x011A3B00, 0x011A3F04, 0x011A4700,
+    0x011A5001, 0x011A5100, 0x011A5C01, 0x011A8A00, 0x011A9A04, 0x011A9D01, 0x011A9E04, 0x011AA300,
+    0x011AB001, 0x011AF900, 0x011B0004, 0x011B0A00, 0x011C0001, 0x011C0900, 0x011C0A01, 0x011C2F00,
+    0x011C4001, 0x011C4104, 0x011C4600, 0x011C5002, 0x011C6D00, 0x011C7004, 0x011C7201, 0x011C9000,
+    0x011D0001, 0x011D0700, 0x011D0801, 0x011D0A00, 0x011D0B01, 0x011D3100, 0x011D4601, 0x011D4700,
+    0x011D5002, 0x011D5A00, 0x011D6001, 0x011D6600, 0x011D6701, 0x011D6900, 0x011D6A01, 0x011D8A00,
+    0x011D9801, 0x011D9900, 0x011DA002, 0x011DAA00, 0x011EE001, 0x011EF300, 0x011EF704, 0x011EF900,
+    0x011F0201, 0x011F0300, 0x011F0401, 0x011F1100, 0x011F1201, 0x011F3400, 0x011F4304, 0x011F5002,
+    0x011F5A00, 0x011FB001, 0x011FB100, 0x011FC002, 0x011FD500, 0x011FFF04, 0x01200001, 0x01239A00,
+    0x01240002, 0x01246F00, 0x01247004, 0x01247500, 0x01248001, 0x01254400, 0x012F9001, 0x012FF104,
+    0x012FF300, 0x01300001, 0x01343000, 0x01344101, 0x01344700, 0x01440001, 0x01464700, 0x01680001,
+    0x016A3900, 0x016A4001, 0x016A5F00, 0x016A6002, 0x016A6A00, 0x016A6E04, 0x016A7001, 0x016ABF00,
+    0x016AC002, 0x016ACA00, 0x016AD001, 0x016AEE00, 0x016AF504, 0x016AF600, 0x016B0001, 0x016B3000,
+    0x016B3704, 0x016B3C00, 0x016B4001, 0x016B4404, 0x016B4500, 0x016B5002, 0x016B5A00, 0x016B5B02,
+    0x016B6200, 0x016B6301, 0x016B7800, 0x016B7D01, 0x016B9000, 0x016E4001, 0x016E8002, 0x016E9704,
+    0x016E9B00, 0x016F0001, 0x016F4B00, 0x016F5001, 0x016F5100, 0x016F9301, 0x016FA000, 0x016FE001,
+    0x016FE204, 0x016FE301, 0x016FE400, 0x01700001, 0x0187F800, 0x01880001, 0x018CD600, 0x018D0001,
+    0x018D0900, 0x01AFF001, 0x01AFF400, 0x01AFF501, 0x01AFFC00, 0x01AFFD01, 0x01AFFF00, 0x01B00001,
+    0x01B12300, 0x01B13201, 0x01B13300, 0x01B15001, 0x01B15300, 0x01B15501, 0x01B15600, 0x01B16401,
+    0x01B16800, 0x01B17001, 0x01B2FC00, 0x01BC0001, 0x01BC6B00, 0x01BC7001, 0x01BC7D00, 0x01BC8001,
+    0x01BC8900, 0x01BC9001, 0x01BC9A00, 0x01BC9F04, 0x01BCA000, 0x01D2C002, 0x01D2D400, 0x01D2E002,
+    0x01D2F400, 0x01D36002, 0x01D37900, 0x01D40001, 0x01D45500, 0x01D45601, 0x01D49D00, 0x01D49E01,
+    0x01D4A000, 0x01D4A201, 0x01D4A300, 0x01D4A501, 0x01D4A700, 0x01D4A901, 0x01D4AD00, 0x01D4AE01,
+    0x01D4BA00, 0x01D4BB01, 0x01D4BC00, 0x01D4BD01, 0x01D4C400, 0x01D4C501, 0x01D50600, 0x01D50701,
+    0x01D50B00, 0x01D50D01, 0x01D51500, 0x01D51601, 0x01D51D00, 0x01D51E01, 0x01D53A00, 0x01D53B01,
+    0x01D53F00, 0x01D54001, 0x01D54500, 0x01D54601, 0x01D54700, 0x01D54A01, 0x01D55100, 0x01D55201,
+    0x01D6A600, 0x01D6A801, 0x01D6C100, 0x01D6C201, 0x01D6DB00, 0x01D6DC01, 0x01D6FB00, 0x01D6FC01,
+    0x01D71500, 0x01D71601, 0x01D73500, 0x01D73601, 0x01D74F00, 0x01D75001, 0x01D76F00, 0x01D77001,
+    0x01D78900, 0x01D78A01, 0x01D7A900, 0x01D7AA01, 0x01D7C300, 0x01D7C401, 0x01D7CC00, 0x01D7CE02,
+    0x01D80000, 0x01DA8704, 0x01DA8C00, 0x01DF0001, 0x01DF1F00, 0x01DF2501, 0x01DF2B00, 0x01E03001,
+    0x01E06E00, 0x01E10001, 0x01E12D00, 0x01E13701, 0x01E13E00, 0x01E14002, 0x01E14A00, 0x01E14E01,
+    0x01E14F00, 0x01E29001, 0x01E2AE00, 0x01E2C001, 0x01E2EC00, 0x01E2F002, 0x01E2FA00, 0x01E4D001,
+    0x01E4EC00, 0x01E4F002, 0x01E4FA00, 0x01E7E001, 0x01E7E700, 0x01E7E801, 0x01E7EC00, 0x01E7ED01,
+    0x01E7EF00, 0x01E7F001, 0x01E7FF00, 0x01E80001, 0x01E8C500, 0x01E8C702, 0x01E8D000, 0x01E90001,
+    0x01E94400, 0x01E94B01, 0x01E94C00, 0x01E95002, 0x01E95A00, 0x01E95E04, 0x01E96000, 0x01EC7102,
+    0x01ECAC00, 0x01ECAD02, 0x01ECB000, 0x01ECB102, 0x01ECB500, 0x01ED0102, 0x01ED2E00, 0x01ED2F02,
+    0x01ED3E00, 0x01EE0001, 0x01EE0400, 0x01EE0501, 0x01EE2000, 0x01EE2101, 0x01EE2300, 0x01EE2401,
+    0x01EE2500, 0x01EE2701, 0x01EE2800, 0x01EE2901, 0x01EE3300, 0x01EE3401, 0x01EE3800, 0x01EE3901,
+    0x01EE3A00, 0x01EE3B01, 0x01EE3C00, 0x01EE4201, 0x01EE4300, 0x01EE4701, 0x01EE4800, 0x01EE4901,
+    0x01EE4A00, 0x01EE4B01, 0x01EE4C00, 0x01EE4D01, 0x01EE5000, 0x01EE5101, 0x01EE5300, 0x01EE5401,
+    0x01EE5500, 0x01EE5701, 0x01EE5800, 0x01EE5901, 0x01EE5A00, 0x01EE5B01, 0x01EE5C00, 0x01EE5D01,
+    0x01EE5E00, 0x01EE5F01, 0x01EE6000, 0x01EE6101, 0x01EE6300, 0x01EE6401, 0x01EE6500, 0x01EE6701,
+    0x01EE6B00, 0x01EE6C01, 0x01EE7300, 0x01EE7401, 0x01EE7800, 0x01EE7901, 0x01EE7D00, 0x01EE7E01,
+    0x01EE7F00, 0x01EE8001, 0x01EE8A00, 0x01EE8B01, 0x01EE9C00, 0x01EEA101, 0x01EEA400, 0x01EEA501,
+    0x01EEAA00, 0x01EEAB01, 0x01EEBC00, 0x01F10002, 0x01F10D00, 0x01FBF002, 0x01FBFA00, 0x02000001,
+    0x02A6E000, 0x02A70001, 0x02B73A00, 0x02B74001, 0x02B81E00, 0x02B82001, 0x02CEA200, 0x02CEB001,
+    0x02EBE100, 0x02EBF001, 0x02EE5E00, 0x02F80001, 0x02FA1E00, 0x03000001, 0x03134B00, 0x03135001,
+    0x0323B000,
+};
+// --- unicode table end ---
+
+// --- BPE pre-tokenizer: llama.cpp's unicode_regex_split for the regexes of tokenizer.ggml.pre ---
+
+enum { PRE_DEFAULT, PRE_GPT2, PRE_LLAMA3, PRE_QWEN2 };
+static const char *pre_names[] = { "default", "gpt2", "llama3", "qwen2" };
+
+#define K_L  1   // \p{L}
+#define K_N  2   // \p{N}
+#define K_P  4   // \p{P}
+#define K_WS 8   // \s
+#define K_IN 16  // inside the piece being split (llama.cpp: flags != 0)
+#define CP_OUT 0xFFFFFFFFu
+
+// the class bits of a code point
+static uint8_t ucd_class(uint32_t cp) {
+    size_t lo = 0, hi = sizeof(ucd_ranges) / sizeof(ucd_ranges[0]);
+    while (hi - lo > 1) {
+        size_t mid = (lo + hi) / 2;
+        if ((ucd_ranges[mid] >> 8) <= cp) lo = mid; else hi = mid;
+    }
+    return (uint8_t)(ucd_ranges[lo] & 0xFF);
+}
+
+// one code point like llama.cpp's unicode_cpt_from_utf8: only the lead byte and the continuation
+// bytes are checked; a bad byte becomes U+FFFD
+static size_t utf8_cpt(const uint8_t *s, size_t n, uint32_t *cp) {
+    uint8_t c = s[0];
+    if (!(c & 0x80)) { *cp = c; return 1; }
+    if (!(c & 0x40)) goto bad;
+    if (!(c & 0x20)) {
+        if (n < 2 || (s[1] & 0xC0) != 0x80) goto bad;
+        *cp = ((uint32_t)(c & 0x1F) << 6) | (s[1] & 0x3F);
+        return 2;
+    }
+    if (!(c & 0x10)) {
+        if (n < 3 || (s[1] & 0xC0) != 0x80 || (s[2] & 0xC0) != 0x80) goto bad;
+        *cp = ((uint32_t)(c & 0x0F) << 12) | ((uint32_t)(s[1] & 0x3F) << 6) | (s[2] & 0x3F);
+        return 3;
+    }
+    if (!(c & 0x08)) {
+        if (n < 4 || (s[1] & 0xC0) != 0x80 || (s[2] & 0xC0) != 0x80 || (s[3] & 0xC0) != 0x80) goto bad;
+        *cp = ((uint32_t)(c & 0x07) << 18) | ((uint32_t)(s[1] & 0x3F) << 12) | ((uint32_t)(s[2] & 0x3F) << 6) | (s[3] & 0x3F);
+        return 4;
+    }
+bad:
+    *cp = 0xFFFD;
+    return 1;
+}
+
+static int utf8_put(uint32_t cp, uint8_t *o) {
+    if (cp < 0x80) { o[0] = (uint8_t)cp; return 1; }
+    if (cp < 0x800) { o[0] = (uint8_t)(0xC0 | (cp >> 6)); o[1] = (uint8_t)(0x80 | (cp & 0x3F)); return 2; }
+    if (cp < 0x10000) {
+        o[0] = (uint8_t)(0xE0 | (cp >> 12)); o[1] = (uint8_t)(0x80 | ((cp >> 6) & 0x3F)); o[2] = (uint8_t)(0x80 | (cp & 0x3F));
+        return 3;
+    }
+    o[0] = (uint8_t)(0xF0 | ((cp >> 18) & 0x07)); o[1] = (uint8_t)(0x80 | ((cp >> 12) & 0x3F));
+    o[2] = (uint8_t)(0x80 | ((cp >> 6) & 0x3F)); o[3] = (uint8_t)(0x80 | (cp & 0x3F));
+    return 4;
+}
+
+typedef struct { int *v; int n, cap; } ivec_t;
+
+static void ivec_push(ivec_t *a, int x) {
+    if (a->n == a->cap) { a->cap = a->cap * 2 + 16; a->v = (int *)realloc(a->v, (size_t)a->cap * sizeof(int)); }
+    a->v[a->n++] = x;
+}
+
+// the piece cp[.. end) being cut: every new word adds its end to out
+typedef struct { const uint32_t *cp; const uint8_t *k; int end, prev; ivec_t *out; } cut_t;
+
+static inline uint32_t cut_cp(const cut_t *c, int p) { return p < c->end ? c->cp[p] : CP_OUT; }
+static inline uint8_t cut_fl(const cut_t *c, int p) { return p < c->end ? (uint8_t)(c->k[p] | K_IN) : 0; }
+static int cut_add(cut_t *c, int e) {
+    int len = e - c->prev;
+    if (len > 0) ivec_push(c->out, e);
+    c->prev = e;
+    return len;
+}
+
+// llama.cpp's unicode_regex_split_custom_gpt2:
+// 's|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)
+static void split_gpt2(const uint32_t *cp, const uint8_t *k, int ini, int end, ivec_t *out) {
+    cut_t c = { cp, k, end, ini, out };
+    int pos = ini;
+    while (pos < end) {
+        uint32_t ch = cp[pos];
+        uint8_t f = cut_fl(&c, pos);
+        if (ch == '\'' && pos + 1 < end) {
+            uint32_t n1 = cut_cp(&c, pos + 1);
+            if (n1 == 's' || n1 == 't' || n1 == 'm' || n1 == 'd') { pos += cut_add(&c, pos + 2); continue; }
+            if (pos + 2 < end) {
+                uint32_t n2 = cut_cp(&c, pos + 2);
+                if ((n1 == 'r' && n2 == 'e') || (n1 == 'v' && n2 == 'e') || (n1 == 'l' && n2 == 'l')) {
+                    pos += cut_add(&c, pos + 3);
+                    continue;
+                }
+            }
+        }
+        int sp = ch == ' ';
+        uint8_t f2 = sp ? cut_fl(&c, pos + 1) : f;
+        if (f2 & K_L) { // <space>?\p{L}+
+            pos += sp;
+            while (f2 & K_L) f2 = cut_fl(&c, ++pos);
+            cut_add(&c, pos);
+            continue;
+        }
+        if (f2 & K_N) { // <space>?\p{N}+
+            pos += sp;
+            while (f2 & K_N) f2 = cut_fl(&c, ++pos);
+            cut_add(&c, pos);
+            continue;
+        }
+        if (!(f2 & (K_WS | K_L | K_N)) && f2) { // <space>?[^\s\p{L}\p{N}]+
+            pos += sp;
+            while (!(f2 & (K_WS | K_L | K_N)) && f2) f2 = cut_fl(&c, ++pos);
+            cut_add(&c, pos);
+            continue;
+        }
+        int nws = 0;
+        while (cut_fl(&c, pos + nws) & K_WS) nws++;
+        if (nws > 1 && cut_cp(&c, pos + nws) != CP_OUT) { pos += nws - 1; cut_add(&c, pos); continue; } // \s+(?!\S)
+        if (nws > 0) { pos += nws; cut_add(&c, pos); continue; }                                       // \s+
+        cut_add(&c, ++pos);
+    }
+}
+
+// llama.cpp's unicode_regex_split_custom_llama3 (digits = 3) and _qwen2 (digits = 1):
+// (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
+static void split_llama3(const uint32_t *cp, const uint8_t *k, int ini, int end, int digits, ivec_t *out) {
+    cut_t c = { cp, k, end, ini, out };
+    int pos = ini;
+    while (pos < end) {
+        uint32_t ch = cp[pos];
+        uint8_t f = cut_fl(&c, pos);
+        // (no code point above ASCII lowercases to the letters looked for: ASCII lowercase is enough)
+        if (ch == '\'' && pos + 1 < end) {
+            uint32_t n1 = cut_cp(&c, pos + 1);
+            if (n1 >= 'A' && n1 <= 'Z') n1 += 32;
+            if (n1 == 's' || n1 == 't' || n1 == 'm' || n1 == 'd') { pos += cut_add(&c, pos + 2); continue; }
+            if (pos + 2 < end) {
+                uint32_t n2 = cut_cp(&c, pos + 2);
+                if (n2 >= 'A' && n2 <= 'Z') n2 += 32;
+                if ((n1 == 'r' && n2 == 'e') || (n1 == 'v' && n2 == 'e') || (n1 == 'l' && n2 == 'l')) {
+                    pos += cut_add(&c, pos + 3);
+                    continue;
+                }
+            }
+        }
+        // [^\r\n\p{L}\p{N}]?\p{L}+
+        if (!(ch == '\r' || ch == '\n' || (f & K_N)) && ((f & K_L) || (cut_fl(&c, pos + 1) & K_L))) {
+            pos++;
+            while (cut_fl(&c, pos) & K_L) pos++;
+            cut_add(&c, pos);
+            continue;
+        }
+        // \p{N}{1,3} or \p{N}
+        if (f & K_N) {
+            int first = pos;
+            while (cut_fl(&c, pos) & K_N) {
+                if (++pos - first >= digits) { cut_add(&c, pos); first = pos; }
+            }
+            cut_add(&c, pos);
+            continue;
+        }
+        // <space>?[^\s\p{L}\p{N}]+[\r\n]*
+        int sp = ch == ' ';
+        uint8_t f2 = sp ? cut_fl(&c, pos + 1) : f;
+        if (!(f2 & (K_WS | K_L | K_N)) && f) {
+            pos += sp;
+            while (!(f2 & (K_WS | K_L | K_N)) && f2) f2 = cut_fl(&c, ++pos);
+            while (cut_cp(&c, pos) == '\r' || cut_cp(&c, pos) == '\n') pos++;
+            cut_add(&c, pos);
+            continue;
+        }
+        int nws = 0, last_rn = 0;
+        while (cut_fl(&c, pos + nws) & K_WS) {
+            uint32_t c2 = cut_cp(&c, pos + nws);
+            if (c2 == '\r' || c2 == '\n') last_rn = pos + nws + 1;
+            nws++;
+        }
+        if (last_rn > 0) { pos = last_rn; cut_add(&c, pos); continue; }                               // \s*[\r\n]+
+        if (nws > 1 && cut_cp(&c, pos + nws) != CP_OUT) { pos += nws - 1; cut_add(&c, pos); continue; } // \s+(?!\S)
+        if (nws > 0) { pos += nws; cut_add(&c, pos); continue; }                                       // \s+
+        cut_add(&c, ++pos);
+    }
+}
+
+// a regex `[class]+` through std::regex: the runs of the class and the text between them are pieces.
+// digits = 0: [\p{P}\$\+<=>\^~\|]+ (ASCII punctuation and symbols but the backtick; above ASCII the
+// punctuation class: llama.cpp's "collapsed" text keeps ASCII as it is); digits = 1: \p{N}+
+static void split_runs(const uint32_t *cp, const uint8_t *k, int ini, int end, int digits, ivec_t *out) {
+    for (int i = ini; i < end;) {
+        int v = -1, j = i;
+        for (; j < end; j++) {
+            uint32_t c = cp[j];
+            int in;
+            if (digits) in = c < 0x80 ? (c >= '0' && c <= '9') : (k[j] & (K_N | K_WS)) == K_N;
+            else in = c < 0x80 ? (c > 0x20 && c != 0x60 && c != 0x7F && !(c >= '0' && c <= '9') && !((c | 32) >= 'a' && (c | 32) <= 'z'))
+                               : (k[j] & (K_P | K_WS)) == K_P;
+            if (v < 0) v = in;
+            else if (in != v) break;
+        }
+        ivec_push(out, j);
+        i = j;
+    }
+}
+
+// `[0-9][0-9][0-9]` through std::regex: every three ASCII digits from the left are a piece
+static void split_three_digits(const uint32_t *cp, int ini, int end, ivec_t *out) {
+    int i = ini, last = ini;
+#define DIG(p) (cp[p] >= '0' && cp[p] <= '9')
+    while (i + 3 <= end) {
+        if (DIG(i) && DIG(i + 1) && DIG(i + 2)) {
+            if (i > last) ivec_push(out, i);
+            ivec_push(out, i + 3);
+            i += 3;
+            last = i;
+        } else {
+            i++;
+        }
+    }
+#undef DIG
+    if (last < end) ivec_push(out, end);
+}
+
+// cuts n code points into the words llama.cpp's unicode_regex_split gives (k = their classes);
+// out gets the end of each word
+static void pre_split(int pre, const uint32_t *cp, const uint8_t *k, int n, ivec_t *out) {
+    out->n = 0;
+    if (pre == PRE_GPT2) { split_gpt2(cp, k, 0, n, out); return; }
+    if (pre == PRE_LLAMA3 || pre == PRE_QWEN2) { split_llama3(cp, k, 0, n, pre == PRE_LLAMA3 ? 3 : 1, out); return; }
+    // default: punctuation runs, the GPT-2 regex, digit runs, digits in threes
+    ivec_t a = {0}, b = {0};
+    int s, i;
+    split_runs(cp, k, 0, n, 0, &a);
+    for (i = 0, s = 0; i < a.n; s = a.v[i++]) split_gpt2(cp, k, s, a.v[i], &b);
+    a.n = 0;
+    for (i = 0, s = 0; i < b.n; s = b.v[i++]) split_runs(cp, k, s, b.v[i], 1, &a);
+    for (i = 0, s = 0; i < a.n; s = a.v[i++]) split_three_digits(cp, s, a.v[i], out);
+    free(a.v);
+    free(b.v);
+}
+
+// the pre-tokenizer for a tokenizer.ggml.pre value (NULL = key missing); *ignore: llama.cpp's
+// ignore_merges; returns -1 for an unknown name (then: default)
+static int pre_from_name(const char *n, int *ignore) {
+    static const char *llama3[] = { "llama3", "llama-v3", "llama-bpe", "falcon3", "falcon-h1", "pixtral", "midm-2.0",
+                                    "lfm2", "jina-v5-nano", NULL };
+    static const char *llama3_merges[] = { "smaug-bpe", "dbrx", NULL };
+    static const char *qwen2[] = { "qwen2", "deepseek-r1-qwen", "kormo", "f2llmv2", "megrez", "stablelm2", NULL };
+    static const char *gpt2[] = { "gpt-2", "phi-2", "jina-es", "jina-de", "gigachat", "jina-v2-es", "jina-v2-de", "a.x-4.0",
+                                  "mellum", "modern-bert", "jina-v1-en", "jina-v2-code", "roberta-bpe", "exaone4", "mpt",
+                                  "olmo", "jais", "trillion", NULL };
+    *ignore = 0;
+    if (!n || strcmp(n, "default") == 0) return PRE_DEFAULT;
+    for (int i = 0; llama3[i]; i++) if (strcmp(n, llama3[i]) == 0) { *ignore = 1; return PRE_LLAMA3; }
+    for (int i = 0; llama3_merges[i]; i++) if (strcmp(n, llama3_merges[i]) == 0) return PRE_LLAMA3;
+    for (int i = 0; qwen2[i]; i++) if (strcmp(n, qwen2[i]) == 0) return PRE_QWEN2;
+    for (int i = 0; gpt2[i]; i++) if (strcmp(n, gpt2[i]) == 0) return PRE_GPT2;
+    return -1;
+}
+
 static uint64_t fnv1a(const char *s, size_t n) {
     uint64_t h = 1469598103934665603ULL;
     for (size_t i = 0; i < n; i++) { h ^= (uint8_t)s[i]; h *= 1099511628211ULL; }
@@ -3585,7 +4458,7 @@ static void tok_map_put(tok_t *t, int id) {
     t->map[i] = (uint32_t)id + 1;
 }
 
-static int tok_lookup(tok_t *t, const char *s, size_t n) {
+static int tok_lookup(const tok_t *t, const char *s, size_t n) {
     uint64_t h = fnv1a(s, n);
     size_t i = h & (t->map_cap - 1);
     while (t->map[i]) {
@@ -3601,6 +4474,293 @@ static int tok_lookup(tok_t *t, const char *s, size_t n) {
 
 static int tok_is_control(const tok_t *t, int id) {
     return t->ttype && id >= 0 && id < (int)t->ttype_n && t->ttype[id] == TOKEN_TYPE_CONTROL;
+}
+
+#define TOKEN_TYPE_USER_DEFINED 4
+#define MERGE_EMPTY UINT64_MAX
+
+// the token map (lowest id wins for a duplicate string)
+static void tok_build_map(tok_t *t) {
+    t->map_cap = 1;
+    while (t->map_cap < (size_t)t->n_tokens * 2) t->map_cap <<= 1;
+    t->map = (uint32_t *)calloc(t->map_cap, sizeof(uint32_t));
+    for (int i = 0; i < t->n_tokens; i++) tok_map_put(t, i);
+}
+
+// a byte as its GPT-2 character (UTF-8, 1 or 2 bytes)
+static int tok_mapped(const tok_t *t, uint8_t b, char *o) {
+    unsigned cp = t->byte_cp[b];
+    if (cp < 0x80) { o[0] = (char)cp; return 1; }
+    o[0] = (char)(0xC0 | (cp >> 6));
+    o[1] = (char)(0x80 | (cp & 0x3F));
+    return 2;
+}
+
+static inline size_t merge_slot(uint64_t key, size_t mask) {
+    key ^= key >> 31;
+    key *= 0x9E3779B97F4A7C15ULL;
+    key ^= key >> 29;
+    return (size_t)key & mask;
+}
+
+// (left << 32 | right) → (rank << 32 | merged token)
+static int merge_get(const tok_t *t, uint64_t key, uint64_t *val) {
+    if (!t->mcap) return 0;
+    size_t mask = t->mcap - 1, i = merge_slot(key, mask);
+    while (t->mkey[i] != MERGE_EMPTY) {
+        if (t->mkey[i] == key) { *val = t->mval[i]; return 1; }
+        i = (i + 1) & mask;
+    }
+    return 0;
+}
+
+// the first rank of a pair wins
+static void merge_put(tok_t *t, uint64_t key, uint64_t val) {
+    size_t mask = t->mcap - 1, i = merge_slot(key, mask);
+    while (t->mkey[i] != MERGE_EMPTY) {
+        if (t->mkey[i] == key) return;
+        i = (i + 1) & mask;
+    }
+    t->mkey[i] = key;
+    t->mval[i] = val;
+    t->n_merges++;
+}
+
+// the merge table from tokenizer.ggml.merges ("left right", by rank), and the user-defined tokens.
+// A merge whose sides or result are not tokens is left out (Hugging Face refuses such files), and
+// so is one that would make a control token.
+static void tok_build_bpe(tok_t *t, const kv_t *merges, int pre, int ignore_merges) {
+    t->has_merges = 1;
+    t->pre = pre;
+    t->ignore_merges = ignore_merges;
+    for (int b = 0; b < 256; b++) {
+        char c[2];
+        int n = tok_mapped(t, (uint8_t)b, c);
+        t->byte_sym[b] = tok_lookup(t, c, (size_t)n);
+    }
+    size_t n = merges->sarr_n;
+    uint64_t *keys = (uint64_t *)malloc((n + 1) * sizeof(uint64_t)), *vals = (uint64_t *)malloc((n + 1) * sizeof(uint64_t));
+    long long i;
+    // the lookups on all cores (they wait on memory more than they compute), the table in rank order after
+    #pragma omp parallel
+    {
+        char *tmp = NULL;
+        size_t tcap = 0;
+        #pragma omp for schedule(static)
+        for (i = 0; i < (long long)n; i++) {
+            const char *m = merges->sarr[i];
+            keys[i] = MERGE_EMPTY;
+            vals[i] = 0;
+            if (!m || !m[0]) continue;
+            const char *sp = strchr(m + 1, ' '); // llama.cpp: the first space after the first byte
+            if (!sp) continue;
+            size_t la = (size_t)(sp - m), lb = strlen(sp + 1);
+            if (la + lb > tcap) { tcap = la + lb + 64; tmp = (char *)realloc(tmp, tcap); }
+            memcpy(tmp, m, la);
+            memcpy(tmp + la, sp + 1, lb);
+            int a = tok_lookup(t, m, la), b = tok_lookup(t, sp + 1, lb), r = tok_lookup(t, tmp, la + lb);
+            if (a < 0 || b < 0 || r < 0 || tok_is_control(t, r)) continue;
+            keys[i] = (uint64_t)(uint32_t)a << 32 | (uint32_t)b;
+            vals[i] = (uint64_t)i << 32 | (uint32_t)r;
+        }
+        free(tmp);
+    }
+    t->mcap = 16;
+    while (t->mcap < n * 2) t->mcap <<= 1;
+    t->mkey = (uint64_t *)malloc(t->mcap * sizeof(uint64_t));
+    t->mval = (uint64_t *)malloc(t->mcap * sizeof(uint64_t));
+    memset(t->mkey, 0xFF, t->mcap * sizeof(uint64_t));
+    size_t skipped = 0;
+    for (size_t j = 0; j < n; j++) {
+        if (keys[j] == MERGE_EMPTY) skipped++;
+        else merge_put(t, keys[j], vals[j]);
+    }
+    if (skipped) printf("[Tokenizer] %zu merges name strings that are not tokens: left out\n", skipped);
+    free(keys);
+    free(vals);
+
+    // user-defined tokens, longest first (then by id)
+    t->n_user = 0;
+    for (int k = 0; t->ttype && k < t->n_tokens && k < (int)t->ttype_n; k++)
+        if (t->ttype[k] == TOKEN_TYPE_USER_DEFINED && t->tokens[k][0]) t->n_user++;
+    t->user = (int *)malloc(((size_t)t->n_user + 1) * sizeof(int));
+    int nu = 0;
+    for (int k = 0; t->ttype && k < t->n_tokens && k < (int)t->ttype_n; k++) {
+        if (t->ttype[k] != TOKEN_TYPE_USER_DEFINED || !t->tokens[k][0]) continue;
+        size_t len = strlen(t->tokens[k]);
+        int j = nu++;
+        while (j > 0 && strlen(t->tokens[t->user[j - 1]]) < len) { t->user[j] = t->user[j - 1]; j--; }
+        t->user[j] = k;
+    }
+}
+
+// scratch space of one BPE word
+typedef struct { uint32_t rank; int left, right, ls, rs; } bigram_t;
+typedef struct {
+    int *sym, *len, *prev, *next, cap;
+    bigram_t *heap;   // lowest rank first, then leftmost, as llama.cpp's queue
+    int nh, hcap;
+    char *mapped;
+    int mcap;
+} bpe_word_t;
+
+static int bigram_before(const bigram_t *a, const bigram_t *b) {
+    return a->rank < b->rank || (a->rank == b->rank && a->left < b->left);
+}
+
+static void heap_push(bpe_word_t *w, bigram_t g) {
+    if (w->nh == w->hcap) { w->hcap = w->hcap * 2 + 64; w->heap = (bigram_t *)realloc(w->heap, (size_t)w->hcap * sizeof(bigram_t)); }
+    int i = w->nh++;
+    while (i > 0 && bigram_before(&g, &w->heap[(i - 1) / 2])) { w->heap[i] = w->heap[(i - 1) / 2]; i = (i - 1) / 2; }
+    w->heap[i] = g;
+}
+
+static bigram_t heap_pop(bpe_word_t *w) {
+    bigram_t top = w->heap[0], last = w->heap[--w->nh];
+    int i = 0;
+    for (;;) {
+        int c = 2 * i + 1;
+        if (c >= w->nh) break;
+        if (c + 1 < w->nh && bigram_before(&w->heap[c + 1], &w->heap[c])) c++;
+        if (!bigram_before(&w->heap[c], &last)) break;
+        w->heap[i] = w->heap[c];
+        i = c;
+    }
+    if (w->nh > 0) w->heap[i] = last;
+    return top;
+}
+
+static void bpe_pair(const tok_t *t, bpe_word_t *w, int a, int b) {
+    if (a < 0 || b < 0 || w->sym[a] < 0 || w->sym[b] < 0) return;
+    uint64_t v;
+    if (!merge_get(t, (uint64_t)(uint32_t)w->sym[a] << 32 | (uint32_t)w->sym[b], &v)) return;
+    bigram_t g = { (uint32_t)(v >> 32), a, b, w->sym[a], w->sym[b] };
+    heap_push(w, g);
+}
+
+// one word: its bytes as GPT-2 characters, merged pair by pair, lowest rank first
+static void tok_bpe_word(const tok_t *t, bpe_word_t *w, const uint8_t *word, int n, ivec_t *ids) {
+    if (n <= 0) return;
+    if (t->ignore_merges) {
+        // Llama 3: a word that is a token as a whole is that token
+        if (2 * n > w->mcap) { w->mcap = 2 * n + 64; w->mapped = (char *)realloc(w->mapped, (size_t)w->mcap); }
+        int m = 0;
+        for (int i = 0; i < n; i++) m += tok_mapped(t, word[i], w->mapped + m);
+        int id = tok_lookup(t, w->mapped, (size_t)m);
+        if (id >= 0 && !tok_is_control(t, id)) { ivec_push(ids, id); return; }
+    }
+    if (n > w->cap) {
+        w->cap = n + 64;
+        w->sym = (int *)realloc(w->sym, (size_t)w->cap * sizeof(int));
+        w->len = (int *)realloc(w->len, (size_t)w->cap * sizeof(int));
+        w->prev = (int *)realloc(w->prev, (size_t)w->cap * sizeof(int));
+        w->next = (int *)realloc(w->next, (size_t)w->cap * sizeof(int));
+    }
+    for (int i = 0; i < n; i++) {
+        w->sym[i] = t->byte_sym[word[i]];
+        w->len[i] = 1;
+        w->prev[i] = i - 1;
+        w->next[i] = i + 1 < n ? i + 1 : -1;
+    }
+    w->nh = 0;
+    for (int i = 1; i < n; i++) bpe_pair(t, w, i - 1, i);
+    while (w->nh > 0) {
+        bigram_t g = heap_pop(w);
+        int a = g.left, b = g.right;
+        if (!w->len[a] || !w->len[b] || w->sym[a] != g.ls || w->sym[b] != g.rs || w->next[a] != b) continue; // stale
+        uint64_t v = 0;
+        merge_get(t, (uint64_t)(uint32_t)g.ls << 32 | (uint32_t)g.rs, &v);
+        w->sym[a] = (int)(uint32_t)v;
+        w->len[a] += w->len[b];
+        w->len[b] = 0;
+        int nb = w->next[b];
+        w->next[a] = nb;
+        if (nb >= 0) w->prev[nb] = a;
+        bpe_pair(t, w, w->prev[a], a);
+        bpe_pair(t, w, a, nb);
+    }
+    // a byte whose character is not a token gives nothing, as in llama.cpp
+    for (int i = 0; i >= 0; i = w->next[i])
+        if (w->sym[i] >= 0) ivec_push(ids, w->sym[i]);
+}
+
+// pre-tokenizer split of n bytes of text, then each word through the merges
+static void tok_encode_words(const tok_t *t, const char *s, size_t n, ivec_t *ids, bpe_word_t *w) {
+    // code points (a bad byte is U+FFFD, as in llama.cpp), their classes, and the text again as UTF-8
+    uint32_t *cp = (uint32_t *)malloc((n + 1) * sizeof(uint32_t));
+    uint8_t *k = (uint8_t *)malloc(n + 1);
+    int *off = (int *)malloc((n + 1) * sizeof(int));
+    uint8_t *u = (uint8_t *)malloc(n * 3 + 4);
+    int nc = 0;
+    size_t un = 0;
+    for (size_t i = 0; i < n;) {
+        uint32_t c;
+        i += utf8_cpt((const uint8_t *)s + i, n - i, &c);
+        cp[nc] = c;
+        k[nc] = ucd_class(c);
+        off[nc++] = (int)un;
+        un += (size_t)utf8_put(c, u + un);
+    }
+    off[nc] = (int)un;
+    ivec_t ends = {0};
+    pre_split(t->pre, cp, k, nc, &ends);
+    for (int i = 0, s0 = 0; i < ends.n; s0 = ends.v[i++])
+        tok_bpe_word(t, w, u + off[s0], off[ends.v[i]] - off[s0], ids);
+    free(ends.v);
+    free(cp);
+    free(k);
+    free(off);
+    free(u);
+}
+
+static const char *mem_find(const char *h, size_t hn, const char *nd, size_t nn) {
+    if (!nn || nn > hn) return NULL;
+    for (size_t i = 0; i + nn <= hn; i++)
+        if (h[i] == nd[0] && memcmp(h + i, nd, nn) == 0) return h + i;
+    return NULL;
+}
+
+// BPE as llama.cpp does it: user-defined tokens, the pre-tokenizer split, the merges by rank
+static int *tok_encode_bpe(const tok_t *t, const char *text, int add_bos, int *out_n) {
+    ivec_t ids = {0};
+    if (add_bos && t->bos_id >= 0) ivec_push(&ids, t->bos_id);
+    bpe_word_t w;
+    memset(&w, 0, sizeof(w));
+    size_t n = strlen(text);
+    // fragments (start, end, token or -1): each user-defined token splits the text pieces it occurs in
+    ivec_t fs = {0}, fe = {0}, ft = {0};
+    ivec_push(&fs, 0); ivec_push(&fe, (int)n); ivec_push(&ft, -1);
+    for (int u = 0; u < t->n_user; u++) {
+        const char *s = t->tokens[t->user[u]];
+        size_t sl = strlen(s);
+        ivec_t ns = {0}, ne = {0}, nt = {0};
+        for (int f = 0; f < fs.n; f++) {
+            int a = fs.v[f], b = fe.v[f];
+            if (ft.v[f] < 0) {
+                const char *p;
+                while ((p = mem_find(text + a, (size_t)(b - a), s, sl)) != NULL) {
+                    int at = (int)(p - text);
+                    if (at > a) { ivec_push(&ns, a); ivec_push(&ne, at); ivec_push(&nt, -1); }
+                    ivec_push(&ns, at); ivec_push(&ne, at + (int)sl); ivec_push(&nt, t->user[u]);
+                    a = at + (int)sl;
+                }
+                if (a < b) { ivec_push(&ns, a); ivec_push(&ne, b); ivec_push(&nt, -1); }
+            } else {
+                ivec_push(&ns, a); ivec_push(&ne, b); ivec_push(&nt, ft.v[f]);
+            }
+        }
+        free(fs.v); free(fe.v); free(ft.v);
+        fs = ns; fe = ne; ft = nt;
+    }
+    for (int f = 0; f < fs.n; f++) {
+        if (ft.v[f] >= 0) ivec_push(&ids, ft.v[f]);
+        else tok_encode_words(t, text + fs.v[f], (size_t)(fe.v[f] - fs.v[f]), &ids, &w);
+    }
+    free(fs.v); free(fe.v); free(ft.v);
+    free(w.sym); free(w.len); free(w.prev); free(w.next); free(w.heap); free(w.mapped);
+    if (!ids.v) ids.v = (int *)malloc(sizeof(int));
+    *out_n = ids.n;
+    return ids.v;
 }
 
 static void add_stop(tok_t *t, int id) {
@@ -3631,10 +4791,20 @@ static int tok_load(tok_t *t, gguf_t *g) {
     kv_t *tt = kv_find(g, "tokenizer.ggml.token_type");
     if (tt && tt->kind == KV_INT_ARR) { t->ttype = tt->iarr; t->ttype_n = tt->iarr_n; }
 
-    t->map_cap = 1;
-    while (t->map_cap < (size_t)t->n_tokens * 2) t->map_cap <<= 1;
-    t->map = (uint32_t *)calloc(t->map_cap, sizeof(uint32_t));
-    for (int i = 0; i < t->n_tokens; i++) tok_map_put(t, i);
+    tok_build_map(t);
+
+    // BPE: the merges and the pre-tokenizer (without merges: greedy longest match, as before)
+    kv_t *mk = kv_find(g, "tokenizer.ggml.merges");
+    if (t->is_bpe && mk && mk->kind == KV_STR_ARR && mk->sarr_n > 0) {
+        kv_t *pk = kv_find(g, "tokenizer.ggml.pre");
+        const char *pn = (pk && pk->kind == KV_STR) ? pk->str : NULL;
+        int ignore, pre = pre_from_name(pn, &ignore);
+        if (pre < 0) {
+            printf("[Tokenizer] unknown pre-tokenizer '%s': splitting words like 'default'\n", pn);
+            pre = PRE_DEFAULT;
+        }
+        tok_build_bpe(t, mk, pre, ignore);
+    }
 
     t->bos_id = (int)kv_num(g, "tokenizer.ggml.bos_token_id", -1);
     if (t->bos_id < 0) t->bos_id = tok_lookup(t, "<bos>", 5);
@@ -3685,8 +4855,11 @@ static int tok_load(tok_t *t, gguf_t *g) {
     if (t->tmpl == TMPL_LLAMA3 && t->bos_id >= 0 && !kv_find(g, "tokenizer.ggml.add_bos_token"))
         t->add_bos = 1;
 
+    char kind[64];
+    if (t->has_merges) snprintf(kind, sizeof(kind), "BPE %s, %zu merges", pre_names[t->pre], t->n_merges);
+    else snprintf(kind, sizeof(kind), "%s", t->is_bpe ? "BPE, no merges: longest match" : "SPM");
     printf("[Tokenizer] %d tokens (%s), template=%s, bos=%d add_bos=%d, stops=",
-           t->n_tokens, t->is_bpe ? "BPE" : "SPM", tmpl_names[t->tmpl], t->bos_id, t->add_bos);
+           t->n_tokens, kind, tmpl_names[t->tmpl], t->bos_id, t->add_bos);
     for (int i = 0; i < t->n_stops; i++) printf("%d ", t->stop_ids[i]);
     printf("\n");
     return 0;
@@ -3700,9 +4873,9 @@ static int tok_is_stop(tok_t *t, int id) {
 
 typedef struct { char role[16]; char *content; } msg_t;
 
-// Encode — SPM: replace space with U+2581 | BPE: GPT-2 byte→codepoint map
+// Encode without merges — SPM: replace space with U+2581 | BPE: GPT-2 byte→codepoint map
 // then greedy longest match on bytes in both cases
-static int *tok_encode(tok_t *t, const char *text, int add_bos, int *out_n) {
+static int *tok_encode_greedy(tok_t *t, const char *text, int add_bos, int *out_n) {
     size_t src_n = strlen(text);
     char *buf;
     size_t bn = 0;
@@ -3757,6 +4930,13 @@ static int *tok_encode(tok_t *t, const char *text, int add_bos, int *out_n) {
     free(buf);
     *out_n = n;
     return ids;
+}
+
+// text → token ids. BPE with merges: llama.cpp's way; SPM and BPE without merges: greedy longest
+// match. Control tokens never come from text (the template adds them by id).
+static int *tok_encode(tok_t *t, const char *text, int add_bos, int *out_n) {
+    if (t->has_merges) return tok_encode_bpe(t, text, add_bos, out_n);
+    return tok_encode_greedy(t, text, add_bos, out_n);
 }
 
 // --- building the chat sequence: role tokens are added by id, not as text ---
@@ -4123,6 +5303,11 @@ typedef struct {
     // track the tokens resident in the cache (to reuse the prefix between requests)
     int *seq_ids;  // tokens at positions 0..seq_len-1
     int seq_len;
+    // 1 + the highest position written since the cache last started from position 0: speculative
+    // guesses are written past seq_len, and in a sliding-window ring buffer they replace old entries
+    int kv_end;
+    int n_gpu;     // tensors of this model in VRAM
+    float *vlogits; // forward_verify: the logits after every token of the batch, n_vocab each
 
     // buffers allocated once (zero allocations inside forward)
     float *x, *cur, *q, *k, *v, *attn_out, *ao, *f;
@@ -4533,6 +5718,7 @@ static int model_load(model_t *m, gguf_t *g, int n_ctx) {
                m->n_expert > 0 ? " (MoE experts stay on CPU)" : "",
                g_gpu.n_offloaded - n0, (g_gpu.used - used0) / 1048576.0,
                g_gpu.name, g_gpu.budget / 1048576.0);
+        m->n_gpu = g_gpu.n_offloaded - n0;
         int st = g_gpu.n_skip_type - st0, sm = g_gpu.n_skip_mem - sm0;
         if (st + sm > 0)
             printf("[gpu] %d tensors stay on CPU (%d unsupported type, %d vram full)\n",
@@ -4570,6 +5756,78 @@ static int model_load(model_t *m, gguf_t *g, int n_ctx) {
         printf("[Gemma3] attn_scale=%.4f v_norm=off rope_scale_global=%.4f swa_window=%d\n",
                m->attn_scale, m->rope_scale, m->n_swa);
     return 0;
+}
+
+// ---- unloading (so a program can switch models without restarting) ----
+// Order: model_free, tok_free, gguf_close. The scratch buffers shared by all models
+// (matvec_init_scratch, the GEMM buffers) stay: they only grow and fit any later model.
+
+// memory from alloc_weights
+MAYBE_UNUSED static void free_weights(void *p) {
+#ifdef _WIN32
+    _aligned_free(p);
+#else
+    free(p);
+#endif
+}
+
+// frees what model_load and the forward passes allocated for m (tensor_t pointers point into the
+// gguf_t and are not owned). Works on a partly loaded model too: model_load zeroes m first.
+MAYBE_UNUSED static void model_free(model_t *m) {
+    if (!m) return;
+    for (int i = 0; i < MAX_LAYERS; i++) {
+        layer_t *L = &m->layers[i];
+        void *lb[] = { L->attn_norm, L->q_norm, L->k_norm, L->attn_post_norm, L->bq, L->bk, L->bv,
+                       L->ffn_norm, L->ffn_post_norm, L->ple_post_norm,
+                       m->cache_k[i], m->cache_v[i], m->cache_kq[i], m->cache_vq[i] };
+        for (size_t j = 0; j < sizeof(lb) / sizeof(lb[0]); j++) free(lb[j]);
+    }
+    void *bufs[] = {
+        m->output_norm, m->ple_proj_norm, m->rope_freqs, m->dbg_q, m->dbg_o, m->dbg_scores,
+        m->seq_ids, m->vlogits,
+        m->x, m->cur, m->q, m->k, m->v, m->attn_out, m->ao, m->f, m->gate, m->up, m->ffn_out, m->scores,
+        m->ple_in, m->ple_t, m->ple_t2, m->logits,
+        m->moe_probs, m->moe_w, m->moe_h, m->moe_sel, m->moe_xq, m->moe_xk, m->cand,
+        m->bx, m->bcur, m->bq, m->bk, m->bv, m->batt, m->bao, m->bf, m->bgate, m->bup, m->bffn,
+        m->bscores, m->ascores,
+    };
+    for (size_t i = 0; i < sizeof(bufs) / sizeof(bufs[0]); i++) free(bufs[i]);
+    memset(m, 0, sizeof(*m));
+}
+
+// the tokenizer's own memory (its token strings belong to the gguf_t)
+MAYBE_UNUSED static void tok_free(tok_t *t) {
+    free(t->map);
+    free(t->mkey);
+    free(t->mval);
+    free(t->user);
+    memset(t, 0, sizeof(*t));
+}
+
+// closes a file that gguf_open opened successfully: repacked weights, GPU copies, metadata, mapping
+MAYBE_UNUSED static void gguf_close(gguf_t *g) {
+    for (size_t i = 0; g->tensors && i < g->n_tensors; i++) {
+        tensor_t *t = &g->tensors[i];
+        if (t->rp) free_weights((void *)t->rp);
+        if (t->gpu) {
+            cl.ReleaseMemObject((cl_mem)t->gpu);
+            g_gpu.used -= t->nbytes;
+            g_gpu.n_offloaded--;
+        }
+    }
+    for (size_t i = 0; g->kvs && i < g->n_kvs; i++) {
+        kv_t *kv = &g->kvs[i];
+        free(kv->str);
+        free(kv->iarr);
+        if (kv->sarr) {
+            for (size_t j = 0; j < kv->sarr_n; j++) free(kv->sarr[j]);
+            free(kv->sarr);
+        }
+    }
+    free(g->kvs);
+    free(g->tensors);
+    mmap_close(&g->map);
+    memset(g, 0, sizeof(*g));
 }
 
 // read an embedding row + multiply by sqrt(dim)
@@ -4645,8 +5903,15 @@ static int moe_ffn(model_t *m, layer_t *L, const float *x, float *out) {
 // Forward pass — matches llama.cpp gemma4.cpp and the working Go version
 // =========================================================================
 
+// cache positions pos..pos+n-1 are about to be written
+static void note_write(model_t *m, int pos, int n) {
+    if (pos == 0) m->kv_end = 0;
+    if (pos + n > m->kv_end) m->kv_end = pos + n;
+}
+
 static float *forward(model_t *m, int token, int pos) {
     int n_embd = m->n_embd, n_ple = m->n_ple;
+    note_write(m, pos, 1);
 
     // 1. embedding (× sqrt(n_embd) for Gemma only)
     if (read_embedding(m->tok_embd, token, m->x, n_embd, m->embd_scale) != 0)
@@ -4939,10 +6204,12 @@ static int batch_alloc(model_t *m) {
     return 0;
 }
 
-// one batch of nb tokens at positions pos0..pos0+nb-1; logits for the last one when want_logits
+// one batch of nb tokens at positions pos0..pos0+nb-1. want_logits: 0 none, 1 the last token's in
+// m->logits, 2 every token's in m->vlogits (speculative decoding)
 static int forward_chunk(model_t *m, const int *toks, int nb, int pos0, int want_logits) {
     int E = m->n_embd, LQ = m->ld_q, LKV = m->ld_kv, LF = m->ld_ff;
     float *X = m->bx;
+    note_write(m, pos0, nb);
 
     for (int b = 0; b < nb; b++)
         if (read_embedding(m->tok_embd, toks[b], X + (size_t)b * E, E, m->embd_scale) != 0) return -1;
@@ -5111,6 +6378,21 @@ static int forward_chunk(model_t *m, const int *toks, int nb, int pos0, int want
     }
 
     if (!want_logits) return 0;
+    if (want_logits == 2) {
+        // final norm + LM head + softcap for every token, the head read once
+        int nv = m->n_vocab;
+        for (int b = 0; b < nb; b++) {
+            memcpy(m->bcur + (size_t)b * E, X + (size_t)b * E, E * sizeof(float));
+            rmsnorm_w(m->bcur + (size_t)b * E, m->output_norm, E, m->norm_eps);
+        }
+        if (matmul(m->output, m->bcur, E, m->vlogits, nv, nb) != 0) return -1;
+        if (m->final_softcap > 0.0f) {
+            float cp = m->final_softcap;
+            #pragma omp parallel for schedule(static)
+            for (int64_t i = 0; i < (int64_t)nb * nv; i++) m->vlogits[i] = cp * tanhf(m->vlogits[i] / cp);
+        }
+        return 0;
+    }
     // final norm + LM head + softcap — only the last token's logits are needed
     memcpy(m->x, X + (size_t)(nb - 1) * E, E * sizeof(float));
     rmsnorm_w(m->x, m->output_norm, E, m->norm_eps);
@@ -5140,6 +6422,38 @@ static float *forward_batch(model_t *m, const int *tokens, int n, int pos0) {
         if (forward_chunk(m, tokens + c, nb, pos0 + c, c + nb == n) != 0) return NULL;
     }
     return m->logits;
+}
+
+static int batch_off(void) {
+    const char *be = getenv("FASTGGUF_BATCH");
+    return be && (strcmp(be, "0") == 0 || strcmp(be, "off") == 0);
+}
+
+// whether forward_verify reads the weights once for the whole batch (the speed-up of speculative
+// decoding); not when it would go token by token or through the GPU
+static int batch_verify_fast(const model_t *m) {
+    return !batch_off() && m->n_ple == 0 && m->kvq != 2 && m->n_expert == 0 &&
+           !(m->n_gpu > 0 && g_gpu.state == 1);
+}
+
+// speculative decoding: n (≤ FG_FEW) tokens at positions pos0.. in one batch, with the logits
+// after every one of them in m->vlogits (row b = the prediction for position pos0+b+1). All of
+// them go into the cache; the entries of rejected guesses are simply overwritten later.
+static int forward_verify(model_t *m, const int *tokens, int n, int pos0) {
+    int nv = m->n_vocab;
+    if (n < 1 || n > FG_FEW) return -1;
+    if (!m->vlogits) {
+        m->vlogits = (float *)malloc((size_t)FG_FEW * nv * sizeof(float));
+        if (!m->vlogits) return -1;
+    }
+    if (n == 1 || batch_off() || m->n_ple > 0 || m->kvq == 2 || batch_alloc(m) != 0) {
+        for (int b = 0; b < n; b++) {
+            if (!forward(m, tokens[b], pos0 + b)) return -1;
+            memcpy(m->vlogits + (size_t)b * nv, m->logits, (size_t)nv * sizeof(float));
+        }
+        return 0;
+    }
+    return forward_chunk(m, tokens, n, pos0, 2);
 }
 
 // =========================================================================
@@ -5196,6 +6510,8 @@ static char *read_line(void) {
     if (n == 0) { free(s); return NULL; }
     while (n && (s[n - 1] == '\n' || s[n - 1] == '\r')) n--;
     s[n] = 0;
+    // PowerShell starts text piped into a program with a UTF-8 BOM: it would become extra tokens
+    if (n >= 3 && (uint8_t)s[0] == 0xEF && (uint8_t)s[1] == 0xBB && (uint8_t)s[2] == 0xBF) memmove(s, s + 3, n - 2);
     return s;
 }
 
@@ -5218,8 +6534,216 @@ static char **utf8_argv(int *argc) {
 }
 #endif
 
-// max_tokens <= 0 = unlimited (until a stop token or the context is full)
-static int cmd_chat(const char *path, int n_ctx, int max_tokens, sampler_t *smp) {
+// =========================================================================
+// Speculative decoding with prompt lookup: several tokens per step, no second model.
+// The next tokens are guessed by finding the last few tokens earlier in the conversation and
+// copying what followed them there (code, quotes, lists and edits repeat a lot). The guesses go
+// through the model in one batch with forward_verify, so the weights are read once for all of
+// them, and the sampler then walks the rows: each guess is kept while the token it draws matches,
+// and the first token that does not match is the step's last one. Every token is still drawn by
+// the sampler from the model's own logits, so the reply is the same as token by token (up to the
+// float rounding of the batch kernels, and with the same random draws for the same seed).
+// How many tokens to guess is decided at every step from what was measured so far in the reply:
+// the time of a step with k guesses and how often a guess after an n-token match was right. It
+// takes the k with the most tokens per second — 0 (token by token) when guessing does not pay.
+// =========================================================================
+
+#define SPEC_NGRAM_MAX 4
+#define SPEC_NGRAM_MIN 2
+#define SPEC_MAX_DRAFT (FG_FEW - 1)   // the batch stays on the few-token kernels
+#define SPEC_PRIOR 0.7                // until measured: guesses are right this often
+#define SPEC_EMA 0.15
+
+// most tokens guessed per step: FASTGGUF_SPEC=N (0 / off = token by token); flag (chat --spec N,
+// < 0 = not given) wins over the variable. Off by default where a batch is not faster (GPU, MoE,
+// Gemma 3n/4); forced on, it also runs there (for testing).
+static int spec_draft_len(const model_t *m, int flag) {
+    const char *e = getenv("FASTGGUF_SPEC");
+    int n = flag >= 0 ? flag : e ? atoi(e) : -1;
+    if (n < 0) return batch_verify_fast(m) ? SPEC_MAX_DRAFT : 0;
+    return n > SPEC_MAX_DRAFT ? SPEC_MAX_DRAFT : n;
+}
+
+// up to k tokens that followed the most recent earlier occurrence of the last n tokens of seq
+// (longest n first); a short continuation is extended by looking up again from its end.
+// Returns the number of tokens in out; *first_n = the n of the first match (0: nothing found).
+static int spec_find_draft(const int *seq, int len, int k, int *out, int *first_n) {
+    int cnt = 0;
+    *first_n = 0;
+#define SQ(i) ((i) < len ? seq[i] : out[(i) - len])   // seq followed by the guesses so far
+    while (cnt < k) {
+        int L = len + cnt, from = -1, nf = 0;
+        for (int n = SPEC_NGRAM_MAX; n >= SPEC_NGRAM_MIN && from < 0; n--) {
+            if (L < n + 1) continue;
+            // the most recent earlier occurrence (not the pattern itself at the end)
+            for (int i = L - n - 1; i >= 0; i--) {
+                int j = 0;
+                while (j < n && SQ(i + j) == SQ(L - n + j)) j++;
+                if (j == n) { from = i + n; nf = n; break; }
+            }
+        }
+        if (from < 0) break;
+        if (!*first_n) *first_n = nf;
+        int take = k - cnt < L - from ? k - cnt : L - from;
+        for (int j = 0; j < take; j++) out[cnt + j] = SQ(from + j); // reads only out[< cnt]
+        cnt += take;
+    }
+#undef SQ
+    return cnt;
+}
+
+// what guessing costs and gains, measured during the reply (times < 0 = not measured yet)
+typedef struct {
+    double t_one;                        // seconds per token-by-token step
+    double t_ver[SPEC_MAX_DRAFT + 1];    // seconds per step with k guesses
+    double acc[SPEC_NGRAM_MAX + 1];      // chance that a guess after an n-token match is right
+} spec_tuner_t;
+
+static void spec_tuner_init(spec_tuner_t *t) {
+    t->t_one = -1.0;
+    for (int k = 0; k <= SPEC_MAX_DRAFT; k++) t->t_ver[k] = -1.0;
+    for (int n = 0; n <= SPEC_NGRAM_MAX; n++) t->acc[n] = SPEC_PRIOR;
+}
+
+// estimated time of a step with k guesses: measured, or from the measured cost per guess
+static double spec_cost(const spec_tuner_t *t, int k) {
+    double t1 = t->t_one >= 0 ? t->t_one : 1.0;
+    if (k == 0) return t1;
+    if (t->t_ver[k] >= 0) return t->t_ver[k];
+    double sum = 0.0;
+    int cnt = 0;
+    for (int j = 1; j <= SPEC_MAX_DRAFT; j++)
+        if (t->t_ver[j] >= 0) { double d = (t->t_ver[j] - t1) / j; sum += d > 0 ? d : 0; cnt++; }
+    // nothing measured yet: assume a guess costs half a step
+    return t1 + k * (cnt ? sum / cnt : 0.5 * t1);
+}
+
+// the number of guesses (≤ kmax) with the most expected tokens per second
+static int spec_best_k(spec_tuner_t *t, int n, int kmax) {
+    double a = t->acc[n], best = 1.0 / spec_cost(t, 0), e = 1.0, p = 1.0;
+    int best_k = 0;
+    for (int k = 1; k <= kmax; k++) {
+        p *= a;
+        e += p;   // tokens per step: the guessed run that is right + the model's own next token
+        double r = e / spec_cost(t, k);
+        if (r > best) { best = r; best_k = k; }
+    }
+    // drift back towards the prior so that guessing is tried again later
+    if (best_k == 0) t->acc[n] += 0.02 * (SPEC_PRIOR - t->acc[n]);
+    return best_k;
+}
+
+static void spec_time(double *slot, double v) { *slot = *slot < 0 ? v : *slot + SPEC_EMA * (v - *slot); }
+
+// right: guesses kept, then one wrong guess unless all were kept
+static void spec_result(spec_tuner_t *t, int n, int right, int wrong) {
+    for (int i = 0; i < right; i++) t->acc[n] += SPEC_EMA * (1.0 - t->acc[n]);
+    if (wrong) t->acc[n] -= SPEC_EMA * t->acc[n];
+}
+
+typedef struct { int n_gen, steps, drafted, accepted; } spec_stats_t;
+enum { GEN_STOP, GEN_MAX, GEN_CTX_FULL, GEN_ABORT, GEN_ERROR };
+
+// " | spec: 113/269 guesses kept, 1.60 tok/step" — empty when nothing was guessed
+static const char *spec_summary(const spec_stats_t *st, char *buf, size_t size) {
+    buf[0] = 0;
+    if (st->steps == 0) return buf;
+    int steps = st->n_gen - st->accepted;   // every step ends with one token of the model's own
+    snprintf(buf, size, " | spec: %d/%d guesses kept, %.2f tok/step", st->accepted, st->drafted,
+             (double)st->n_gen / (steps > 0 ? steps : 1));
+    return buf;
+}
+
+// generates the reply. Before: m->logits = the logits after hist[0..*n_hist) (the cache contents,
+// hist[p] at position p; room for n_ctx). on_tok gets each reply token (not the stop token) and
+// returns 0 to stop. max <= 0: no limit. n_draft = most guesses per step (0: token by token).
+// After: *n_hist = the cache length (the reply except possibly its last token, never fed back).
+// Returns GEN_*.
+static int spec_generate(model_t *m, tok_t *tk, sampler_t *sp, int *hist, int *n_hist, int max,
+                         int n_draft, int (*on_tok)(void *ctx, int tok), void *ctx, spec_stats_t *st) {
+    int n_ctx = m->n_ctx, nv = m->n_vocab, pos = *n_hist, end = GEN_STOP;
+    int draft[SPEC_MAX_DRAFT], batch[SPEC_MAX_DRAFT + 1];
+    if (n_draft > SPEC_MAX_DRAFT) n_draft = SPEC_MAX_DRAFT;
+    memset(st, 0, sizeof(*st));
+    spec_tuner_t tu;
+    spec_tuner_init(&tu);
+    int fixed = getenv("FASTGGUF_SPEC_FIXED") != NULL; // always the full length (to measure costs)
+
+    int cur = sample_next(sp, tk, m->logits, nv, hist, pos);
+    for (;;) {
+        if (tok_is_stop(tk, cur)) { end = GEN_STOP; break; }
+        if (!on_tok(ctx, cur)) { end = GEN_ABORT; break; }
+        st->n_gen++;
+        if (max > 0 && st->n_gen >= max) { end = GEN_MAX; break; }
+        if (pos >= n_ctx) { end = GEN_CTX_FULL; break; }
+        hist[pos] = cur;
+        // guesses must fit in the context, and there is no point guessing past max_tokens
+        int kmax = n_draft;
+        if (kmax > n_ctx - pos - 1) kmax = n_ctx - pos - 1;
+        if (max > 0 && kmax > max - st->n_gen - 1) kmax = max - st->n_gen - 1;
+        int nd = 0, ng = 0;
+        if (kmax > 0) {
+            nd = spec_find_draft(hist, pos + 1, kmax, draft, &ng);
+            if (ng > 0 && !fixed) {
+                int k = spec_best_k(&tu, ng, nd);
+                if (nd > k) nd = k;
+            }
+        }
+
+        double t0 = now_sec();
+        if (nd == 0) {
+            if (!forward(m, cur, pos)) { end = GEN_ERROR; break; }
+            spec_time(&tu.t_one, now_sec() - t0);
+            pos++;
+            cur = sample_next(sp, tk, m->logits, nv, hist, pos);
+            continue;
+        }
+
+        batch[0] = cur;
+        memcpy(batch + 1, draft, (size_t)nd * sizeof(int));
+        if (forward_verify(m, batch, nd + 1, pos) != 0) { end = GEN_ERROR; break; }
+        spec_time(&tu.t_ver[nd], now_sec() - t0);
+        pos++;
+        st->steps++;
+        st->drafted += nd;
+        // row j predicts the token after batch[j]: keep guesses while they match
+        end = -1;
+        for (int j = 0; j <= nd; j++) {
+            int t = sample_next(sp, tk, m->vlogits + (size_t)j * nv, nv, hist, pos);
+            if (j == nd || t != draft[j]) {
+                spec_result(&tu, ng, j, j < nd);
+                cur = t;   // not in the cache yet: fed back by the next step
+                break;
+            }
+            // the guess was right: it is already in the cache at this position
+            if (tok_is_stop(tk, t)) { end = GEN_STOP; break; }
+            if (!on_tok(ctx, t)) { end = GEN_ABORT; break; }
+            st->n_gen++;
+            st->accepted++;
+            hist[pos++] = t;
+            if (max > 0 && st->n_gen >= max) { end = GEN_MAX; break; }
+        }
+        if (end >= 0) break;
+    }
+    *n_hist = pos;
+    if (getenv("FASTGGUF_SPEC_DEBUG")) {
+        printf("\n[spec-debug] ms/step: 1 token %.1f | +k guesses", tu.t_one * 1e3);
+        for (int k = 1; k <= SPEC_MAX_DRAFT; k++) printf(" %.1f", tu.t_ver[k] * 1e3);
+        printf(" | right after an n=%d..%d match:", SPEC_NGRAM_MIN, SPEC_NGRAM_MAX);
+        for (int n = SPEC_NGRAM_MIN; n <= SPEC_NGRAM_MAX; n++) printf(" %.2f", tu.acc[n]);
+        printf("\n");
+    }
+    return end;
+}
+
+static int chat_print_tok(void *ctx, int tok) {
+    tok_print((tok_t *)ctx, tok);
+    fflush(stdout);
+    return 1;
+}
+
+// max_tokens <= 0 = unlimited (until a stop token or the context is full); spec < 0 = default
+static int cmd_chat(const char *path, int n_ctx, int max_tokens, sampler_t *smp, int spec) {
     gguf_t g;
     if (gguf_open(&g, path) != 0) return 2;
     tok_t tk;
@@ -5238,6 +6762,9 @@ static int cmd_chat(const char *path, int n_ctx, int max_tokens, sampler_t *smp)
         printf("[Sampler] temp=%.2f top_k=%d top_p=%.2f", smp->temp, smp->top_k, smp->top_p);
     printf(" repeat_penalty=%.2f (last %d) max_tokens=%d seed=%llu\n", smp->repeat_penalty,
            smp->repeat_last_n, max_tokens, (unsigned long long)smp->rng);
+    int n_draft = spec_draft_len(m, spec);
+    if (n_draft > 0)
+        printf("[Spec] up to %d tokens guessed per step from the conversation (--spec 0 = off)\n", n_draft);
     printf("Type your message, /reset for a new conversation, or /exit to quit\n");
 
     int pos = 0; // conversation length in the KV cache — persists between messages until /reset
@@ -5289,29 +6816,18 @@ static int cmd_chat(const char *path, int n_ctx, int max_tokens, sampler_t *smp)
         if (!logits) { printf("\n[ERROR in prompt - conversation reset]\n"); pos = 0; continue; }
         double t_prompt = now_sec() - t0;
 
+        // the reply — several tokens per step when the guesses from the conversation are right
         double t1 = now_sec();
-        int n_gen = 0;
-        for (int i = 0; max_tokens <= 0 || i < max_tokens; i++) {
-            int next = sample_next(smp, &tk, logits, m->n_vocab, hist, pos);
-            if (tok_is_stop(&tk, next)) break;
-            tok_print(&tk, next);
-            fflush(stdout);
-            n_gen++;
-            if (pos >= n_ctx) { out_flush_pending(); printf("\n[context full]"); break; }
-            logits = forward(m, next, pos);
-            if (!logits) {
-                out_flush_pending();
-                printf("\n[ERROR in gen - conversation reset]\n");
-                pos = 0;
-                break;
-            }
-            hist[pos++] = next;
-        }
+        spec_stats_t st;
+        int end = spec_generate(m, &tk, smp, hist, &pos, max_tokens, n_draft, chat_print_tok, &tk, &st);
         out_flush_pending();
+        if (end == GEN_CTX_FULL) printf("\n[context full]");
+        if (end == GEN_ERROR) { printf("\n[ERROR in gen - conversation reset]\n"); pos = 0; }
         double t_gen = now_sec() - t1;
-        printf("\n[prompt: %.1fs (%.2f tok/s) | gen: %d tok @ %.2f tok/s]\n",
+        char sbuf[96];
+        printf("\n[prompt: %.1fs (%.2f tok/s) | gen: %d tok @ %.2f tok/s%s]\n",
                t_prompt, n_ids / (t_prompt > 0 ? t_prompt : 1),
-               n_gen, n_gen / (t_gen > 0 ? t_gen : 1));
+               st.n_gen, st.n_gen / (t_gen > 0 ? t_gen : 1), spec_summary(&st, sbuf, sizeof(sbuf)));
     }
     return 0;
 }
@@ -5356,6 +6872,49 @@ static int cmd_inspect(const char *path) {
             printf("%llu%s", (unsigned long long)t->ne[j], j + 1 < t->n_dims ? "," : "");
         printf("]\n");
     }
+    return 0;
+}
+
+// the token ids of a text (the arguments from `from` on, or all of stdin), without BOS or template
+MAYBE_UNUSED static int cmd_tokenize(const char *path, int argc, char **argv, int from) {
+    gguf_t g;
+    if (gguf_open_ex(&g, path, 1) != 0) return 2;
+    tok_t tk;
+    if (tok_load(&tk, &g) != 0) return 2;
+    size_t n = 0, cap = 4096;
+    char *text = (char *)malloc(cap);
+    if (from < argc) {
+        for (int i = from; i < argc; i++) {
+            size_t l = strlen(argv[i]);
+            while (n + l + 2 > cap) { cap *= 2; text = (char *)realloc(text, cap); }
+            if (i > from) text[n++] = ' ';
+            memcpy(text + n, argv[i], l);
+            n += l;
+        }
+    } else {
+#ifdef _WIN32
+        _setmode(_fileno(stdin), _O_BINARY); // keep \r\n as it is
+#endif
+        size_t got;
+        while ((got = fread(text + n, 1, cap - n - 1, stdin)) > 0) {
+            n += got;
+            if (cap - n < 2) { cap *= 2; text = (char *)realloc(text, cap); }
+        }
+    }
+    text[n] = 0;
+    const char *s = text;
+    if (n >= 3 && (uint8_t)s[0] == 0xEF && (uint8_t)s[1] == 0xBB && (uint8_t)s[2] == 0xBF) s += 3; // PowerShell's BOM
+    double t0 = now_sec();
+    int k = 0;
+    int *ids = tok_encode(&tk, s, 0, &k);
+    double ms = (now_sec() - t0) * 1e3;
+    printf("%d tokens from %zu bytes in %.2f ms\n", k, strlen(s), ms);
+    for (int i = 0; i < k; i++) printf(i ? " %d" : "%d", ids[i]);
+    printf("\n");
+    free(ids);
+    free(text);
+    tok_free(&tk);
+    gguf_close(&g);
     return 0;
 }
 
@@ -5475,7 +7034,293 @@ static int test_sampler(void) {
 }
 
 // Self-test: compare the AVX2 kernel against the scalar path and against dequantization
-static int cmd_selftest(void) {
+// =========================================================================
+// Tokenizer self-test (as RUST/src/toktest.rs): llama.cpp's Unicode classes, the pre-tokenizer
+// splits of a few texts and the merge order on a tiny vocabulary; with a model (`fastgguf selftest
+// model.gguf`), a few fixed texts must give the token ids llama.cpp gives (taken from bitnet.cpp's
+// llama-completion --verbose-prompt for Llama 3.2, Qwen2.5 and BitNet b1.58 2B-4T)
+// =========================================================================
+
+static void tt_report(const char *name, int ok, const char *detail, int *fails) {
+    printf("%-28s %s %s\n", name, detail, ok ? "OK" : "FAIL");
+    if (!ok) (*fails)++;
+}
+
+// the words of a text after the pre-tokenizer, against the expected ones (want ends with NULL)
+static int tt_words(int pre, const char *text, const char *const *want, int *n_words) {
+    size_t n = strlen(text);
+    uint32_t *cp = (uint32_t *)malloc((n + 1) * sizeof(uint32_t));
+    uint8_t *k = (uint8_t *)malloc(n + 1);
+    int nc = 0;
+    for (size_t i = 0; i < n;) {
+        i += utf8_cpt((const uint8_t *)text + i, n - i, &cp[nc]);
+        k[nc] = ucd_class(cp[nc]);
+        nc++;
+    }
+    ivec_t ends = {0};
+    pre_split(pre, cp, k, nc, &ends);
+    int ok = 1, w = 0;
+    for (int i = 0, s = 0; i < ends.n; s = ends.v[i++], w++) {
+        char buf[256];
+        int bl = 0;
+        for (int j = s; j < ends.v[i] && bl < 240; j++) bl += utf8_put(cp[j], (uint8_t *)buf + bl);
+        buf[bl] = 0;
+        if (!want[w] || strcmp(buf, want[w]) != 0) ok = 0;
+        if (!want[w]) break;
+    }
+    if (ok && want[w]) ok = 0;
+    *n_words = ends.n;
+    free(ends.v);
+    free(cp);
+    free(k);
+    return ok;
+}
+
+// a BPE tokenizer of a vocabulary and its merges, with nothing else
+static void tok_from_vocab(tok_t *t, char **tokens, int n, char **merges, int nm, int pre, int ignore) {
+    memset(t, 0, sizeof(*t));
+    t->tokens = tokens;
+    t->n_tokens = n;
+    t->is_bpe = 1;
+    t->bos_id = -1;
+    bpe_byte_maps(t);
+    tok_build_map(t);
+    kv_t mk;
+    memset(&mk, 0, sizeof(mk));
+    mk.kind = KV_STR_ARR;
+    mk.sarr = merges;
+    mk.sarr_n = (size_t)nm;
+    tok_build_bpe(t, &mk, pre, ignore);
+}
+
+static int tt_encode_is(tok_t *t, const char *text, const int *want, int nwant, char *detail) {
+    int n = 0;
+    int *ids = tok_encode(t, text, 0, &n);
+    int ok = n == nwant;
+    for (int i = 0; ok && i < n; i++) ok = ids[i] == want[i];
+    size_t l = strlen(detail);
+    snprintf(detail + l, 200 - l, "[");
+    for (int i = 0; i < n; i++) { l = strlen(detail); snprintf(detail + l, 200 - l, i ? ", %d" : "%d", ids[i]); }
+    l = strlen(detail);
+    snprintf(detail + l, 200 - l, "] ");
+    free(ids);
+    return ok;
+}
+
+static void toktest_basic(int *fails) {
+    // classes: 1 letter, 2 number, 4 punctuation, 8 whitespace
+    static const struct { uint32_t cp; uint8_t k; } cls[] = {
+        {'a', 1}, {'Z', 1}, {'5', 2}, {' ', 8}, {'\t', 8}, {'\n', 8}, {'!', 4}, {'\'', 4}, {'_', 4}, {'$', 0}, {'`', 0},
+        {'+', 0}, {0xA0, 8}, {0x3000, 8}, {0xE9, 1}, {0x4E2D, 1}, {0xB2, 2}, {0x662, 2}, {0x2014, 4},
+        {0x201C, 4}, {0x20AC, 0}, {0x1F642, 0}, {0x301, 0}, {0x10FFFF, 0},
+    };
+    int ncls = (int)(sizeof(cls) / sizeof(cls[0])), bad = 0;
+    char detail[200] = "";
+    for (int i = 0; i < ncls; i++)
+        if (ucd_class(cls[i].cp) != cls[i].k) { bad++; size_t l = strlen(detail); snprintf(detail + l, 200 - l, "U+%04X ", (unsigned)cls[i].cp); }
+    char d2[240];
+    snprintf(d2, sizeof(d2), "%d code points, wrong: %s", ncls, detail);
+    tt_report("unicode classes", bad == 0, d2, fails);
+
+    static const char *text = "I'M sure  we'll\n\n 123456 x\xc2\xb2!!\t";
+    static const char *const w_llama3[] = { "I", "'M", " sure", " ", " we", "'ll", "\n\n", " ", "123", "456", " x", "\xc2\xb2", "!!", "\t", NULL };
+    static const char *const w_qwen2[] = { "I", "'M", " sure", " ", " we", "'ll", "\n\n", " ", "1", "2", "3", "4", "5", "6", " x", "\xc2\xb2", "!!", "\t", NULL };
+    static const char *const w_gpt2[] = { "I", "'", "M", " sure", " ", " we", "'ll", "\n\n", " 123456", " x", "\xc2\xb2", "!!", "\t", NULL };
+    static const char *const w_default[] = { "I", "'", "M", " sure", " ", " we", "'", "ll", "\n\n", " ", "123", "456", " x", "\xc2\xb2", "!!", "\t", NULL };
+    static const char *const w_crlf[] = { "a", " \r\n", " ", " b", "   ", NULL };
+    struct { int pre; const char *text; const char *const *want; } cases[] = {
+        { PRE_LLAMA3, text, w_llama3 }, { PRE_QWEN2, text, w_qwen2 }, { PRE_GPT2, text, w_gpt2 },
+        { PRE_DEFAULT, text, w_default }, { PRE_LLAMA3, "a \r\n  b   ", w_crlf },
+    };
+    for (int i = 0; i < 5; i++) {
+        int nw = 0, ok = tt_words(cases[i].pre, cases[i].text, cases[i].want, &nw);
+        char name[64], d[64];
+        snprintf(name, sizeof(name), "pre-tokenizer %s", pre_names[cases[i].pre]);
+        snprintf(d, sizeof(d), "%d words", nw);
+        tt_report(name, ok, d, fails);
+    }
+
+    // merges on a vocabulary of a few letters: the lowest rank first, then the leftmost pair
+    char *vocab[] = { "a", "b", "c", "ab", "bc", "abc", "aa", "aaa", "abcd", "d" };
+    char *m1[] = { "b c", "a b", "a bc" }, *m2[] = { "a b", "b c", "a bc" }, *m3[] = { "a a" }, *m4[] = { "a b" };
+    tok_t t;
+    int ok = 1;
+    char d[200] = "";
+    static const int r1[] = { 5 }, r2[] = { 3, 2 }, r3[] = { 6, 0 }, r4[] = { 8 }, r5[] = { 3, 2, 9 };
+    tok_from_vocab(&t, vocab, 10, m1, 3, PRE_GPT2, 0); ok &= tt_encode_is(&t, "abc", r1, 1, d); tok_free(&t);
+    tok_from_vocab(&t, vocab, 10, m2, 3, PRE_GPT2, 0); ok &= tt_encode_is(&t, "abc", r2, 2, d); tok_free(&t);
+    tok_from_vocab(&t, vocab, 10, m3, 1, PRE_GPT2, 0); ok &= tt_encode_is(&t, "aaa", r3, 2, d); tok_free(&t);
+    tok_from_vocab(&t, vocab, 10, m4, 1, PRE_LLAMA3, 1); ok &= tt_encode_is(&t, "abcd", r4, 1, d); tok_free(&t);
+    tok_from_vocab(&t, vocab, 10, m4, 1, PRE_LLAMA3, 0); ok &= tt_encode_is(&t, "abcd", r5, 3, d); tok_free(&t);
+    tt_report("BPE merge order", ok, d, fails);
+}
+
+static const char *toktest_texts[5] = {
+    "Transistors aren't magic: they're switches. I'M sure we'll see 3 of them\xe2\x80\x94maybe more! \"Don't\" panic, it's FINE'S end.", // prose
+    "fn main() {\n    let x = vec![1, 2, 3]; // <tool_call> here\n\tif x.len() >= 2 && y != \"a\\n\" { return Ok(()); }\n    x.iter().map(|v| v * 2).sum::<i32>()\n}", // code
+    "In 2024, 1234567 people paid $3.14 (or 12,345.678\xe2\x82\xac) each; call 555-0199 at 10:30pm. 0.5% of 1e-9 is 3x less than v2.0.1", // numbers
+    "Caf\xc3\xa9 na\xc3\xafve \xe2\x80\x94 \xe2\x80\x9cquotes\xe2\x80\x9d \xe2\x80\xa6 \xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e\xe3\x81\xae\xe3\x83\x86\xe3\x82\xad\xe3\x82\xb9\xe3\x83\x88, \xe4\xb8\xad\xe6\x96\x87, \xed\x95\x9c\xea\xb5\xad\xec\x96\xb4, \xd0\x9f\xd1\x80\xd0\xb8\xd0\xb2\xd0\xb5\xd1\x82 \xd0\xbc\xd0\xb8\xd1\x80! \xd9\x85\xd8\xb1\xd8\xad\xd8\xa8\xd8\xa7 \xf0\x9f\x99\x82\xf0\x9f\x91\x8d\xf0\x9f\x8f\xbd x\xc2\xb2 \xc2\xbd \xd9\xa2\xd9\xa0\xd9\xa2\xd9\xa4 \xc2\xa0nbsp", // unicode
+    "a  b   c\t\td\n\n\ne  \n  f   \r\n g     \n\n   end   ", // spaces
+};
+static const int toktest_llama3_prose[] = {
+    3246, 380, 1105, 7784, 956, 11204, 25, 814, 2351, 32267, 13, 358, 28703, 2771, 584, 3358,
+    1518, 220, 18, 315, 1124, 2345, 37860, 810, 0, 330, 8161, 956, 1, 22743, 11, 433,
+    596, 435, 4069, 13575, 842, 13,
+    -1};
+static const int toktest_llama3_code[] = {
+    8998, 1925, 368, 341, 262, 1095, 865, 284, 7638, 21362, 16, 11, 220, 17, 11, 220,
+    18, 5378, 443, 366, 14506, 13735, 29, 1618, 198, 748, 865, 19970, 368, 2669, 220, 17,
+    1024, 379, 976, 330, 64, 1734, 1, 314, 471, 7777, 5175, 1237, 457, 262, 865, 20036,
+    1020, 2235, 23236, 85, 91, 348, 353, 220, 17, 570, 1264, 28738, 72, 843, 19485, 92,
+    -1};
+static const int toktest_llama3_numbers[] = {
+    644, 220, 2366, 19, 11, 220, 4513, 10961, 22, 1274, 7318, 400, 18, 13, 975, 320,
+    269, 220, 717, 11, 12901, 13, 17458, 15406, 8, 1855, 26, 1650, 220, 14148, 12, 18089,
+    24, 520, 220, 605, 25, 966, 5298, 13, 220, 15, 13, 20, 4, 315, 220, 16,
+    68, 12, 24, 374, 220, 18, 87, 2753, 1109, 348, 17, 13, 15, 13, 16,
+    -1};
+static const int toktest_llama3_unicode[] = {
+    34, 2642, 978, 95980, 588, 2001, 1054, 54382, 863, 4696, 105180, 102158, 16144, 57933, 62903, 71634,
+    11, 73958, 17161, 11, 104008, 32179, 11, 80584, 28089, 8341, 115388, 0, 111895, 103645, 28584, 9468,
+    239, 235, 9468, 237, 121, 865, 30556, 220, 27154, 220, 110546, 109321, 110546, 124079, 220, 4194,
+    5792,
+    -1};
+static const int toktest_llama3_spaces[] = {
+    64, 220, 293, 256, 272, 197, 2765, 1432, 68, 2355, 220, 282, 20959, 342, 75625, 256,
+    842, 262,
+    -1};
+static const int toktest_qwen2_prose[] = {
+    3167, 380, 1087, 7629, 944, 10963, 25, 807, 2299, 31167, 13, 358, 27603, 2704, 582, 3278,
+    1490, 220, 18, 315, 1105, 2293, 36760, 803, 0, 330, 8002, 944, 1, 21975, 11, 432,
+    594, 434, 3981, 13272, 835, 13,
+    -1};
+static const int toktest_qwen2_code[] = {
+    8822, 1887, 368, 341, 262, 1077, 856, 284, 7486, 20703, 16, 11, 220, 17, 11, 220,
+    18, 5265, 442, 220, 151657, 1588, 198, 743, 856, 19406, 368, 2604, 220, 17, 1009, 379,
+    961, 330, 64, 1699, 1, 314, 470, 7622, 5065, 1215, 456, 262, 856, 19471, 1005, 2186,
+    22428, 85, 91, 348, 353, 220, 17, 568, 1242, 27638, 72, 18, 17, 18949, 92,
+    -1};
+static const int toktest_qwen2_numbers[] = {
+    641, 220, 17, 15, 17, 19, 11, 220, 16, 17, 18, 19, 20, 21, 22, 1251,
+    7171, 400, 18, 13, 16, 19, 320, 269, 220, 16, 17, 11, 18, 19, 20, 13,
+    21, 22, 23, 15056, 8, 1817, 26, 1618, 220, 20, 20, 20, 12, 15, 16, 24,
+    24, 518, 220, 16, 15, 25, 18, 15, 5187, 13, 220, 15, 13, 20, 4, 315,
+    220, 16, 68, 12, 24, 374, 220, 18, 87, 2686, 1091, 348, 17, 13, 15, 13,
+    16,
+    -1};
+static const int toktest_qwen2_unicode[] = {
+    34, 2577, 963, 94880, 586, 1959, 1036, 53282, 854, 4593, 75402, 21894, 102819, 15767, 56833, 61803,
+    70534, 11, 72858, 16744, 11, 130092, 31079, 11, 79484, 26991, 8178, 137144, 0, 23364, 126860, 124671,
+    27484, 144349, 145375, 856, 29456, 220, 26062, 220, 149, 95, 149, 254, 149, 95, 149, 97,
+    220, 4102, 5674,
+    -1};
+static const int toktest_qwen2_spaces[] = {
+    64, 220, 293, 256, 272, 197, 2698, 1406, 68, 2303, 220, 282, 20338, 342, 74525, 256,
+    835, 262,
+    -1};
+static const int toktest_bitnet_prose[] = {
+    3246, 380, 1105, 7784, 6, 83, 11204, 25, 814, 6, 265, 32267, 13, 358, 6, 44,
+    2771, 584, 6, 657, 1518, 220, 18, 315, 1124, 2345, 37860, 810, 0, 220, 1, 8161,
+    6, 83, 1, 22743, 11, 433, 6, 82, 435, 4069, 6, 50, 842, 13,
+    -1};
+static const int toktest_bitnet_code[] = {
+    8998, 1925, 368, 220, 90, 198, 262, 1095, 865, 220, 28, 7638, 21362, 16, 11, 220,
+    17, 11, 220, 18, 5378, 220, 322, 220, 27, 14506, 62, 6797, 29, 1618, 198, 197,
+    333, 865, 13, 2963, 368, 220, 10123, 220, 17, 220, 7827, 379, 220, 5947, 220, 1,
+    64, 59, 77, 1, 220, 90, 471, 7777, 5175, 1237, 220, 92, 198, 262, 865, 13,
+    2058, 1020, 2235, 23236, 85, 91, 348, 220, 9, 220, 17, 570, 1264, 28738, 72, 843,
+    13867, 198, 92,
+    -1};
+static const int toktest_bitnet_numbers[] = {
+    644, 220, 2366, 19, 11, 220, 4513, 10961, 22, 1274, 7318, 220, 3, 18, 13, 975,
+    220, 7, 269, 220, 717, 11, 12901, 13, 17458, 15406, 8, 1855, 26, 1650, 220, 14148,
+    12, 18089, 24, 520, 220, 605, 25, 966, 5298, 13, 220, 15, 13, 20, 4, 315,
+    220, 16, 68, 12, 24, 374, 220, 18, 87, 2753, 1109, 348, 17, 13, 15, 13,
+    16,
+    -1};
+static const int toktest_bitnet_unicode[] = {
+    34, 2642, 978, 95980, 588, 220, 2345, 220, 2118, 54382, 863, 220, 1981, 105180, 102158, 16144,
+    57933, 62903, 71634, 11, 73958, 17161, 11, 104008, 32179, 11, 80584, 28089, 8341, 115388, 0, 111895,
+    103645, 28584, 9468, 239, 235, 9468, 237, 121, 865, 30556, 220, 27154, 220, 110546, 109321, 110546,
+    124079, 220, 4194, 5792,
+    -1};
+static const int toktest_bitnet_spaces[] = {
+    64, 220, 293, 256, 272, 197, 197, 67, 271, 198, 68, 2355, 220, 282, 20959, 342,
+    75625, 256, 842, 262,
+    -1};
+
+static const int *const toktest_llama3[5] = { toktest_llama3_prose, toktest_llama3_code, toktest_llama3_numbers, toktest_llama3_unicode, toktest_llama3_spaces };
+static const int *const toktest_qwen2[5] = { toktest_qwen2_prose, toktest_qwen2_code, toktest_qwen2_numbers, toktest_qwen2_unicode, toktest_qwen2_spaces };
+static const int *const toktest_bitnet[5] = { toktest_bitnet_prose, toktest_bitnet_code, toktest_bitnet_numbers, toktest_bitnet_unicode, toktest_bitnet_spaces };
+
+// fixed texts → llama.cpp's ids, for the vocabularies they were taken from
+static void toktest_model(const char *path, int *fails) {
+    static const struct {
+        const char *name;
+        int pre;
+        int probe_id[2];
+        const char *probe[2]; // tokens that tell the vocabulary apart (GPT-2 characters)
+        const int *const *ids;
+    } sets[3] = {
+        { "Llama 3", PRE_LLAMA3, { 1380, 3246 }, { "\xc4\xa0trans", "Trans" }, toktest_llama3 },
+        { "Qwen2", PRE_QWEN2, { 3167, 151657 }, { "Trans", "<tool_call>" }, toktest_qwen2 },
+        // BitNet b1.58 2B-4T: the Llama 3 vocabulary without tokenizer.ggml.pre
+        { "BitNet", PRE_DEFAULT, { 1380, 3246 }, { "\xc4\xa0trans", "Trans" }, toktest_bitnet },
+    };
+    static const char *labels[5] = { "prose", "code", "numbers", "unicode", "spaces" };
+    gguf_t g;
+    tok_t tk;
+    if (gguf_open_ex(&g, path, 1) != 0) { tt_report("tokenizer", 0, path, fails); return; }
+    if (tok_load(&tk, &g) != 0) { tt_report("tokenizer", 0, path, fails); gguf_close(&g); return; }
+    int si = -1;
+    for (int s = 0; s < 3 && si < 0; s++) {
+        if (!tk.has_merges || tk.pre != sets[s].pre) continue;
+        int ok = 1;
+        for (int j = 0; j < 2; j++)
+            ok &= sets[s].probe_id[j] < tk.n_tokens && strcmp(tk.tokens[sets[s].probe_id[j]], sets[s].probe[j]) == 0;
+        if (ok) si = s;
+    }
+    if (si < 0) {
+        printf("tokenizer %s: no reference ids for this vocabulary\n", path);
+    } else {
+        for (int i = 0; i < 5; i++) {
+            const int *want = sets[si].ids[i];
+            int nw = 0;
+            while (want[nw] >= 0) nw++;
+            int n = 0;
+            int *got = tok_encode(&tk, toktest_texts[i], 0, &n);
+            int at = 0;
+            while (at < n && at < nw && got[at] == want[at]) at++;
+            char name[64], d[96];
+            snprintf(name, sizeof(name), "tokens %s %s", sets[si].name, labels[i]);
+            if (at == n && n == nw) snprintf(d, sizeof(d), "%d tokens = llama.cpp", n);
+            else snprintf(d, sizeof(d), "%d tokens, llama.cpp %d; first difference at %d", n, nw, at);
+            tt_report(name, at == n && n == nw, d, fails);
+            free(got);
+        }
+        // speed: all the texts 30 times over (~4000 tokens)
+        size_t len = 0;
+        for (int i = 0; i < 5; i++) len += strlen(toktest_texts[i]) + 1;
+        char *big = (char *)malloc(len * 30 + 1), *p = big;
+        for (int r = 0; r < 30; r++)
+            for (int i = 0; i < 5; i++) { size_t l = strlen(toktest_texts[i]); memcpy(p, toktest_texts[i], l); p += l; *p++ = ' '; }
+        *p = 0;
+        double t0 = now_sec();
+        int n = 0;
+        int *ids = tok_encode(&tk, big, 0, &n);
+        double ms = (now_sec() - t0) * 1e3;
+        char name[64], d[96];
+        snprintf(name, sizeof(name), "tokenize speed %s", sets[si].name);
+        snprintf(d, sizeof(d), "%d tokens in %.1f ms", n, ms);
+        tt_report(name, ms < 200.0, d, fails);
+        free(ids);
+        free(big);
+    }
+    tok_free(&tk);
+    gguf_close(&g);
+}
+
+static int cmd_selftest(int argc, char **argv, int from) {
     printf("kernels: %s\n", FG_CPU_BUILD);
     srand(42);
     int n = 1024, nb = n / 32;
@@ -5781,7 +7626,55 @@ static int cmd_selftest(void) {
         printf("Q4_K  repacked 8-row kernel vs single: rel_err=%.2e, GEMM unpack %s %s\n", rel,
                umax == 0 ? "identical" : "DIFFERENT", ok ? "OK" : "FAIL");
         if (!ok) fails++;
+
+        // a few tokens at once (speculative decoding) through matmul on the repacked tensor
+        {
+            tensor_t t;
+            memset(&t, 0, sizeof(t));
+            t.type = T_Q4_K; t.n_dims = 2; t.ne[0] = (uint64_t)cols; t.ne[1] = (uint64_t)rows;
+            t.data = w; t.nbytes = stride * rows; t.rp = (const uint8_t *)rpk;
+            matvec_init_scratch(cols);
+            int ldx = cols + 5, ldy = rows + 3;
+            double fe = 0;
+            for (int nb = 2; nb <= FG_FEW; nb += FG_FEW - 2) {
+                float *xs = (float *)malloc((size_t)nb * ldx * sizeof(float));
+                float *ys = (float *)malloc((size_t)nb * ldy * sizeof(float));
+                for (int i = 0; i < nb * ldx; i++) xs[i] = (float)(rand() % 2000 - 1000) / 500.0f;
+                matmul(&t, xs, ldx, ys, ldy, nb);
+                for (int b = 0; b < nb; b++) {
+                    quantize_q8k(xs + (size_t)b * ldx, xk, cols);
+                    for (int r = 0; r < rows; r++) {
+                        float ref = dot_q4_K_q8k(w + (uint64_t)r * stride, xk, nbl);
+                        double e = fabs(ref - ys[(size_t)b * ldy + r]) / (fabs(ref) + 1.0);
+                        if (e > fe) fe = e;
+                    }
+                }
+                free(xs); free(ys);
+            }
+            printf("Q4_K  repacked few-token matmul vs single: rel_err=%.2e %s\n", fe, fe < 1e-5 ? "OK" : "FAIL");
+            if (fe >= 1e-5) fails++;
+        }
         free(w); free(x); free(xk); free(rpk);
+    }
+
+    // --- speculative decoding: the guesses copied from the conversation ---
+    {
+        int d[8], n, c, ok = 1;
+        static const int s1[] = { 1, 2, 3, 4, 5, 9, 1, 2 };          // the 2-token match goes on 3 4 5
+        c = spec_find_draft(s1, 8, 3, d, &n);
+        ok &= c == 3 && n == 2 && d[0] == 3 && d[1] == 4 && d[2] == 5;
+        static const int s2[] = { 1, 2, 6, 7, 1, 2, 8, 0, 7, 1, 2 };  // the longest match wins: "7 1 2" → 8
+        c = spec_find_draft(s2, 11, 1, d, &n);
+        ok &= c == 1 && n == 3 && d[0] == 8;
+        static const int s3[] = { 5, 6, 5, 6 };                      // a short continuation is extended
+        c = spec_find_draft(s3, 4, 4, d, &n);
+        ok &= c == 4 && n > 0;
+        for (int i = 0; i < c; i++) ok &= d[i] == 5 || d[i] == 6;
+        static const int s4[] = { 1, 2, 3, 4 };                      // nothing repeated: no guess
+        c = spec_find_draft(s4, 4, 4, d, &n);
+        ok &= c == 0 && n == 0;
+        printf("speculative draft lookup %s\n", ok ? "OK" : "FAIL");
+        if (!ok) fails++;
     }
 
     // --- repacked Q4_0: the same checks ---
@@ -6104,6 +7997,9 @@ static int cmd_selftest(void) {
         if (e8 >= 0.01f || d8err >= 0.005f) fails++;
     }
 
+    toktest_basic(&fails);
+    for (int i = from; i < argc; i++) toktest_model(argv[i], &fails);
+
     printf(fails == 0 ? "\nALL TESTS PASSED\n" : "\n%d TESTS FAILED\n", fails);
     return fails ? 1 : 0;
 }
@@ -6414,7 +8310,33 @@ typedef struct {
     tok_t  tk;
     model_t *m;
     char name[128];
+    int n_draft;   // most tokens guessed per step (speculative decoding), 0 = off
 } engine_t;
+
+// where run_engine's reply goes: the text, and SSE chunks when streaming
+typedef struct {
+    engine_t *e;
+    sock_t sock;   // SOCK_INVALID: not streaming
+    size_t cap, n;
+    char *txt;
+} engine_out_t;
+
+static int engine_tok(void *ctx, int tok) {
+    engine_out_t *o = (engine_out_t *)ctx;
+    char tbuf[512], ebuf[1200], chunk[1600];
+    int tn = tok_text(&o->e->tk, tok, tbuf, sizeof(tbuf));
+    if (tn <= 0) return 1;
+    if (o->n + tn + 1 > o->cap) { o->cap *= 2; o->txt = (char *)realloc(o->txt, o->cap); }
+    memcpy(o->txt + o->n, tbuf, tn);
+    o->n += tn;
+    if (o->sock == SOCK_INVALID) return 1;
+    json_escape(tbuf, tn, ebuf, sizeof(ebuf));
+    int cn = snprintf(chunk, sizeof(chunk),
+        "data: {\"id\":\"chatcmpl-fg\",\"object\":\"chat.completion.chunk\",\"model\":\"%s\","
+        "\"choices\":[{\"index\":0,\"delta\":{\"content\":\"%s\"},"
+        "\"finish_reason\":null}]}\n\n", o->e->name, ebuf);
+    return send_all(o->sock, chunk, cn) == 0;   // 0 = the client disconnected
+}
 
 static char *dupstr(const char *s) {
     size_t n = strlen(s);
@@ -6441,6 +8363,7 @@ static int engine_load(engine_t *e, const char *path, int n_ctx) {
     e->m = (model_t *)calloc(1, sizeof(model_t));
     if (model_load(e->m, &e->g, n_ctx) != 0) return 1;
     path_model_name(path, e->name, sizeof(e->name));
+    e->n_draft = spec_draft_len(e->m, -1);
     return 0;
 }
 
@@ -6501,7 +8424,8 @@ static char *run_engine(engine_t *e, msg_t *msgs, int n_msgs, int max_tokens,
             if (!m->is_swa[il]) continue;
             int oldest_needed = keep + 1 - m->n_swa;
             if (oldest_needed < 0) oldest_needed = 0;
-            int oldest_resident = m->seq_len - m->cache_cap[il];
+            // speculative guesses may have been written past seq_len (kv_end)
+            int oldest_resident = (m->kv_end > m->seq_len ? m->kv_end : m->seq_len) - m->cache_cap[il];
             if (oldest_resident < 0) oldest_resident = 0;
             if (oldest_needed < oldest_resident) keep = 0;
             break;
@@ -6511,7 +8435,7 @@ static char *run_engine(engine_t *e, msg_t *msgs, int n_msgs, int max_tokens,
     printf("[%s] %d msgs, %d prompt tokens (%d cached), max_gen=%d, stream=%d\n",
            e->name, n_msgs, n_ids, keep, max_tokens, stream);
 
-    char tbuf[512], ebuf[1200], chunk[1600];
+    char ebuf[1200], chunk[1600];
 
     // section header (parallel/chain) — streamed immediately so the user knows who is answering
     if (stream && label) {
@@ -6538,42 +8462,24 @@ static char *run_engine(engine_t *e, msg_t *msgs, int n_msgs, int max_tokens,
     if (!logits) { *status = 2; return NULL; }
     double t_prompt = now_sec() - t0;
 
-    size_t out_cap = 65536, out_n = 0;
-    char *out_txt = (char *)malloc(out_cap);
-    int n_gen = 0;
+    // the reply — several tokens per step when the guesses from the conversation are right
+    (void)pos;
+    engine_out_t eo = { e, stream_sock, 65536, 0, NULL };
+    eo.txt = (char *)malloc(eo.cap);
     double t1 = now_sec();
-
-    for (int i = 0; i < max_tokens; i++) {
-        int next = sample_next(sp, tk, logits, m->n_vocab, m->seq_ids, m->seq_len);
-        if (tok_is_stop(tk, next)) break;
-        int tn = tok_text(tk, next, tbuf, sizeof(tbuf));
-        if (tn > 0) {
-            if (out_n + tn + 1 > out_cap) { out_cap *= 2; out_txt = (char *)realloc(out_txt, out_cap); }
-            memcpy(out_txt + out_n, tbuf, tn);
-            out_n += tn;
-            if (stream) {
-                json_escape(tbuf, tn, ebuf, sizeof(ebuf));
-                int cn = snprintf(chunk, sizeof(chunk),
-                    "data: {\"id\":\"chatcmpl-fg\",\"object\":\"chat.completion.chunk\",\"model\":\"%s\","
-                    "\"choices\":[{\"index\":0,\"delta\":{\"content\":\"%s\"},"
-                    "\"finish_reason\":null}]}\n\n", e->name, ebuf);
-                if (send_all(stream_sock, chunk, cn) != 0) { // client disconnected
-                    free(out_txt); *status = 3; return NULL;
-                }
-            }
-        }
-        n_gen++;
-        logits = forward(m, next, pos);
-        if (!logits) break;
-        m->seq_ids[m->seq_len++] = next;
-        pos++;
-    }
+    spec_stats_t st;
+    int end = spec_generate(m, tk, sp, m->seq_ids, &m->seq_len, max_tokens, e->n_draft, engine_tok, &eo, &st);
+    if (end == GEN_ABORT) { free(eo.txt); *status = 3; return NULL; }   // client disconnected
+    if (end == GEN_ERROR) printf("[%s] forward failed\n", e->name);
+    int n_gen = st.n_gen;
     double t_gen = now_sec() - t1;
-    printf("[%s] done: prompt %.1fs (%.1f t/s, %d reused) | gen %d tok @ %.2f t/s\n",
+    char sbuf[96];
+    printf("[%s] done: prompt %.1fs (%.1f t/s, %d reused) | gen %d tok @ %.2f t/s%s\n",
            e->name, t_prompt, (n_ids - keep) / (t_prompt > 0 ? t_prompt : 1), keep,
-           n_gen, n_gen / (t_gen > 0 ? t_gen : 1));
+           n_gen, n_gen / (t_gen > 0 ? t_gen : 1), spec_summary(&st, sbuf, sizeof(sbuf)));
 
-    out_txt[out_n] = 0;
+    char *out_txt = eo.txt;
+    out_txt[eo.n] = 0;
     *out_prompt_toks = n_ids;
     *out_gen_toks = n_gen;
     return out_txt;
@@ -6857,6 +8763,9 @@ static int cmd_serve_multi(char **paths, int n_models, int port, int n_ctx) {
     printf("  modes  : \"model\":\"<name>\" | \"mode\":\"parallel\" | \"mode\":\"chain\""
            " | \"mode\":\"loop\" (+\"rounds\":N)\n");
     printf("  auth   : %s\n", api_key ? "API key required (FASTGGUF_API_KEY)" : "open (set FASTGGUF_API_KEY to protect)");
+    printf("  spec   :");
+    for (int i = 0; i < n_models; i++) printf(" [%s] %s", engs[i].name, engs[i].n_draft > 0 ? "on" : "off");
+    printf(" (up to %d tokens guessed per step, FASTGGUF_SPEC=0 = off)\n", SPEC_MAX_DRAFT);
     printf("  ctx    : %d tokens/model | Ctrl+C to stop\n\n", n_ctx);
 
     // model list JSON (constant after loading)
@@ -6954,7 +8863,8 @@ static void common_init(int *argc, char ***argv) {
 }
 
 // chat options after the path: positional [ctx] then --temp/--top-k/... — returns 0, or 1 on error
-MAYBE_UNUSED static int parse_chat_args(char **argv, int from, int argc, int *ctx, int *max_tokens, sampler_t *smp) {
+MAYBE_UNUSED static int parse_chat_args(char **argv, int from, int argc, int *ctx, int *max_tokens, sampler_t *smp,
+                                        int *spec) {
     for (int i = from; i < argc; i++) {
         const char *a = argv[i];
         if (a[0] != '-') { *ctx = atoi(a); continue; } // legacy positional [ctx]
@@ -6967,6 +8877,7 @@ MAYBE_UNUSED static int parse_chat_args(char **argv, int from, int argc, int *ct
         else if (strcmp(a, "--repeat-last-n") == 0)  smp->repeat_last_n = atoi(v);
         else if (strcmp(a, "--max-tokens") == 0)     *max_tokens = atoi(v);
         else if (strcmp(a, "--seed") == 0)           smp->rng = strtoull(v, NULL, 10);
+        else if (strcmp(a, "--spec") == 0)           *spec = atoi(v) < 0 ? 0 : atoi(v);
         else { printf("unknown option %s\n", a); return 1; }
     }
     if (*ctx < 64) *ctx = 64;
@@ -6976,7 +8887,8 @@ MAYBE_UNUSED static int parse_chat_args(char **argv, int from, int argc, int *ct
 #define CHAT_OPTIONS_HELP \
     "chat options: --temp 1.0 (0 = greedy)  --top-k 64 (0 = off)  --top-p 0.95\n" \
     "              --repeat-penalty 1.0 (1 = off)  --repeat-last-n 64\n" \
-    "              --max-tokens 512 (0 = until stop)  --seed N\n"
+    "              --max-tokens 512 (0 = until stop)  --seed N\n" \
+    "              --spec 7 (most tokens guessed per step from the conversation, 0 = off)\n"
 
 // defaults = Google's recommendation for Gemma (temp 1.0, top_k 64, top_p 0.95)
 #define CHAT_SAMPLER_DEFAULTS { 1.0f, 0.95f, 1.0f, 64, 64, 0, NULL }
@@ -7039,7 +8951,8 @@ int FG_MAIN_CONSOLE(int argc, char **argv) {
         printf("Usage: fastgguf-console <model.gguf> [ctx] [options]   terminal chat\n"
                "       fastgguf-console inspect <model.gguf>\n"
                "       fastgguf-console dump    <model.gguf>\n"
-               "       fastgguf-console selftest\n"
+               "       fastgguf-console tokenize <model.gguf> [text]   token ids of the text (or stdin), no BOS\n"
+               "       fastgguf-console selftest [model.gguf ...]      kernels; with models also their tokenizer\n"
                "       fastgguf-console gpu                    list GPUs / check OpenCL support\n"
                "  GPU: uses a discrete NVIDIA/AMD GPU automatically when present (OpenCL).\n"
                "       models bigger than VRAM are split: first layers on GPU, rest on CPU.\n"
@@ -7048,17 +8961,19 @@ int FG_MAIN_CONSOLE(int argc, char **argv) {
                "       FASTGGUF_GPU_LAYERS=<n>   offload exactly n layers\n"
                "  KV:  FASTGGUF_KV=turbo   TurboQuant KV cache ~7x smaller (K4+V4; Qwen auto K8)\n"
                "       FASTGGUF_KV=turbo8|turbo4|turbo2   force K8+V4 / K4+V4 / K4+V2 (max squeeze)\n"
+               "  SPEC: FASTGGUF_SPEC=<n>|off   most tokens guessed per step (default 7 on CPU)\n"
                CHAT_OPTIONS_HELP);
         return 1;
     }
-    if (strcmp(argv[1], "selftest") == 0) return cmd_selftest();
+    if (strcmp(argv[1], "selftest") == 0) return cmd_selftest(argc, argv, 2);
     if (strcmp(argv[1], "gpu") == 0) return cmd_gpuinfo();
     if (strcmp(argv[1], "inspect") == 0 && argc > 2) return cmd_inspect(argv[2]);
     if (strcmp(argv[1], "dump") == 0 && argc > 2) return cmd_dump(argv[2]);
-    int ctx = 2048, max_tokens = 512;
+    if (strcmp(argv[1], "tokenize") == 0 && argc > 2) return cmd_tokenize(argv[2], argc, argv, 3);
+    int ctx = 2048, max_tokens = 512, spec = -1;
     sampler_t smp = CHAT_SAMPLER_DEFAULTS;
-    if (parse_chat_args(argv, 2, argc, &ctx, &max_tokens, &smp) != 0) return 1;
-    return cmd_chat(argv[1], ctx, max_tokens, &smp);
+    if (parse_chat_args(argv, 2, argc, &ctx, &max_tokens, &smp, &spec) != 0) return 1;
+    return cmd_chat(argv[1], ctx, max_tokens, &smp, spec);
 }
 
 #endif
@@ -7068,24 +8983,27 @@ int FG_MAIN_FULL(int argc, char **argv) {
     common_init(&argc, &argv);
 
     if (argc < 2) {
-        printf("Usage: fastgguf <chat|serve|inspect|dump|gpu|selftest> <model.gguf> [...]\n"
+        printf("Usage: fastgguf <chat|serve|inspect|dump|tokenize|gpu|selftest> <model.gguf> [...]\n"
                "  chat:  fastgguf chat model.gguf [ctx] [options]\n"
                "  serve: fastgguf serve model1.gguf [model2.gguf ...] [port 8080] [ctx 4096]\n"
+               "  tokenize: fastgguf tokenize model.gguf [text]   token ids of the text (or stdin), no BOS\n"
+               "  selftest: fastgguf selftest [model.gguf ...]    kernels; with models also their tokenizer\n"
                CHAT_OPTIONS_HELP
                "  GPU: FASTGGUF_GPU=on|off|auto  FASTGGUF_GPU_DEVICE=<n>  FASTGGUF_GPU_MEM=<GB>\n"
                "       FASTGGUF_GPU_LAYERS=<n>\n"
+               "  SPEC: FASTGGUF_SPEC=<n>|off   most tokens guessed per step (speculative decoding, default 7 on CPU)\n"
                "  KV:  FASTGGUF_KV=turbo|turbo8|turbo4|turbo2   TurboQuant KV cache\n");
         return 1;
     }
-    if (strcmp(argv[1], "selftest") == 0) return cmd_selftest();
+    if (strcmp(argv[1], "selftest") == 0) return cmd_selftest(argc, argv, 2);
     if (strcmp(argv[1], "gpu") == 0) return cmd_gpuinfo();
     if (argc < 3) { printf("missing model path\n"); return 1; }
 
     if (strcmp(argv[1], "chat") == 0) {
-        int ctx = 2048, max_tokens = 512;
+        int ctx = 2048, max_tokens = 512, spec = -1;
         sampler_t smp = CHAT_SAMPLER_DEFAULTS;
-        if (parse_chat_args(argv, 3, argc, &ctx, &max_tokens, &smp) != 0) return 1;
-        return cmd_chat(argv[2], ctx, max_tokens, &smp);
+        if (parse_chat_args(argv, 3, argc, &ctx, &max_tokens, &smp, &spec) != 0) return 1;
+        return cmd_chat(argv[2], ctx, max_tokens, &smp, spec);
     }
     if (strcmp(argv[1], "serve") == 0) {
         char *paths[MAX_MODELS];
@@ -7096,6 +9014,7 @@ int FG_MAIN_FULL(int argc, char **argv) {
     }
     if (strcmp(argv[1], "inspect") == 0) return cmd_inspect(argv[2]);
     if (strcmp(argv[1], "dump") == 0) return cmd_dump(argv[2]);
+    if (strcmp(argv[1], "tokenize") == 0) return cmd_tokenize(argv[2], argc, argv, 3);
     printf("unknown command %s\n", argv[1]);
     return 1;
 }

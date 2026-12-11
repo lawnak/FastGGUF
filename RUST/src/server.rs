@@ -29,6 +29,7 @@ struct Engine {
     tk: Tokenizer,
     m: Model,
     name: String,
+    n_draft: usize, // most tokens guessed per step (speculative decoding), 0 = off
 }
 
 enum RunErr {
@@ -157,30 +158,29 @@ fn run_engine(
     let mut text: Vec<u8> = Vec::new();
     let mut u8out = Utf8Out::new();
     let mut piece = Vec::new();
-    let mut n_gen = 0;
-    let mut pos = ids.len();
     let t1 = Instant::now();
-    for _ in 0..max_tokens {
-        let next = sp.sample(&e.tk, &mut e.m.logits, &e.m.seq_ids);
-        if e.tk.is_stop(next) {
-            break;
-        }
-        let bytes = e.tk.token_bytes(next);
+    // the reply — several tokens per step when the guesses from the conversation are right
+    let mut hist = std::mem::take(&mut e.m.seq_ids);
+    let (tk, name) = (&e.tk, &e.name);
+    let (end, st) = crate::spec::generate(&mut e.m, tk, sp, &mut hist, max_tokens, e.n_draft, |t| {
+        let bytes = tk.token_bytes(t);
         text.extend_from_slice(&bytes);
         if let Some(s) = stream.as_deref_mut() {
             // whole UTF-8 characters only: a token may end in the middle of one
             piece.clear();
             u8out.push(&bytes, &mut piece);
-            if !piece.is_empty() && !send(s, sse_chunk(&e.name, &String::from_utf8_lossy(&piece)).as_bytes()) {
-                return Err(RunErr::Disconnected);
+            if !piece.is_empty() && !send(s, sse_chunk(name, &String::from_utf8_lossy(&piece)).as_bytes()) {
+                return false;
             }
         }
-        n_gen += 1;
-        if e.m.forward(next, pos).is_err() {
-            break;
-        }
-        e.m.seq_ids.push(next);
-        pos += 1;
+        true
+    });
+    e.m.seq_ids = hist;
+    let n_gen = st.n_gen;
+    match end {
+        crate::spec::End::Abort => return Err(RunErr::Disconnected),
+        crate::spec::End::Error(err) => println!("[{}] forward failed: {err}", e.name),
+        _ => {}
     }
     if let Some(s) = stream.as_deref_mut() {
         piece.clear();
@@ -191,11 +191,12 @@ fn run_engine(
     }
     let t_gen = t1.elapsed().as_secs_f64();
     println!(
-        "[{}] done: prompt {:.1}s ({:.1} t/s, {keep} reused) | gen {n_gen} tok @ {:.2} t/s",
+        "[{}] done: prompt {:.1}s ({:.1} t/s, {keep} reused) | gen {n_gen} tok @ {:.2} t/s{}",
         e.name,
         t_prompt,
         (ids.len() - keep) as f64 / if t_prompt > 0.0 { t_prompt } else { 1.0 },
-        n_gen as f64 / if t_gen > 0.0 { t_gen } else { 1.0 }
+        n_gen as f64 / if t_gen > 0.0 { t_gen } else { 1.0 },
+        st.summary()
     );
     Ok(RunOut { text: String::from_utf8_lossy(&text).into_owned(), prompt_toks: ids.len(), gen_toks: n_gen })
 }
@@ -477,7 +478,8 @@ pub fn cmd_serve(paths: &[PathBuf], port: u16, n_ctx: usize) -> Result<(), Strin
         if engs.iter().any(|e| e.name == name) {
             name = format!("{name}-{}", i + 1); // duplicate names get a number
         }
-        engs.push(Engine { tk, m, name });
+        let n_draft = crate::spec::draft_len(&m, None);
+        engs.push(Engine { tk, m, name, n_draft });
     }
     let api_key = std::env::var("FASTGGUF_API_KEY").ok().filter(|k| !k.is_empty());
 
@@ -493,6 +495,8 @@ pub fn cmd_serve(paths: &[PathBuf], port: u16, n_ctx: usize) -> Result<(), Strin
         "  auth   : {}",
         if api_key.is_some() { "API key required (FASTGGUF_API_KEY)" } else { "open (set FASTGGUF_API_KEY to protect)" }
     );
+    let spec: Vec<String> = engs.iter().map(|e| format!("[{}] {}", e.name, if e.n_draft > 0 { "on" } else { "off" })).collect();
+    println!("  spec   : {} (up to {} tokens guessed per step, FASTGGUF_SPEC=0 = off)", spec.join(" "), crate::spec::MAX_DRAFT);
     println!("  ctx    : {n_ctx} tokens/model | Ctrl+C to stop\n");
 
     let models_json = format!(
