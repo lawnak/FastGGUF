@@ -53,6 +53,16 @@ jobs:
             echo "$r" | grep -a '^qwen4exp>\|tok/s'
             [ "$(echo "$r" | grep -ac 'gen: 16 tok')" = 2 ]
           done
+          # batched prompt = token by token (F32: the same dot products either way; the prompt is
+          # longer than one 256-token batch)
+          python tools/synth_qwen4.py q4f.gguf
+          P=$(python3 -c "print('The quick brown fox jumps over the lazy dog. ' * 8)")
+          for cpu in auto avx2; do
+            a=$(printf '%s\n' "$P" | FASTGGUF_CPU=$cpu ./fastgguf chat q4f.gguf 1024 --temp 0 --max-tokens 24 2>/dev/null | grep -a '^qwen4exp>')
+            b=$(printf '%s\n' "$P" | FASTGGUF_CPU=$cpu FASTGGUF_BATCH=0 ./fastgguf chat q4f.gguf 1024 --temp 0 --max-tokens 24 2>/dev/null | grep -a '^qwen4exp>')
+            echo "qwen4 ($cpu): $a"
+            [ -n "$a" ] && [ "$a" = "$b" ]
+          done
       - uses: actions/upload-artifact@v4
         with:
           name: fastgguf-linux-x86_64
