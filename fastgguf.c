@@ -87,6 +87,166 @@ static int omp_get_max_threads(void) { return 1; }
 #include <unistd.h>
 #endif
 
+// -------------------------------------------------------------------------
+// Parallel loops of the generation and prompt paths. One token runs 80-200 short loops, so starting and ending a
+// loop has to cost next to nothing. libgomp does that in about 1 us on Linux (futex + spinning), but
+// MinGW's libgomp goes through semaphores and needs ~45 us per loop, even with OMP_WAIT_POLICY=active:
+// 4-9 ms per token. So on Windows these loops run on a small pool whose threads wait spinning for up
+// to FG_SPIN_US after a loop, and sleep after that. Everywhere else, and with FASTGGUF_POOL=0, they
+// are ordinary OpenMP loops. Loading uses OpenMP on every system.
+//
+// FG_PAR_FOR(n, chunk, sched, fn, ctx): fn(ctx, i0, i1) over 0 <= i < n. The pool hands out at least
+// chunk iterations at a time, shrinking shares first (guided); OpenMP uses sched. Inside, fg_thread_num() (not omp_get_thread_num()) is the thread's number.
+// -------------------------------------------------------------------------
+typedef void (*fg_range_fn)(void *ctx, int64_t i0, int64_t i1);
+
+#if defined(_WIN32) && defined(_OPENMP)
+#define FG_POOL 1
+#ifndef FG_SPIN_US
+#define FG_SPIN_US 200
+#endif
+#define FG_POOL_MAX 64
+#define FG_OPEN ((uint64_t)1 << 31)
+static struct {
+    int state;                       // 0 not started, 1 running, -1 off
+    int nt;                          // threads, the calling one included
+    // the current loop: written only while no worker is in it
+    fg_range_fn fn;
+    void *ctx;
+    int64_t n, chunk;
+    _Alignas(64) int64_t next;       // first iteration not handed out yet
+    // loop number << 32 | open flag | workers in the loop. A worker joins with a compare-and-swap
+    // while the loop is open; the caller closes it when all iterations are handed out, and waits only
+    // for the workers that joined, not for one that Windows has taken off its core
+    _Alignas(64) uint64_t gate;
+    _Alignas(64) int busy;           // a loop is running
+    int sleepers;                    // workers asleep (or about to be)
+    SRWLOCK lock;
+    CONDITION_VARIABLE wake;
+} g_pool;
+static __thread int tls_pool_id;     // 0 outside the pool's own threads
+
+static inline int fg_thread_num(void) { return tls_pool_id ? tls_pool_id : omp_get_thread_num(); }
+
+static inline void fg_pause(void) {
+#if defined(__x86_64__) || defined(__i386__)
+    __builtin_ia32_pause();
+#else
+    YieldProcessor();
+#endif
+}
+
+static void pool_work(void) {
+    fg_range_fn fn = g_pool.fn;
+    void *ctx = g_pool.ctx;
+    int64_t n = g_pool.n, chunk = g_pool.chunk, nt2 = 2 * (int64_t)g_pool.nt;
+    int64_t i = __atomic_load_n(&g_pool.next, __ATOMIC_RELAXED);
+    while (i < n) {
+        int64_t c = (n - i + nt2 - 1) / nt2;
+        if (c < chunk) c = chunk;
+        if (c > n - i) c = n - i;
+        if (!__atomic_compare_exchange_n(&g_pool.next, &i, i + c, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) continue;
+        fn(ctx, i, i + c);
+        i = __atomic_load_n(&g_pool.next, __ATOMIC_RELAXED);
+    }
+}
+
+static DWORD WINAPI pool_thread(LPVOID arg) {
+    tls_pool_id = (int)(intptr_t)arg;
+    LARGE_INTEGER f, t0, t;
+    QueryPerformanceFrequency(&f);
+    int64_t limit = f.QuadPart * FG_SPIN_US / 1000000;
+    uint32_t seen = 0;                // number of the last loop this worker is done with
+    for (;;) {
+        uint64_t g;
+        QueryPerformanceCounter(&t0);
+        for (int k = 1; (uint32_t)((g = __atomic_load_n(&g_pool.gate, __ATOMIC_ACQUIRE)) >> 32) == seen; k++) {
+            fg_pause();
+            if (k % 256) continue;
+            QueryPerformanceCounter(&t);
+            if (t.QuadPart - t0.QuadPart < limit) continue;
+            // sleepers goes up before gate is checked again, and pool_run changes gate before it
+            // looks at sleepers, so one of the two always sees the other: no lost wake-up
+            AcquireSRWLockExclusive(&g_pool.lock);
+            __atomic_add_fetch(&g_pool.sleepers, 1, __ATOMIC_SEQ_CST);
+            while ((uint32_t)(__atomic_load_n(&g_pool.gate, __ATOMIC_SEQ_CST) >> 32) == seen)
+                SleepConditionVariableSRW(&g_pool.wake, &g_pool.lock, INFINITE, 0);
+            __atomic_sub_fetch(&g_pool.sleepers, 1, __ATOMIC_SEQ_CST);
+            ReleaseSRWLockExclusive(&g_pool.lock);
+        }
+        if ((g & FG_OPEN) && !__atomic_compare_exchange_n(&g_pool.gate, &g, g + 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+            continue;                 // another worker joined or the loop closed meanwhile: look again
+        seen = (uint32_t)(g >> 32);
+        if (!(g & FG_OPEN)) continue; // too late for this loop
+        pool_work();
+        __atomic_sub_fetch(&g_pool.gate, 1, __ATOMIC_RELEASE);
+    }
+    return 0;
+}
+
+static void pool_start(void) {
+    const char *e = getenv("FASTGGUF_POOL");
+    int nt = omp_get_max_threads();
+    if (nt > FG_POOL_MAX || (e && strcmp(e, "0") == 0)) { g_pool.state = -1; return; }
+    InitializeSRWLock(&g_pool.lock);
+    InitializeConditionVariable(&g_pool.wake);
+    g_pool.nt = 1;
+    for (int i = 1; i < nt; i++) {
+        HANDLE h = CreateThread(NULL, 0, pool_thread, (LPVOID)(intptr_t)i, 0, NULL);
+        if (!h) break;
+        CloseHandle(h);
+        g_pool.nt++;
+    }
+    g_pool.state = 1;
+}
+
+// returns 0 when the loop has to run with OpenMP (pool off, or busy with another caller's loop)
+static int pool_run(int64_t n, int64_t chunk, fg_range_fn fn, void *ctx) {
+    if (g_pool.state < 0 || __atomic_exchange_n(&g_pool.busy, 1, __ATOMIC_ACQUIRE)) return 0;
+    if (g_pool.state == 0) pool_start();
+    if (g_pool.state < 0) { __atomic_store_n(&g_pool.busy, 0, __ATOMIC_RELEASE); return 0; }
+    if (g_pool.nt == 1 || n <= chunk) {
+        if (n > 0) fn(ctx, 0, n);
+    } else {
+        g_pool.fn = fn; g_pool.ctx = ctx; g_pool.n = n; g_pool.chunk = chunk;
+        __atomic_store_n(&g_pool.next, 0, __ATOMIC_RELAXED);
+        uint64_t num = (__atomic_load_n(&g_pool.gate, __ATOMIC_RELAXED) >> 32) + 1;
+        __atomic_store_n(&g_pool.gate, num << 32 | FG_OPEN, __ATOMIC_SEQ_CST);
+        if (__atomic_load_n(&g_pool.sleepers, __ATOMIC_SEQ_CST) > 0) {
+            AcquireSRWLockExclusive(&g_pool.lock);
+            ReleaseSRWLockExclusive(&g_pool.lock);
+            WakeAllConditionVariable(&g_pool.wake);
+        }
+        pool_work();
+        uint64_t in = __atomic_and_fetch(&g_pool.gate, ~FG_OPEN, __ATOMIC_ACQUIRE);
+        for (int k = 0; (uint32_t)in != 0; k++) {
+            if (k < 4096) fg_pause();
+            else SwitchToThread();    // a worker lost its core to another program: let it run
+            in = __atomic_load_n(&g_pool.gate, __ATOMIC_ACQUIRE);
+        }
+    }
+    __atomic_store_n(&g_pool.busy, 0, __ATOMIC_RELEASE);
+    return 1;
+}
+#else
+#define FG_POOL 0
+static inline int fg_thread_num(void) { return omp_get_thread_num(); }
+static inline int pool_run(int64_t n, int64_t chunk, fg_range_fn fn, void *ctx) {
+    (void)n; (void)chunk; (void)fn; (void)ctx;
+    return 0;
+}
+#endif
+
+#define FG_PRAGMA(x) _Pragma(#x)
+#define FG_PAR_FOR(n, chunk, sched, fn, ctx) do {                                           \
+    int64_t par_n = (n);                                                                    \
+    if (!pool_run(par_n, chunk, fn, ctx)) {                                                 \
+        FG_PRAGMA(omp parallel for schedule sched)                                         \
+        for (int64_t par_i = 0; par_i < par_n; par_i++) fn(ctx, par_i, par_i + 1);          \
+    }                                                                                       \
+} while (0)
+
+
 // =========================================================================
 // fp16 / bf16 — full conversion table (65536 entries) for speed
 // =========================================================================
@@ -2231,7 +2391,7 @@ static inline float dot_row(uint32_t type, int kind, const uint8_t *rb, const q8
         return s;
     }
     default: {
-        float *scr = g_scratch[omp_get_thread_num()];
+        float *scr = g_scratch[fg_thread_num()];
         if (dequantize_row(type, rb, scr, cols) != 0) { *fail = 1; return 0.0f; }
         return dot_f32v(scr, x, cols);
     }
@@ -2555,12 +2715,22 @@ static inline void rp_dot_group(const tensor_t *t, int64_t g, const int32_t *bsp
     }
 }
 
+// n repacked tensors that read the same (already quantized) x, as one loop over their row groups
+typedef struct { tensor_t *const *t; float *const *out; const int32_t *bsp; const int64_t *first; } rp_loop_t;
+static void rp_loop(void *ctx, int64_t g0, int64_t g1) {
+    const rp_loop_t *c = (const rp_loop_t *)ctx;
+    int i = 0;
+    for (int64_t gg = g0; gg < g1; gg++) {
+        while (gg >= c->first[i + 1]) i++;
+        rp_dot_group(c->t[i], gg - c->first[i], c->bsp, c->out[i] + 8 * (gg - c->first[i]));
+    }
+}
+
 // y = W·x for a repacked tensor
-static void matvec_rp(const tensor_t *t, const float *x, float *out) {
-    const int32_t *bsp = rp_quantize(t, x);
-    int64_t ng = (int64_t)t->ne[1] / 8;
-    #pragma omp parallel for schedule(guided, 4)
-    for (int64_t g = 0; g < ng; g++) rp_dot_group(t, g, bsp, out + 8 * g);
+static void matvec_rp(tensor_t *t, const float *x, float *out) {
+    int64_t first[2] = { 0, (int64_t)t->ne[1] / 8 };
+    rp_loop_t c = { &t, &out, rp_quantize(t, x), first };
+    FG_PAR_FOR(first[1], 4, (guided, 4), rp_loop, &c);
 }
 
 static int matvec(tensor_t *t, const float *x, float *out);
@@ -2579,15 +2749,10 @@ static int matvec_multi(int n, tensor_t *const *t, const float *x, float *const 
         } else if (matvec(t[i], x, out[i]) != 0) return -1;
     }
     if (nf == 0) return 0;
-    const int32_t *bsp = rp_quantize(f[0], x);
     int64_t first[5] = { 0 };
     for (int i = 0; i < nf; i++) first[i + 1] = first[i] + (int64_t)f[i]->ne[1] / 8;
-    #pragma omp parallel for schedule(guided, 4)
-    for (int64_t gg = 0; gg < first[nf]; gg++) {
-        int i = 0;
-        while (gg >= first[i + 1]) i++;
-        rp_dot_group(f[i], gg - first[i], bsp, fo[i] + 8 * (gg - first[i]));
-    }
+    rp_loop_t c = { f, fo, rp_quantize(f[0], x), first };
+    FG_PAR_FOR(first[nf], 4, (guided, 4), rp_loop, &c);
     return 0;
 }
 
@@ -2737,6 +2902,29 @@ static void dot_q4Kx8_n(int nt, const q4kx8_t *B, const q8k_blk_t *const *y, con
 }
 #endif
 
+// the row groups g0..g1 (counted over all n matrices) for the nb tokens of a small batch
+typedef struct {
+    tensor_t *const *t; float *const *Y; const int *ldy; const int64_t *first;
+    const q8_blk_t *const *yq; const q8k_blk_t *const *yk; const int32_t *const *yb;
+    int nbl, nb, q4k;
+} rp_small_t;
+static void rp_small_loop(void *ctx, int64_t g0, int64_t g1) {
+    const rp_small_t *c = (const rp_small_t *)ctx;
+    int i = 0, nb = c->nb, nbl = c->nbl;
+    for (int64_t gg = g0; gg < g1; gg++) {
+        while (gg >= c->first[i + 1]) i++;
+        int64_t g = gg - c->first[i];
+        float o[RP_NT * 8];
+        for (int b0 = 0; b0 < nb; b0 += RP_NT) {
+            int nt = nb - b0 < RP_NT ? nb - b0 : RP_NT;
+            if (c->q4k) dot_q4Kx8_n(nt, (const q4kx8_t *)c->t[i]->rp + (size_t)g * nbl, c->yk + b0, c->yb + b0, nbl, o);
+            else        dot_q40x8_n(nt, (const q40x8_t *)c->t[i]->rp + (size_t)g * nbl, c->yq + b0, c->yb + b0, nbl, o);
+            for (int k = 0; k < nt; k++)
+                memcpy(c->Y[i] + (size_t)(b0 + k) * c->ldy[i] + 8 * g, o + 8 * k, 8 * sizeof(float));
+        }
+    }
+}
+
 // Y[i][b·ldy[i] + r] = dot(W_i[r], X[b·ldx ...]) for n ≤ 4 repacked matrices of the same type and
 // width that read the same nb ≤ RP_SMALL inputs (Q/K/V, gate/up): one parallel loop over all their
 // row groups, the inputs quantized once
@@ -2769,19 +2957,35 @@ static void matmul_rp_small(int n, tensor_t *const *t, const float *X, int ldx, 
     for (int b = 0; b < nb; b++) { yq[b] = g_bxq8 + b * s8; yk[b] = g_bxq8k + b * sk; yb[b] = bsp + (size_t)b * nbl * 4; }
     int64_t first[5] = { 0 };
     for (int i = 0; i < n; i++) first[i + 1] = first[i] + (int64_t)t[i]->ne[1] / 8;
-    #pragma omp parallel for schedule(guided, 4)
-    for (int64_t gg = 0; gg < first[n]; gg++) {
-        int i = 0;
-        while (gg >= first[i + 1]) i++;
-        int64_t g = gg - first[i];
-        float o[RP_NT * 8];
-        for (int b0 = 0; b0 < nb; b0 += RP_NT) {
-            int nt = nb - b0 < RP_NT ? nb - b0 : RP_NT;
-            if (q4k) dot_q4Kx8_n(nt, (const q4kx8_t *)t[i]->rp + (size_t)g * nbl, yk + b0, yb + b0, nbl, o);
-            else     dot_q40x8_n(nt, (const q40x8_t *)t[i]->rp + (size_t)g * nbl, yq + b0, yb + b0, nbl, o);
-            for (int k = 0; k < nt; k++)
-                memcpy(Y[i] + (size_t)(b0 + k) * ldy[i] + 8 * g, o + 8 * k, 8 * sizeof(float));
-        }
+    rp_small_t c = { t, Y, ldy, first, yq, yk, yb, nbl, nb, q4k };
+    FG_PAR_FOR(first[n], 4, (guided, 4), rp_small_loop, &c);
+}
+
+// rows r0..r1 of a matrix that is not repacked (x already quantized into g_xq8 / g_xq8k)
+typedef struct { const tensor_t *t; const float *x; float *out; uint64_t stride; int cols, kind, fail; } mv_loop_t;
+static void mv_loop(void *ctx, int64_t r0, int64_t r1) {
+    mv_loop_t *c = (mv_loop_t *)ctx;
+    const uint8_t *raw = c->t->data;
+    uint64_t stride = c->stride;
+    uint32_t type = c->t->type;
+    int cols = c->cols, kind = c->kind, fail = 0;
+    const float *x = c->x;
+    float *out = c->out;
+    for (int64_t r = r0; r < r1; r++) {
+        prefetch_ahead(raw + (uint64_t)r * stride, stride);
+        out[r] = dot_row(type, kind, raw + (uint64_t)r * stride, g_xq8, g_xq8k, x, cols, &fail);
+    }
+    if (fail) c->fail = 1;
+}
+// the same for Q4_0, two rows at a time: pairs p0..p1
+static void mv_q40_loop(void *ctx, int64_t p0, int64_t p1) {
+    const mv_loop_t *c = (const mv_loop_t *)ctx;
+    const uint8_t *raw = c->t->data;
+    uint64_t stride = c->stride;
+    for (int64_t r = 2 * p0; r < 2 * p1; r += 2) {
+        prefetch_ahead(raw + (uint64_t)r * stride, 2 * stride);
+        dot_q4_0_q8_x2(raw + (uint64_t)r * stride, raw + (uint64_t)(r + 1) * stride,
+                       g_xq8, c->cols / 32, &c->out[r], &c->out[r + 1]);
     }
 }
 
@@ -2804,30 +3008,17 @@ static int matvec(tensor_t *t, const float *x, float *out) {
     }
     int use_q8 = type_uses_q8(t->type, cols);
     quantize_act(use_q8, x, g_xq8, g_xq8k, cols);
-    int nb32 = cols / 32;
-
-    int fail = 0;
+    mv_loop_t c = { t, x, out, stride, cols, use_q8, 0 };
 
     // special path: Q4_0 two rows at a time
     if (use_q8 == ACT_Q8 && t->type == T_Q4_0) {
-        int64_t pairs = rows / 2;
-        #pragma omp parallel for schedule(guided, 16)
-        for (int64_t pr = 0; pr < pairs; pr++) {
-            int64_t r = pr * 2;
-            prefetch_ahead(raw + (uint64_t)r * stride, 2 * stride);
-            dot_q4_0_q8_x2(raw + (uint64_t)r * stride, raw + (uint64_t)(r + 1) * stride,
-                           g_xq8, nb32, &out[r], &out[r + 1]);
-        }
-        if (rows & 1) out[rows - 1] = dot_q4_0_q8(raw + (uint64_t)(rows - 1) * stride, g_xq8, nb32);
+        FG_PAR_FOR(rows / 2, 16, (guided, 16), mv_q40_loop, &c);
+        if (rows & 1) out[rows - 1] = dot_q4_0_q8(raw + (uint64_t)(rows - 1) * stride, g_xq8, cols / 32);
         return 0;
     }
 
-    #pragma omp parallel for schedule(guided, 32)
-    for (int64_t r = 0; r < rows; r++) {
-        prefetch_ahead(raw + (uint64_t)r * stride, stride);
-        out[r] = dot_row(t->type, use_q8, raw + (uint64_t)r * stride, g_xq8, g_xq8k, x, cols, &fail);
-    }
-    if (fail) {
+    FG_PAR_FOR(rows, 32, (guided, 32), mv_loop, &c);
+    if (c.fail) {
         fprintf(stderr, "matvec: unsupported type %s in %s\n", type_name(t->type), t->name);
         return -1;
     }
@@ -2940,12 +3131,20 @@ static void unpack_row_q6_K(const uint8_t *row, int nb, uint8_t *q, float *wsc, 
     }
 }
 
-// pack the Q8_K activations of tokens 0..nb-1 (padded with zeros to a whole number of vectors)
-// msz = 32 (Q4_K mins) or 16 (Q6_K offsets): size of the groups whose activation sums are needed
-static void gemm_pack(const q8k_blk_t *xk, size_t sk, int nb, int cols, int msz) {
-    int nbl = cols / 256, nk4 = cols / 4, ng = cols / msz, nvec = (nb + GV - 1) / GV;
-    #pragma omp parallel for schedule(static)
-    for (int c = 0; c < nvec; c++) {
+// gemm_pack: one vector of tokens
+typedef struct {
+    const q8k_blk_t *xk; size_t sk; int nb; int msz; int nbl; int nk4; int ng;
+} pack_q8k_loop_t;
+static void pack_q8k_loop(void *ctx, int64_t i0, int64_t i1) {
+    const pack_q8k_loop_t *c = (const pack_q8k_loop_t *)ctx;
+    const q8k_blk_t *xk = c->xk;
+    size_t sk = c->sk;
+    int nb = c->nb;
+    int msz = c->msz;
+    int nbl = c->nbl;
+    int nk4 = c->nk4;
+    int ng = c->ng;
+    for (int c = (int)i0; c < (int)i1; c++) {
         int32_t *dst = (int32_t *)(g_gpk + (size_t)c * nk4 * GV * 4);
         for (int t = 0; t < GV; t++) {
             int tok = c * GV + t;
@@ -2961,6 +3160,16 @@ static void gemm_pack(const q8k_blk_t *xk, size_t sk, int nb, int cols, int msz)
                 }
             }
         }
+    }
+}
+
+// pack the Q8_K activations of tokens 0..nb-1 (padded with zeros to a whole number of vectors)
+// msz = 32 (Q4_K mins) or 16 (Q6_K offsets): size of the groups whose activation sums are needed
+static void gemm_pack(const q8k_blk_t *xk, size_t sk, int nb, int cols, int msz) {
+    int nbl = cols / 256, nk4 = cols / 4, ng = cols / msz, nvec = (nb + GV - 1) / GV;
+    {
+        pack_q8k_loop_t lc = { xk, sk, nb, msz, nbl, nk4, ng };
+        FG_PAR_FOR(nvec, 1, (static), pack_q8k_loop, &lc);
     }
 }
 
@@ -3026,21 +3235,27 @@ GK_WRAP(gk_main, GEMM_NR, GEMM_NV)
 GK_WRAP(gk_r1v1, 1, 1)
 GK_WRAP(gk_r1vm, 1, GEMM_NV)
 
-// Y = W · X for a Q4_K / Q6_K weight and nb ≥ GV tokens already quantized to Q8_K (xk, stride sk):
-// GEMM_NR rows are unpacked together and multiplied with GEMM_NV vectors of tokens at a time
-static void gemm_kquant(tensor_t *t, int cols, int64_t rows, const q8k_blk_t *xk, size_t sk,
-                        float *Y, int ldy, int nb) {
-    int q6 = t->type == T_Q6_K;
-    int msz = q6 ? 16 : 32, nbl = cols / 256;
-    uint64_t stride = row_stride(t->type, (uint64_t)cols);
-    gemm_alloc(g_max_cols);
-    gemm_pack(xk, sk, nb, cols, msz);
-    int nvec = (nb + GV - 1) / GV;
-    size_t qoff = (size_t)g_gemm_cols + 64, soff = (size_t)g_gemm_cols / 16 + 1;
-    int64_t nsteps = (rows + GEMM_NR - 1) / GEMM_NR;
-    #pragma omp parallel for schedule(guided, 2)
-    for (int64_t st = 0; st < nsteps; st++) {
-        int th = omp_get_thread_num();
+// gemm_kquant: steps of GEMM_NR rows
+typedef struct {
+    tensor_t *t; int cols; int64_t rows; uint64_t stride; size_t qoff; size_t soff; int nvec; int nbl;
+    float *Y; int ldy; int nb; int q6;
+} gemm_kquant_loop_t;
+static void gemm_kquant_loop(void *ctx, int64_t i0, int64_t i1) {
+    const gemm_kquant_loop_t *c = (const gemm_kquant_loop_t *)ctx;
+    tensor_t *t = c->t;
+    int cols = c->cols;
+    int64_t rows = c->rows;
+    uint64_t stride = c->stride;
+    size_t qoff = c->qoff;
+    size_t soff = c->soff;
+    int nvec = c->nvec;
+    int nbl = c->nbl;
+    float *Y = c->Y;
+    int ldy = c->ldy;
+    int nb = c->nb;
+    int q6 = c->q6;
+    for (int64_t st = i0; st < i1; st++) {
+        int th = fg_thread_num();
         int64_t r = st * GEMM_NR;
         int nr = rows - r < GEMM_NR ? (int)(rows - r) : GEMM_NR;
         for (int k = 0; k < nr; k++) {
@@ -3063,6 +3278,24 @@ static void gemm_kquant(tensor_t *t, int cols, int64_t rows, const q8k_blk_t *xk
             for (; cc < nvec; cc++)
                 (q6 ? gk_r1v1_q6 : gk_r1v1_q4)(q + k * qoff, sc + k * soff, mn + k * soff, 0, 0, cols, cc, Y, ldy, r + k, nb);
         }
+    }
+}
+
+// Y = W · X for a Q4_K / Q6_K weight and nb ≥ GV tokens already quantized to Q8_K (xk, stride sk):
+// GEMM_NR rows are unpacked together and multiplied with GEMM_NV vectors of tokens at a time
+static void gemm_kquant(tensor_t *t, int cols, int64_t rows, const q8k_blk_t *xk, size_t sk,
+                        float *Y, int ldy, int nb) {
+    int q6 = t->type == T_Q6_K;
+    int msz = q6 ? 16 : 32, nbl = cols / 256;
+    uint64_t stride = row_stride(t->type, (uint64_t)cols);
+    gemm_alloc(g_max_cols);
+    gemm_pack(xk, sk, nb, cols, msz);
+    int nvec = (nb + GV - 1) / GV;
+    size_t qoff = (size_t)g_gemm_cols + 64, soff = (size_t)g_gemm_cols / 16 + 1;
+    int64_t nsteps = (rows + GEMM_NR - 1) / GEMM_NR;
+    {
+        gemm_kquant_loop_t lc = { t, cols, rows, stride, qoff, soff, nvec, nbl, Y, ldy, nb, q6 };
+        FG_PAR_FOR(nsteps, 2, (guided, 2), gemm_kquant_loop, &lc);
     }
 }
 
@@ -3107,12 +3340,18 @@ static void unpack_row_q32(uint32_t type, const uint8_t *row, int nb, uint8_t *q
     }
 }
 
-// pack Q8 activations: values as for the K-quants, plus per (vector, group, token) the scale xd
-// (g_gyd) and xd·Σxq (g_gbs)
-static void gemm_pack_q8(const q8_blk_t *xq, size_t s8, int nb, int cols) {
-    int ng = cols / 32, nk4 = cols / 4, nvec = (nb + GV - 1) / GV;
-    #pragma omp parallel for schedule(static)
-    for (int c = 0; c < nvec; c++) {
+// gemm_pack_q8: one vector of tokens
+typedef struct {
+    const q8_blk_t *xq; size_t s8; int nb; int nk4; int ng;
+} pack_q8_loop_t;
+static void pack_q8_loop(void *ctx, int64_t i0, int64_t i1) {
+    const pack_q8_loop_t *c = (const pack_q8_loop_t *)ctx;
+    const q8_blk_t *xq = c->xq;
+    size_t s8 = c->s8;
+    int nb = c->nb;
+    int nk4 = c->nk4;
+    int ng = c->ng;
+    for (int c = (int)i0; c < (int)i1; c++) {
         int32_t *dst = (int32_t *)(g_gpk + (size_t)c * nk4 * GV * 4);
         for (int t = 0; t < GV; t++) {
             int tok = c * GV + t;
@@ -3125,6 +3364,16 @@ static void gemm_pack_q8(const q8_blk_t *xq, size_t s8, int nb, int cols) {
                 g_gbs[((size_t)c * ng + g) * GV + t] = y ? y[g].d * (float)(y[g].s16[0] + y[g].s16[1]) : 0.0f;
             }
         }
+    }
+}
+
+// pack Q8 activations: values as for the K-quants, plus per (vector, group, token) the scale xd
+// (g_gyd) and xd·Σxq (g_gbs)
+static void gemm_pack_q8(const q8_blk_t *xq, size_t s8, int nb, int cols) {
+    int ng = cols / 32, nk4 = cols / 4, nvec = (nb + GV - 1) / GV;
+    {
+        pack_q8_loop_t lc = { xq, s8, nb, nk4, ng };
+        FG_PAR_FOR(nvec, 1, (static), pack_q8_loop, &lc);
     }
 }
 
@@ -3176,18 +3425,26 @@ static void gemm32_main(const uint8_t *q, const float *sc, const float *mn, size
 static void gemm32_r1vn(const uint8_t *q, const float *sc, const float *mn, size_t qo, size_t so, int cols, int c0, float *Y, int ldy, int64_t r, int nb) { gemm32_kern(1, GEMM_NV, q, sc, mn, qo, so, cols, c0, Y, ldy, r, nb); }
 static void gemm32_r1v1(const uint8_t *q, const float *sc, const float *mn, size_t qo, size_t so, int cols, int c0, float *Y, int ldy, int64_t r, int nb) { gemm32_kern(1, 1, q, sc, mn, qo, so, cols, c0, Y, ldy, r, nb); }
 
-// Y = W · X for a 32-block weight and nb ≥ GV tokens already quantized to Q8 (xq, stride s8)
-static void gemm_q32(tensor_t *t, int cols, int64_t rows, const q8_blk_t *xq, size_t s8,
-                     float *Y, int ldy, int nb) {
-    uint64_t stride = row_stride(t->type, (uint64_t)cols);
-    gemm_alloc(g_max_cols);
-    gemm_pack_q8(xq, s8, nb, cols);
-    int nvec = (nb + GV - 1) / GV, nbl = cols / 32;
-    size_t qoff = (size_t)g_gemm_cols + 64, soff = (size_t)g_gemm_cols / 16 + 1;
-    int64_t nsteps = (rows + GEMM_NR - 1) / GEMM_NR;
-    #pragma omp parallel for schedule(guided, 2)
-    for (int64_t st = 0; st < nsteps; st++) {
-        int th = omp_get_thread_num();
+// gemm_q32: steps of GEMM_NR rows
+typedef struct {
+    tensor_t *t; int cols; int64_t rows; uint64_t stride; size_t qoff; size_t soff; int nvec; int nbl;
+    float *Y; int ldy; int nb;
+} gemm_q32_loop_t;
+static void gemm_q32_loop(void *ctx, int64_t i0, int64_t i1) {
+    const gemm_q32_loop_t *c = (const gemm_q32_loop_t *)ctx;
+    tensor_t *t = c->t;
+    int cols = c->cols;
+    int64_t rows = c->rows;
+    uint64_t stride = c->stride;
+    size_t qoff = c->qoff;
+    size_t soff = c->soff;
+    int nvec = c->nvec;
+    int nbl = c->nbl;
+    float *Y = c->Y;
+    int ldy = c->ldy;
+    int nb = c->nb;
+    for (int64_t st = i0; st < i1; st++) {
+        int th = fg_thread_num();
         int64_t r = st * GEMM_NR;
         int nr = rows - r < GEMM_NR ? (int)(rows - r) : GEMM_NR;
         for (int k = 0; k < nr; k++) {
@@ -3210,7 +3467,144 @@ static void gemm_q32(tensor_t *t, int cols, int64_t rows, const q8_blk_t *xq, si
         }
     }
 }
+
+// Y = W · X for a 32-block weight and nb ≥ GV tokens already quantized to Q8 (xq, stride s8)
+static void gemm_q32(tensor_t *t, int cols, int64_t rows, const q8_blk_t *xq, size_t s8,
+                     float *Y, int ldy, int nb) {
+    uint64_t stride = row_stride(t->type, (uint64_t)cols);
+    gemm_alloc(g_max_cols);
+    gemm_pack_q8(xq, s8, nb, cols);
+    int nvec = (nb + GV - 1) / GV, nbl = cols / 32;
+    size_t qoff = (size_t)g_gemm_cols + 64, soff = (size_t)g_gemm_cols / 16 + 1;
+    int64_t nsteps = (rows + GEMM_NR - 1) / GEMM_NR;
+    {
+        gemm_q32_loop_t lc = { t, cols, rows, stride, qoff, soff, nvec, nbl, Y, ldy, nb };
+        FG_PAR_FOR(nsteps, 2, (guided, 2), gemm_q32_loop, &lc);
+    }
+}
 #endif
+
+// matmul: quantize the inputs
+typedef struct {
+    const float *X; int ldx; int kind; int cols; size_t s8; size_t sk;
+} quant_loop_t;
+static void quant_loop(void *ctx, int64_t i0, int64_t i1) {
+    const quant_loop_t *c = (const quant_loop_t *)ctx;
+    const float *X = c->X;
+    int ldx = c->ldx;
+    int kind = c->kind;
+    int cols = c->cols;
+    size_t s8 = c->s8;
+    size_t sk = c->sk;
+    for (int b = (int)i0; b < (int)i1; b++) {
+        quantize_act(kind, X + (size_t)b * ldx, g_bxq8 + b * s8, g_bxq8k + b * sk, cols);
+    }
+}
+
+// matmul without an integer kernel: rows
+typedef struct {
+    tensor_t *t; const uint8_t *raw; uint64_t stride; int cols; const float *X; int ldx; float *Y; int
+    ldy; int nb; int fail;
+} deq_loop_t;
+static void deq_loop(void *ctx, int64_t i0, int64_t i1) {
+    deq_loop_t *c = (deq_loop_t *)ctx;
+    tensor_t *t = c->t;
+    const uint8_t *raw = c->raw;
+    uint64_t stride = c->stride;
+    int cols = c->cols;
+    const float *X = c->X;
+    int ldx = c->ldx;
+    float *Y = c->Y;
+    int ldy = c->ldy;
+    int nb = c->nb;
+    int fail = 0;
+    for (int64_t r = i0; r < i1; r++) {
+        float *scr = g_scratch[fg_thread_num()];
+        if (dequantize_row(t->type, raw + (uint64_t)r * stride, scr, cols) != 0) { fail = 1; continue; }
+        for (int b = 0; b < nb; b++)
+            Y[(size_t)b * ldy + r] = dot_f32v(scr, X + (size_t)b * ldx, cols);
+    }
+    if (fail) c->fail = 1;
+}
+
+// matmul in tiles: blocks of RB rows
+typedef struct {
+    tensor_t *t; const uint8_t *raw; uint64_t stride; int64_t rows; int cols; int kind; int RB; int TT;
+    int x4k; int x4q; size_t s8; size_t sk; const float *X; int ldx; float *Y; int ldy; int nb; int
+    fail;
+} tile_loop_t;
+static void tile_loop(void *ctx, int64_t i0, int64_t i1) {
+    tile_loop_t *c = (tile_loop_t *)ctx;
+    tensor_t *t = c->t;
+    const uint8_t *raw = c->raw;
+    uint64_t stride = c->stride;
+    int64_t rows = c->rows;
+    int cols = c->cols;
+    int kind = c->kind;
+    int RB = c->RB;
+    int TT = c->TT;
+    int x4k = c->x4k;
+    int x4q = c->x4q;
+    size_t s8 = c->s8;
+    size_t sk = c->sk;
+    const float *X = c->X;
+    int ldx = c->ldx;
+    float *Y = c->Y;
+    int ldy = c->ldy;
+    int nb = c->nb;
+    int fail = 0;
+    for (int64_t blk = i0; blk < i1; blk++) {
+        int64_t r0 = blk * RB, r1 = r0 + RB < rows ? r0 + RB : rows;
+        for (int b0 = 0; b0 < nb; b0 += TT) {
+            int b1 = b0 + TT < nb ? b0 + TT : nb;
+            for (int64_t r = r0; r < r1; r++) {
+                const uint8_t *rb = raw + (uint64_t)r * stride;
+                if (b0 == 0) prefetch_ahead(rb, stride);   // as in matvec: the rows ahead stream in
+                int b = b0;
+                if (x4k) {          // groups of 4 inputs share one unpacking of the weight row
+                    for (; b + 4 <= b1; b += 4) {
+                        const q8k_blk_t *yk[4] = { g_bxq8k + b * sk, g_bxq8k + (b + 1) * sk,
+                                                   g_bxq8k + (b + 2) * sk, g_bxq8k + (b + 3) * sk };
+                        float o[4];
+                        if (t->type == T_Q4_K) dot_q4_K_q8k_x4(rb, yk, cols / 256, o);
+                        else                   dot_q6_K_q8k_x4(rb, yk, cols / 256, o);
+                        for (int i = 0; i < 4; i++) Y[(size_t)(b + i) * ldy + r] = o[i];
+                    }
+                    if (t->type == T_Q6_K && b1 - b >= 2) {   // 2 or 3 left: still one unpacking
+                        int nl = b1 - b;
+                        const q8k_blk_t *yk[3];
+                        float o[3];
+                        for (int i = 0; i < nl; i++) yk[i] = g_bxq8k + (b + i) * sk;
+                        dot_q6_K_q8k_xn(nl, rb, yk, cols / 256, o);
+                        for (int i = 0; i < nl; i++) Y[(size_t)(b + i) * ldy + r] = o[i];
+                        b = b1;
+                    }
+                } else if (x4q) {
+                    for (; b + 4 <= b1; b += 4) {
+                        const q8_blk_t *yq[4] = { g_bxq8 + b * s8, g_bxq8 + (b + 1) * s8,
+                                                  g_bxq8 + (b + 2) * s8, g_bxq8 + (b + 3) * s8 };
+                        float o[4];
+                        dot_q32_q8_x4(t->type, rb, yq, cols / 32, o);
+                        for (int i = 0; i < 4; i++) Y[(size_t)(b + i) * ldy + r] = o[i];
+                    }
+                    if (b1 - b >= 2) {
+                        int nl = b1 - b;
+                        const q8_blk_t *yq[3];
+                        float o[3];
+                        for (int i = 0; i < nl; i++) yq[i] = g_bxq8 + (b + i) * s8;
+                        dot_q32_q8_xn(nl, t->type, rb, yq, cols / 32, o);
+                        for (int i = 0; i < nl; i++) Y[(size_t)(b + i) * ldy + r] = o[i];
+                        b = b1;
+                    }
+                }
+                for (; b < b1; b++)
+                    Y[(size_t)b * ldy + r] = dot_row(t->type, kind, rb, g_bxq8 + b * s8, g_bxq8k + b * sk,
+                                                     X + (size_t)b * ldx, cols, &fail);
+            }
+        }
+    }
+    if (fail) c->fail = 1;
+}
 
 // Y[b·ldy + r] = dot(W[r], X[b·ldx ...]) for b < nb (nb ≤ FG_BATCH) — each weight row is loaded once
 // and multiplied with all nb inputs while it is still in cache (prompt processing)
@@ -3232,9 +3626,10 @@ static int matmul(tensor_t *t, const float *X, int ldx, float *Y, int ldy, int n
     const uint8_t *raw = t->data;
     int kind = type_uses_q8(t->type, cols);
     size_t s8 = (size_t)g_max_cols / 32 + 1, sk = (size_t)g_max_cols / 256 + 1;
-    #pragma omp parallel for schedule(static)
-    for (int b = 0; b < nb; b++)
-        quantize_act(kind, X + (size_t)b * ldx, g_bxq8 + b * s8, g_bxq8k + b * sk, cols);
+    {
+        quant_loop_t lc = { X, ldx, kind, cols, s8, sk };
+        FG_PAR_FOR(nb, 1, (static), quant_loop, &lc);
+    }
 #if defined(__AVX2__)
     // Q4_K / Q6_K with a real batch: unpack each row once, int8 GEMM with dpbusd. Not for the small
     // batches of speculative decoding (≤ RP_SMALL): the GEMM sums in another order, and the tiled
@@ -3253,12 +3648,10 @@ static int matmul(tensor_t *t, const float *X, int ldx, float *Y, int ldy, int n
     int deq = kind == ACT_F32 && t->type != T_F32 && t->type != T_F16 && t->type != T_BF16;
     int fail = 0;
     if (deq) {
-        #pragma omp parallel for schedule(static)
-        for (int64_t r = 0; r < rows; r++) {
-            float *scr = g_scratch[omp_get_thread_num()];
-            if (dequantize_row(t->type, raw + (uint64_t)r * stride, scr, cols) != 0) { fail = 1; continue; }
-            for (int b = 0; b < nb; b++)
-                Y[(size_t)b * ldy + r] = dot_f32v(scr, X + (size_t)b * ldx, cols);
+        {
+            deq_loop_t lc = { t, raw, stride, cols, X, ldx, Y, ldy, nb, 0 };
+            FG_PAR_FOR(rows, 4, (static), deq_loop, &lc);
+            if (lc.fail) fail = 1;
         }
     } else {
         // tiles: a block of rows × a group of inputs small enough to stay in L1, so every input is
@@ -3272,56 +3665,11 @@ static int matmul(tensor_t *t, const float *X, int ldx, float *Y, int ldy, int n
         if (TT > nb) TT = nb;
         const int RB = 16;
         int64_t nblk = (rows + RB - 1) / RB;
-        #pragma omp parallel for schedule(static)
-        for (int64_t blk = 0; blk < nblk; blk++) {
-            int64_t r0 = blk * RB, r1 = r0 + RB < rows ? r0 + RB : rows;
-            for (int b0 = 0; b0 < nb; b0 += TT) {
-                int b1 = b0 + TT < nb ? b0 + TT : nb;
-                for (int64_t r = r0; r < r1; r++) {
-                    const uint8_t *rb = raw + (uint64_t)r * stride;
-                    if (b0 == 0) prefetch_ahead(rb, stride);   // as in matvec: the rows ahead stream in
-                    int b = b0;
-                    if (x4k) {          // groups of 4 inputs share one unpacking of the weight row
-                        for (; b + 4 <= b1; b += 4) {
-                            const q8k_blk_t *yk[4] = { g_bxq8k + b * sk, g_bxq8k + (b + 1) * sk,
-                                                       g_bxq8k + (b + 2) * sk, g_bxq8k + (b + 3) * sk };
-                            float o[4];
-                            if (t->type == T_Q4_K) dot_q4_K_q8k_x4(rb, yk, cols / 256, o);
-                            else                   dot_q6_K_q8k_x4(rb, yk, cols / 256, o);
-                            for (int i = 0; i < 4; i++) Y[(size_t)(b + i) * ldy + r] = o[i];
-                        }
-                        if (t->type == T_Q6_K && b1 - b >= 2) {   // 2 or 3 left: still one unpacking
-                            int nl = b1 - b;
-                            const q8k_blk_t *yk[3];
-                            float o[3];
-                            for (int i = 0; i < nl; i++) yk[i] = g_bxq8k + (b + i) * sk;
-                            dot_q6_K_q8k_xn(nl, rb, yk, cols / 256, o);
-                            for (int i = 0; i < nl; i++) Y[(size_t)(b + i) * ldy + r] = o[i];
-                            b = b1;
-                        }
-                    } else if (x4q) {
-                        for (; b + 4 <= b1; b += 4) {
-                            const q8_blk_t *yq[4] = { g_bxq8 + b * s8, g_bxq8 + (b + 1) * s8,
-                                                      g_bxq8 + (b + 2) * s8, g_bxq8 + (b + 3) * s8 };
-                            float o[4];
-                            dot_q32_q8_x4(t->type, rb, yq, cols / 32, o);
-                            for (int i = 0; i < 4; i++) Y[(size_t)(b + i) * ldy + r] = o[i];
-                        }
-                        if (b1 - b >= 2) {
-                            int nl = b1 - b;
-                            const q8_blk_t *yq[3];
-                            float o[3];
-                            for (int i = 0; i < nl; i++) yq[i] = g_bxq8 + (b + i) * s8;
-                            dot_q32_q8_xn(nl, t->type, rb, yq, cols / 32, o);
-                            for (int i = 0; i < nl; i++) Y[(size_t)(b + i) * ldy + r] = o[i];
-                            b = b1;
-                        }
-                    }
-                    for (; b < b1; b++)
-                        Y[(size_t)b * ldy + r] = dot_row(t->type, kind, rb, g_bxq8 + b * s8, g_bxq8k + b * sk,
-                                                         X + (size_t)b * ldx, cols, &fail);
-                }
-            }
+        {
+            tile_loop_t lc = { t, raw, stride, rows, cols, kind, RB, TT, x4k, x4q, s8, sk, X, ldx,
+                Y, ldy, nb, 0 };
+            FG_PAR_FOR(nblk, 1, (static), tile_loop, &lc);
+            if (lc.fail) fail = 1;
         }
     }
     if (fail) {
@@ -3371,10 +3719,11 @@ static inline float gelu_f(float x) {
 static inline float silu_f(float x) { return x / (1.0f + expf(-x)); }
 
 // RoPE on the first n_rot dims of each head
-//   neox=1: halves (Gemma/Qwen)   neox=0: adjacent pairs (Llama/Mistral)
+//   neox=1: halves (Gemma/Qwen/Phi)   neox=0: adjacent pairs (Llama/Mistral)
 // freq_scale: linear position scaling (1/factor) — large Gemma 3 models use it on global layers
+// mscale: multiplies cos and sin (LongRoPE attention factor of the 128k Phi models, 1 elsewhere)
 static void apply_rope(float *x, int total, int pos, int head_dim, int n_rot,
-                       double base, double freq_scale, const float *freq_factors, int neox) {
+                       double base, double freq_scale, const float *freq_factors, int neox, float mscale) {
     int half = n_rot / 2;
     // the angles depend only on the position and the pair index, not on the head: compute once
     float cs[512], sn[512];
@@ -3382,8 +3731,8 @@ static void apply_rope(float *x, int total, int pos, int head_dim, int n_rot,
     for (int j = 0; j < half; j++) {
         double theta = (double)pos * freq_scale / pow(base, (double)(2 * j) / (double)n_rot);
         if (freq_factors) theta /= (double)freq_factors[j];
-        cs[j] = (float)cos(theta);
-        sn[j] = (float)sin(theta);
+        cs[j] = (float)(cos(theta) * mscale);
+        sn[j] = (float)(sin(theta) * mscale);
     }
     for (int ho = 0; ho + head_dim <= total; ho += head_dim) {
         for (int j = 0; j < half; j++) {
@@ -3442,6 +3791,49 @@ static inline __m128 hsum4_ps(__m256 a, __m256 b, __m256 c, __m256 d) {
     return _mm_add_ps(_mm256_castps256_ps128(t), _mm256_extractf128_ps(t, 1));
 }
 #endif
+
+// Gated FFN activations. expf and tanhf cost tens of ns per value with MinGW's libm, a large part
+// of each generated token on small models, so both go through one vectorized sigmoid.
+#if defined(__AVX2__) && defined(__FMA__)
+// 1/(1 + e^-x). With e = e^-|x|: 1/(1+e) for x >= 0 and e/(1+e) for x < 0, so the exponent never
+// gets positive and cannot overflow.
+static inline __m256 sigmoid_ps(__m256 x) {
+    const __m256 one = _mm256_set1_ps(1.0f);
+    __m256 e = exp_neg_ps(_mm256_or_ps(x, _mm256_set1_ps(-0.0f)));
+    __m256 num = _mm256_blendv_ps(one, e, x);   // picks e where x is negative
+    return _mm256_div_ps(num, _mm256_add_ps(one, e));
+}
+#endif
+
+// g[i] = silu(g[i]) * u[i], silu(x) = x * sigmoid(x)
+static void silu_mul(float *g, const float *u, int n) {
+    int i = 0;
+#if defined(__AVX2__) && defined(__FMA__)
+    for (; i + 8 <= n; i += 8) {
+        __m256 x = _mm256_loadu_ps(g + i);
+        __m256 y = _mm256_mul_ps(x, sigmoid_ps(x));
+        _mm256_storeu_ps(g + i, _mm256_mul_ps(y, _mm256_loadu_ps(u + i)));
+    }
+#endif
+    for (; i < n; i++) g[i] = silu_f(g[i]) * u[i];
+}
+
+// g[i] = gelu(g[i]) * u[i]. (1 + tanh t) / 2 = sigmoid(2t), so gelu(x) = x * sigmoid(2t) with the
+// t of gelu_f; for negative x this also keeps the digits that 1 + tanh(t) cancels.
+static void gelu_mul(float *g, const float *u, int n) {
+    int i = 0;
+#if defined(__AVX2__) && defined(__FMA__)
+    const __m256 c1 = _mm256_set1_ps(2.0f * 0.7978845608028654f);
+    const __m256 c3 = _mm256_set1_ps(2.0f * 0.7978845608028654f * 0.044715f);
+    for (; i + 8 <= n; i += 8) {
+        __m256 x = _mm256_loadu_ps(g + i);
+        __m256 t2 = _mm256_mul_ps(x, _mm256_fmadd_ps(c3, _mm256_mul_ps(x, x), c1));
+        __m256 y = _mm256_mul_ps(x, sigmoid_ps(t2));
+        _mm256_storeu_ps(g + i, _mm256_mul_ps(y, _mm256_loadu_ps(u + i)));
+    }
+#endif
+    for (; i < n; i++) g[i] = gelu_f(g[i]) * u[i];
+}
 
 // softmax of s[0..n) in place (vectorized exp)
 static void softmax_vec(float *s, int n) {
@@ -3770,8 +4162,8 @@ static void kvq_dequant_slice(const uint8_t *rec, float *out, int hd, int bits) 
 // =========================================================================
 
 // supported chat templates
-enum { TMPL_GEMMA, TMPL_CHATML, TMPL_MISTRAL, TMPL_LLAMA3, TMPL_GEMMA4 };
-static const char *tmpl_names[] = { "gemma", "chatml", "mistral", "llama3", "gemma4" };
+enum { TMPL_GEMMA, TMPL_CHATML, TMPL_MISTRAL, TMPL_LLAMA3, TMPL_GEMMA4, TMPL_PHI3, TMPL_PHI4 };
+static const char *tmpl_names[] = { "gemma", "chatml", "mistral", "llama3", "gemma4", "phi3", "phi4" };
 
 typedef struct {
     char **tokens;
@@ -3785,6 +4177,7 @@ typedef struct {
     int is_bpe;          // 1 = GPT-2 BPE (Qwen), 0 = SentencePiece (Gemma/Mistral)
     int add_bos;
     int tmpl;            // TMPL_*
+    int tmpl_nl;         // TMPL_PHI3: newline after each role tag and <|end|> (Phi-3/3.5), not in Phi-4-mini
     const int *ttype;    // tokenizer.ggml.token_type (may be NULL)
     size_t ttype_n;
     uint16_t byte_cp[256];   // BPE: byte → codepoint (GPT-2 map)
@@ -3856,14 +4249,19 @@ static int tok_is_control(const tok_t *t, int id) {
     return t->ttype && id >= 0 && id < (int)t->ttype_n && t->ttype[id] == TOKEN_TYPE_CONTROL;
 }
 
-static void add_stop(tok_t *t, int id) {
+static void add_stop_any(tok_t *t, int id) {
     if (id < 0) return;
-    // a token found by text lookup is accepted only if it is CONTROL — otherwise it may be ordinary text in the vocab
-    if (t->ttype && id < (int)t->ttype_n && t->ttype[id] != TOKEN_TYPE_CONTROL) return;
     for (int i = 0; i < t->n_stops; i++)
         if (t->stop_ids[i] == id) return;
     if (t->n_stops < (int)(sizeof(t->stop_ids) / sizeof(t->stop_ids[0])))
         t->stop_ids[t->n_stops++] = id;
+}
+
+static void add_stop(tok_t *t, int id) {
+    if (id < 0) return;
+    // a token found by text lookup is accepted only if it is CONTROL — otherwise it may be ordinary text in the vocab
+    if (t->ttype && id < (int)t->ttype_n && t->ttype[id] != TOKEN_TYPE_CONTROL) return;
+    add_stop_any(t, id);
 }
 
 static int tok_load(tok_t *t, gguf_t *g) {
@@ -3916,15 +4314,22 @@ static int tok_load(tok_t *t, gguf_t *g) {
     // choose the chat template: from tokenizer.chat_template first, then from vocab tokens
     kv_t *ct = kv_find(g, "tokenizer.chat_template");
     const char *cts = (ct && ct->kind == KV_STR) ? ct->str : NULL;
+    // Phi-4 = ChatML with <|im_sep|> after the role, so it is checked before ChatML
+    const char *phi3_asst = cts && strstr(cts, "<|end|>") ? strstr(cts, "<|assistant|>") : NULL;
     if (cts && strstr(cts, "<|turn>"))                  t->tmpl = TMPL_GEMMA4;
     else if (cts && strstr(cts, "<start_of_turn>"))     t->tmpl = TMPL_GEMMA;
+    else if (cts && strstr(cts, "<|im_sep|>"))          t->tmpl = TMPL_PHI4;
     else if (cts && strstr(cts, "<|im_start|>"))        t->tmpl = TMPL_CHATML;
     else if (cts && strstr(cts, "<|start_header_id|>")) t->tmpl = TMPL_LLAMA3;
+    else if (phi3_asst)                                 t->tmpl = TMPL_PHI3;
     else if (cts && strstr(cts, "[INST]"))              t->tmpl = TMPL_MISTRAL;
     else if (tok_lookup(t, "<|turn>", 7) >= 0)                   t->tmpl = TMPL_GEMMA4;
     else if (tok_lookup(t, "<start_of_turn>", 15) >= 0)          t->tmpl = TMPL_GEMMA;
+    else if (tok_lookup(t, "<|im_sep|>", 10) >= 0)               t->tmpl = TMPL_PHI4;
     else if (tok_lookup(t, "<|im_start|>", 12) >= 0)             t->tmpl = TMPL_CHATML;
     else if (tok_lookup(t, "<|start_header_id|>", 19) >= 0)      t->tmpl = TMPL_LLAMA3;
+    else if (tok_lookup(t, "<|assistant|>", 13) >= 0 && tok_lookup(t, "<|end|>", 7) >= 0)
+                                                                 t->tmpl = TMPL_PHI3;
     else if (tok_lookup(t, "[INST]", 6) >= 0)                    t->tmpl = TMPL_MISTRAL;
     else {
         kv_t *ak = kv_find(g, "general.architecture");
@@ -3937,6 +4342,14 @@ static int tok_load(tok_t *t, gguf_t *g) {
     // so the default (0 for BPE) would be wrong and the model would drift off context
     if (t->tmpl == TMPL_LLAMA3 && t->bos_id >= 0 && !kv_find(g, "tokenizer.ggml.add_bos_token"))
         t->add_bos = 1;
+    if (t->tmpl == TMPL_PHI3) {
+        // Phi-3/3.5 write '<|user|>\n' and '<|end|>\n'; Phi-4-mini's template has no newlines
+        // ('<|assistant|>' closes the string). Without a template: the Phi-3 form
+        t->tmpl_nl = !phi3_asst || phi3_asst[13] == '\n' || phi3_asst[13] == '\\';
+        // turns end with <|end|> — not every converted file marks it as a control token, so add it by name
+        add_stop_any(t, tok_lookup(t, "<|end|>", 7));
+    }
+    if (t->tmpl == TMPL_PHI4) add_stop_any(t, tok_lookup(t, "<|im_end|>", 10));
 
     printf("[Tokenizer] %d tokens (%s), template=%s, bos=%d add_bos=%d, stops=",
            t->n_tokens, t->is_bpe ? "BPE" : "SPM", tmpl_names[t->tmpl], t->bos_id, t->add_bos);
@@ -4102,6 +4515,34 @@ static int *encode_chat(tok_t *t, msg_t *msgs, int n_msgs, int add_bos, int clos
         }
         break;
     }
+    case TMPL_PHI3: { // <|role|>\n...<|end|>\n (Phi-3/3.5) or <|role|>...<|end|> (Phi-4-mini)
+        const char *nl = t->tmpl_nl ? "\n" : "";
+        if (close_prev) { ids_push_special(t, &b, "<|end|>"); ids_push_text(t, &b, nl, NULL); }
+        for (int i = 0; i < n_msgs; i++) {
+            const char *role = strcmp(msgs[i].role, "assistant") == 0 ? "<|assistant|>"
+                             : strcmp(msgs[i].role, "system") == 0    ? "<|system|>" : "<|user|>";
+            ids_push_special(t, &b, role);
+            ids_push_text(t, &b, nl, msgs[i].content);
+            ids_push_special(t, &b, "<|end|>");
+            ids_push_text(t, &b, nl, NULL);
+        }
+        ids_push_special(t, &b, "<|assistant|>");
+        ids_push_text(t, &b, nl, NULL);
+        break;
+    }
+    case TMPL_PHI4: // <|im_start|>role<|im_sep|>...<|im_end|> — ChatML without newlines
+        if (close_prev) ids_push_special(t, &b, "<|im_end|>");
+        for (int i = 0; i < n_msgs; i++) {
+            ids_push_special(t, &b, "<|im_start|>");
+            ids_push_text(t, &b, msgs[i].role, NULL);
+            ids_push_special(t, &b, "<|im_sep|>");
+            ids_push_text(t, &b, "", msgs[i].content);
+            ids_push_special(t, &b, "<|im_end|>");
+        }
+        ids_push_special(t, &b, "<|im_start|>");
+        ids_push_text(t, &b, "assistant", NULL);
+        ids_push_special(t, &b, "<|im_sep|>");
+        break;
     case TMPL_GEMMA4: // <|turn>role\n...<turn|>\n — with a separate system role, the reply ends with <turn|>
         if (close_prev) { ids_push_special(t, &b, "<turn|>"); ids_push_text(t, &b, "\n", NULL); }
         for (int i = 0; i < n_msgs; i++) {
@@ -4343,8 +4784,9 @@ typedef struct {
     int v_norm;
     float attn_scale;
     double rope_scale;   // freq_scale for global layers only
-    int act_gelu;        // 1 = GELU (Gemma), 0 = SiLU (Qwen/Mistral/Llama)
-    int rope_neox;       // 1 = halves (Gemma/Qwen), 0 = pairs (Llama/Mistral)
+    float rope_mscale;   // cos/sin factor: LongRoPE attention factor (Phi 128k models), otherwise 1
+    int act_gelu;        // 1 = GELU (Gemma), 0 = SiLU (Qwen/Mistral/Llama/Phi)
+    int rope_neox;       // 1 = halves (Gemma/Qwen/Phi), 0 = pairs (Llama/Mistral)
     float embd_scale;
     int n_layer, n_embd, n_ple, n_swa, n_kv_from_start;
     int n_rot, n_rot_swa;
@@ -4424,6 +4866,22 @@ static int64_t tensor_rows(tensor_t *t) {
     return r;
 }
 
+// rows r0..r0+n-1 of a 2D matrix as a matrix of its own, pointing into the same data: fused tensors
+// (Phi-3: Q/K/V in attn_qkv, gate/up in ffn_up) become separate matrices without a copy, so every
+// kernel, the repacking and the GPU upload treat them like any other weight. Never freed, like the model
+static tensor_t *tensor_view_rows(const tensor_t *t, int64_t r0, int64_t n) {
+    tensor_t *v = (tensor_t *)malloc(sizeof(tensor_t));
+    if (!v) return NULL;
+    *v = *t;
+    uint64_t stride = row_stride(t->type, t->ne[0]);
+    v->ne[1] = (uint64_t)n;
+    v->data = t->data + (uint64_t)r0 * stride;
+    v->nbytes = (uint64_t)n * stride;
+    v->gpu = NULL;
+    v->rp = NULL;
+    return v;
+}
+
 // stacked expert tensor [cols, rows, n]: one 2D matrix per expert, contiguous in the file
 static int exps_shape_ok(const tensor_t *t, int cols, int rows, int n) {
     return t->n_dims == 3 && t->ne[0] == (uint64_t)cols && t->ne[1] == (uint64_t)rows &&
@@ -4443,14 +4901,22 @@ static int model_load(model_t *m, gguf_t *g, int n_ctx) {
     char key[160];
 #define K(fmt) (snprintf(key, sizeof(key), "%s." fmt, arch), key)
 
-    // per-architecture settings — gemma* / qwen2 / qwen3 / qwen3moe / llama (includes Mistral)
+    // per-architecture settings — gemma* / qwen2 / qwen3 / qwen3moe / llama (includes Mistral) / phi3
     snprintf(m->arch_name, sizeof(m->arch_name), "%s", arch);
     m->is_gemma = strncmp(arch, "gemma", 5) == 0;
-    if (!m->is_gemma && strncmp(arch, "qwen", 4) != 0 &&
+    // phi3 = Phi-3, Phi-3.5-mini, Phi-4, Phi-4-mini: the llama block with fused Q/K/V and gate/up
+    // tensors, NeoX RoPE (partial in Phi-4-mini) and LongRoPE in the 128k models
+    int is_phi3 = strcmp(arch, "phi3") == 0;
+    if (strcmp(arch, "phi2") == 0 || strcmp(arch, "phimoe") == 0) {
+        fprintf(stderr, "arch '%s' is not supported (Phi-3, Phi-3.5-mini and Phi-4 use 'phi3', which is)\n", arch);
+        return -1;
+    }
+    if (!m->is_gemma && strncmp(arch, "qwen", 4) != 0 && !is_phi3 &&
         strcmp(arch, "llama") != 0 && strcmp(arch, "mistral") != 0)
         fprintf(stderr, "[warn] arch '%s' is untested — continuing with the standard llama path\n", arch);
     m->act_gelu = m->is_gemma;
     m->rope_neox = !(strcmp(arch, "llama") == 0 || strcmp(arch, "mistral") == 0);
+    m->rope_mscale = 1.0f;
 
     // Gemma 3 — the differences as implemented by llama.cpp (LLM_ARCH_GEMMA3); the Gemma 4 path is unchanged
     int is_g3 = strcmp(arch, "gemma3") == 0;
@@ -4474,6 +4940,7 @@ static int model_load(model_t *m, gguf_t *g, int n_ctx) {
     m->embd_scale = m->is_gemma ? sqrtf((float)m->n_embd) : 1.0f;
     m->n_ple = (int)kv_num(g, K("embedding_length_per_layer_input"), 0);
     m->n_swa = (int)kv_num(g, K("attention.sliding_window"), 0);
+    if (is_phi3) m->n_swa = 0;   // Phi-3 files carry a window, but llama.cpp runs them without one too
     int shared_kv = (int)kv_num(g, K("attention.shared_kv_layers"), 0);
     m->n_kv_from_start = m->n_layer - shared_kv;
     m->rope_base     = kv_num(g, K("rope.freq_base"), m->is_gemma ? 1e6 : 10000.0);
@@ -4531,6 +4998,23 @@ static int model_load(model_t *m, gguf_t *g, int n_ctx) {
         m->ple_proj_norm  = must_f32(g, "per_layer_proj_norm.weight", NULL, &err);
     }
     m->rope_freqs = load_f32(g, "rope_freqs.weight", &m->rope_freqs_n);
+    if (is_phi3 && !m->rope_freqs) {
+        // LongRoPE (Phi-3/3.5-mini 128k, Phi-4-mini): per-frequency divisors, the long set when the context
+        // is longer than the original training context (as llama.cpp chooses), plus a fixed factor on
+        // cos/sin. Files without the tensors (4k models, Phi-4) get plain RoPE
+        int orig = (int)kv_num(g, K("rope.scaling.original_context_length"), kv_num(g, K("context_length"), 0));
+        int use_long = orig > 0 && n_ctx > orig;
+        m->rope_freqs = load_f32(g, use_long ? "rope_factors_long.weight" : "rope_factors_short.weight",
+                                 &m->rope_freqs_n);
+        if (m->rope_freqs) {
+            // the converter stores the factor; otherwise the formula of the Phi-3 code: √(1 + ln s / ln orig)
+            double s = orig > 0 ? kv_num(g, K("context_length"), 0) / orig : 1.0;
+            double af = s > 1.0 ? sqrt(1.0 + log(s) / log((double)orig)) : 1.0;
+            m->rope_mscale = (float)kv_num(g, K("rope.scaling.attn_factor"), af);
+            printf("[Phi] LongRoPE %s factors (ctx %d, original %d), attn factor %.4f\n",
+                   use_long ? "long" : "short", n_ctx, orig, m->rope_mscale);
+        }
+    }
 
     // head dim from metadata (fallback when there is no q_norm)
     int meta_n_head = (int)kv_num(g, K("attention.head_count"), 0);
@@ -4545,7 +5029,8 @@ static int model_load(model_t *m, gguf_t *g, int n_ctx) {
 #define BLK(fmt) (snprintf(nm, sizeof(nm), "blk.%d." fmt, i), nm)
 
         L->attn_norm = must_f32(g, BLK("attn_norm.weight"), NULL, &err);
-        L->wq = must_tensor(g, BLK("attn_q.weight"), &err);
+        tensor_t *wqkv = tensor_find(g, BLK("attn_qkv.weight"));   // Phi-3: Q, K and V in one matrix
+        if (!wqkv) L->wq = must_tensor(g, BLK("attn_q.weight"), &err);
         L->wo = must_tensor(g, BLK("attn_output.weight"), &err);
         int qn = 0;
         L->q_norm = load_f32(g, BLK("attn_q_norm.weight"), &qn); // Gemma/Qwen3
@@ -4561,6 +5046,21 @@ static int model_load(model_t *m, gguf_t *g, int n_ctx) {
             fprintf(stderr, "L%d: cannot determine head_dim\n", i);
             return -1;
         }
+        if (wqkv) {
+            // rows [Q | K | V] = n_head·hd, n_head_kv·hd, n_head_kv·hd — three views of the same data
+            int nh = meta_n_head, nkv = (int)kv_num(g, K("attention.head_count_kv"), nh);
+            int64_t qd = (int64_t)nh * L->head_dim, kd = (int64_t)nkv * L->head_dim;
+            if (nh <= 0 || nkv <= 0 || wqkv->n_dims != 2 || tensor_rows(wqkv) != qd + 2 * kd ||
+                i >= m->n_kv_from_start) {
+                fprintf(stderr, "L%d: attn_qkv has %lld rows, expected %lld (%d+2x%d heads of %d)\n", i,
+                        (long long)tensor_rows(wqkv), (long long)(qd + 2 * kd), nh, nkv, L->head_dim);
+                return -1;
+            }
+            L->wq = tensor_view_rows(wqkv, 0, qd);
+            L->wk = tensor_view_rows(wqkv, qd, kd);
+            L->wv = tensor_view_rows(wqkv, qd + kd, kd);
+            if (!L->wq || !L->wk || !L->wv) return -1;
+        }
         L->q_dim = (int)tensor_rows(L->wq);
         L->n_head = L->q_dim / L->head_dim;
         if (L->n_head * L->head_dim != L->q_dim) {
@@ -4569,9 +5069,11 @@ static int model_load(model_t *m, gguf_t *g, int n_ctx) {
         }
 
         if (i < m->n_kv_from_start) {
-            L->wk = must_tensor(g, BLK("attn_k.weight"), &err);
-            L->wv = tensor_find(g, BLK("attn_v.weight")); // may be NULL in Gemma (V = K)
-            if (!L->wv && !m->is_gemma) { fprintf(stderr, "missing tensor: %s\n", nm); return -1; }
+            if (!L->wk) L->wk = must_tensor(g, BLK("attn_k.weight"), &err);
+            if (!L->wv) {
+                L->wv = tensor_find(g, BLK("attn_v.weight")); // may be NULL in Gemma (V = K)
+                if (!L->wv && !m->is_gemma) { fprintf(stderr, "missing tensor: %s\n", nm); return -1; }
+            }
             int kn = 0;
             L->k_norm = load_f32(g, BLK("attn_k_norm.weight"), &kn);
             if (m->is_gemma && !L->k_norm) { fprintf(stderr, "missing tensor: %s\n", nm); return -1; }
@@ -4615,10 +5117,22 @@ static int model_load(model_t *m, gguf_t *g, int n_ctx) {
             }
             L->ff_dim = m->ff_exp;
         } else {
-            L->ffn_gate = must_tensor(g, BLK("ffn_gate.weight"), &err);
+            L->ffn_gate = tensor_find(g, BLK("ffn_gate.weight"));
             L->ffn_up   = must_tensor(g, BLK("ffn_up.weight"), &err);
             L->ffn_down = must_tensor(g, BLK("ffn_down.weight"), &err);
             if (err) break;
+            if (!L->ffn_gate) {
+                // Phi-3: gate and up stacked in ffn_up [n_embd, 2·ff], gate first — two views
+                tensor_t *gu = L->ffn_up;
+                int64_t ff = (int64_t)L->ffn_down->ne[0];
+                if (gu->n_dims != 2 || tensor_rows(gu) != 2 * ff) {
+                    fprintf(stderr, "missing tensor: blk.%d.ffn_gate.weight\n", i);
+                    return -1;
+                }
+                L->ffn_gate = tensor_view_rows(gu, 0, ff);
+                L->ffn_up   = tensor_view_rows(gu, ff, ff);
+                if (!L->ffn_gate || !L->ffn_up) return -1;
+            }
             L->ff_dim = (int)tensor_rows(L->ffn_gate);
         }
         L->ffn_post_norm = load_f32(g, BLK("post_ffw_norm.weight"), NULL);
@@ -4835,6 +5349,67 @@ static int read_embedding(tensor_t *t, int row, float *out, int n, float scale) 
     return 0;
 }
 
+// moe_ffn: gate and up rows of the selected experts
+typedef struct {
+    tensor_t *tg; tensor_t *tu; uint64_t sg; uint64_t su; int qg; int qu; const int *sel; int ff; int
+    n_embd; const float *x; float *h; int fail;
+} moe_up_loop_t;
+static void moe_up_loop(void *ctx, int64_t i0, int64_t i1) {
+    moe_up_loop_t *c = (moe_up_loop_t *)ctx;
+    tensor_t *tg = c->tg;
+    tensor_t *tu = c->tu;
+    uint64_t sg = c->sg;
+    uint64_t su = c->su;
+    int qg = c->qg;
+    int qu = c->qu;
+    const int *sel = c->sel;
+    int ff = c->ff;
+    int n_embd = c->n_embd;
+    const float *x = c->x;
+    float *h = c->h;
+    int fail = 0;
+    for (int r = (int)i0; r < (int)i1; r++) {
+        uint64_t row = (uint64_t)sel[r / ff] * ff + r % ff;
+        float gv = dot_row(tg->type, qg, tg->data + row * sg, g_xq8, g_xq8k, x, n_embd, &fail);
+        float uv = dot_row(tu->type, qu, tu->data + row * su, g_xq8, g_xq8k, x, n_embd, &fail);
+        h[r] = silu_f(gv) * uv;
+    }
+    if (fail) c->fail = 1;
+}
+
+// moe_ffn: down rows, summed over the selected experts
+typedef struct {
+    model_t *m; tensor_t *td; uint64_t sd; int qd; int nbd; int nbk; const int *sel; const float *w;
+    const float *h; int k; int ff; int n_embd; float *out; int fail;
+} moe_down_loop_t;
+static void moe_down_loop(void *ctx, int64_t i0, int64_t i1) {
+    moe_down_loop_t *c = (moe_down_loop_t *)ctx;
+    model_t *m = c->m;
+    tensor_t *td = c->td;
+    uint64_t sd = c->sd;
+    int qd = c->qd;
+    int nbd = c->nbd;
+    int nbk = c->nbk;
+    const int *sel = c->sel;
+    const float *w = c->w;
+    const float *h = c->h;
+    int k = c->k;
+    int ff = c->ff;
+    int n_embd = c->n_embd;
+    float *out = c->out;
+    int fail = 0;
+    for (int i = (int)i0; i < (int)i1; i++) {
+        float s = 0.0f;
+        for (int j = 0; j < k; j++) {
+            uint64_t row = (uint64_t)sel[j] * n_embd + i;
+            s += w[j] * dot_row(td->type, qd, td->data + row * sd, m->moe_xq + j * nbd, m->moe_xk + j * nbk,
+                                h + j * ff, ff, &fail);
+        }
+        out[i] = s;
+    }
+    if (fail) c->fail = 1;
+}
+
 // FFN with experts (MoE) — matches llama.cpp build_moe_ffn for qwen3moe:
 // router → softmax → top-k experts → renormalize their weights to sum to 1 (norm_topk_prob)
 // → for each expert down(SiLU(gate·x) * up·x) → weighted sum.
@@ -4865,12 +5440,10 @@ static int moe_ffn(model_t *m, layer_t *L, const float *x, float *out) {
     quantize_act(qg, x, g_xq8, g_xq8k, n_embd);
     if (qu != qg) quantize_act(qu, x, g_xq8, g_xq8k, n_embd);
     int fail = 0;
-    #pragma omp parallel for schedule(static)
-    for (int r = 0; r < k * ff; r++) {
-        uint64_t row = (uint64_t)sel[r / ff] * ff + r % ff;
-        float gv = dot_row(tg->type, qg, tg->data + row * sg, g_xq8, g_xq8k, x, n_embd, &fail);
-        float uv = dot_row(tu->type, qu, tu->data + row * su, g_xq8, g_xq8k, x, n_embd, &fail);
-        h[r] = silu_f(gv) * uv;
+    {
+        moe_up_loop_t lc = { tg, tu, sg, su, qg, qu, sel, ff, n_embd, x, h, 0 };
+        FG_PAR_FOR(k * ff, 16, (static), moe_up_loop, &lc);
+        if (lc.fail) fail = 1;
     }
 
     // down: different input per expert — each output row sums k weighted experts
@@ -4878,15 +5451,10 @@ static int moe_ffn(model_t *m, layer_t *L, const float *x, float *out) {
     int qd = type_uses_q8(td->type, ff), nbd = ff / 32, nbk = ff / 256;
     for (int j = 0; j < k; j++)
         quantize_act(qd, h + j * ff, m->moe_xq + j * nbd, m->moe_xk + j * nbk, ff);
-    #pragma omp parallel for schedule(static)
-    for (int i = 0; i < n_embd; i++) {
-        float s = 0.0f;
-        for (int j = 0; j < k; j++) {
-            uint64_t row = (uint64_t)sel[j] * n_embd + i;
-            s += w[j] * dot_row(td->type, qd, td->data + row * sd, m->moe_xq + j * nbd, m->moe_xk + j * nbk,
-                                h + j * ff, ff, &fail);
-        }
-        out[i] = s;
+    {
+        moe_down_loop_t lc = { m, td, sd, qd, nbd, nbk, sel, w, h, k, ff, n_embd, out, 0 };
+        FG_PAR_FOR(n_embd, 16, (static), moe_down_loop, &lc);
+        if (lc.fail) fail = 1;
     }
     if (fail) {
         fprintf(stderr, "moe: unsupported expert type %s/%s/%s\n",
@@ -4899,6 +5467,29 @@ static int moe_ffn(model_t *m, layer_t *L, const float *x, float *out) {
 // =========================================================================
 // Forward pass — matches llama.cpp gemma4.cpp and the working Go version
 // =========================================================================
+
+// attention of one token: items i0..i1, each up to R query heads of one key/value head
+typedef struct {
+    model_t *m; const float *ck, *cv;
+    int start, pos, kv_dim, cache_cap, hd, G, R, ng, par;
+    float qk_scale;
+} att_loop_t;
+static void att_loop(void *ctx, int64_t i0, int64_t i1) {
+    const att_loop_t *c = (const att_loop_t *)ctx;
+    model_t *m = c->m;
+    int hd = c->hd;
+    float *scores = m->ascores + (size_t)(c->par ? fg_thread_num() : 0) * 4 * m->ald;
+    for (int it = (int)i0; it < (int)i1; it++) {
+        int kvh = it / c->ng, g0 = (it % c->ng) * c->R, nr = c->G - g0 < c->R ? c->G - g0 : c->R;
+        const float *qr[4]; float *orow[4]; int st[4], en[4];
+        for (int r = 0; r < nr; r++) {
+            int h = kvh * c->G + g0 + r;
+            qr[r] = m->q + h * hd; orow[r] = m->attn_out + h * hd; st[r] = c->start; en[r] = c->pos;
+        }
+        attn_rows(nr, qr, orow, st, en, c->ck, c->cv, c->kv_dim, kvh * hd, c->cache_cap, hd, c->qk_scale,
+                  scores, m->ald);
+    }
+}
 
 static float *forward(model_t *m, int token, int pos) {
     int n_embd = m->n_embd, n_ple = m->n_ple;
@@ -4954,7 +5545,7 @@ static float *forward(model_t *m, int token, int pos) {
         if (L->q_norm)
             for (int h = 0; h < L->n_head; h++)
                 rmsnorm_w(m->q + h * hd, L->q_norm, hd, m->norm_eps);
-        apply_rope(m->q, L->q_dim, pos, hd, n_rot, base, fscale, ff, m->rope_neox);
+        apply_rope(m->q, L->q_dim, pos, hd, n_rot, base, fscale, ff, m->rope_neox, m->rope_mscale);
 
         // K/V for owning layers
         if (own_kv) {
@@ -4970,7 +5561,7 @@ static float *forward(model_t *m, int token, int pos) {
                 if (L->k_norm) rmsnorm_w(m->k + h * hd, L->k_norm, hd, m->norm_eps);
                 if (m->v_norm) rmsnorm_plain(m->v + h * hd, hd, m->norm_eps);
             }
-            apply_rope(m->k, L->kv_dim, pos, hd, n_rot, base, fscale, ff, m->rope_neox);
+            apply_rope(m->k, L->kv_dim, pos, hd, n_rot, base, fscale, ff, m->rope_neox, m->rope_mscale);
 
             int slot = pos % m->cache_cap[il];
             if (m->kvq == 2) { // debug: the reference cache takes k/v before rotation
@@ -5028,24 +5619,16 @@ static float *forward(model_t *m, int token, int pos) {
             int R = 4, nt = omp_get_max_threads();
             while (R > 1 && n_head_kv * ((G + R - 1) / R) < nt) R /= 2;
             int ng = (G + R - 1) / R, par = (long)np * L->n_head >= 2048;
-            #pragma omp parallel for schedule(static) if(par)
-            for (int it = 0; it < n_head_kv * ng; it++) {
-                int kvh = it / ng, g0 = (it % ng) * R, nr = G - g0 < R ? G - g0 : R;
-                const float *qr[4]; float *orow[4]; int st[4], en[4];
-                for (int r = 0; r < nr; r++) {
-                    int h = kvh * G + g0 + r;
-                    qr[r] = m->q + h * hd; orow[r] = m->attn_out + h * hd; st[r] = start; en[r] = pos;
-                }
-                attn_rows(nr, qr, orow, st, en, ck, cv, kv_dim, kvh * hd, cache_cap, hd, qk_scale,
-                          m->ascores + (size_t)(par ? omp_get_thread_num() : 0) * 4 * m->ald, m->ald);
-            }
+            att_loop_t c = { m, ck, cv, start, pos, kv_dim, cache_cap, hd, G, R, ng, par, qk_scale };
+            if (par) FG_PAR_FOR(n_head_kv * ng, 1, (static), att_loop, &c);
+            else     att_loop(&c, 0, n_head_kv * ng);
         } else {
             // TurboQuant cache: heads one by one, split over the threads (each has its own scores
             // buffer); the KV debug mode (kvq == 2) shares buffers and stays on one thread
             int par = m->kvq != 2 && (long)np * L->n_head >= 2048;
             #pragma omp parallel for schedule(static) if(par)
             for (int h = 0; h < L->n_head; h++) {
-                float *scores = par ? m->bscores + (size_t)omp_get_thread_num() * m->n_ctx : m->scores;
+                float *scores = par ? m->bscores + (size_t)fg_thread_num() * m->n_ctx : m->scores;
                 int kvh = h * n_head_kv / L->n_head;
                 const float *qh = m->q + h * hd;
                 int kvo = kvh * hd;
@@ -5126,9 +5709,9 @@ static float *forward(model_t *m, int token, int pos) {
             float *of[2] = { m->gate, m->up };
             if (matvec_multi(2, tf, m->f, of) != 0) return NULL;
             if (m->act_gelu)
-                for (int i = 0; i < L->ff_dim; i++) m->gate[i] = gelu_f(m->gate[i]) * m->up[i];
+                gelu_mul(m->gate, m->up, L->ff_dim);
             else
-                for (int i = 0; i < L->ff_dim; i++) m->gate[i] = silu_f(m->gate[i]) * m->up[i];
+                silu_mul(m->gate, m->up, L->ff_dim);
             if (matvec(L->ffn_down, m->gate, m->ffn_out) != 0) return NULL;
         }
         if (L->ffn_post_norm) rmsnorm_w(m->ffn_out, L->ffn_post_norm, n_embd, m->norm_eps);
@@ -5138,7 +5721,7 @@ static float *forward(model_t *m, int token, int pos) {
         if (n_ple > 0) {
             if (matvec(L->ple_inp_gate, m->ffn_out, m->ple_t) != 0) return NULL;
             const float *pl = m->ple_in + il * n_ple;
-            for (int i = 0; i < n_ple; i++) m->ple_t[i] = gelu_f(m->ple_t[i]) * pl[i];
+            gelu_mul(m->ple_t, pl, n_ple);
             if (matvec(L->ple_proj, m->ple_t, m->ple_t2) != 0) return NULL;
             rmsnorm_w(m->ple_t2, L->ple_post_norm, n_embd, m->norm_eps);
             for (int i = 0; i < n_embd; i++) m->ffn_out[i] += m->ple_t2[i];
@@ -5194,6 +5777,191 @@ static int batch_alloc(model_t *m) {
     return 0;
 }
 
+// forward_chunk: bias, norm and RoPE of Q, per token
+typedef struct {
+    model_t *m; layer_t *L; int pos0; int hd; int n_rot; double base; double fscale; const float *ff;
+    int LQ;
+} chunk_q_loop_t;
+static void chunk_q_loop(void *ctx, int64_t i0, int64_t i1) {
+    const chunk_q_loop_t *c = (const chunk_q_loop_t *)ctx;
+    model_t *m = c->m;
+    layer_t *L = c->L;
+    int pos0 = c->pos0;
+    int hd = c->hd;
+    int n_rot = c->n_rot;
+    double base = c->base;
+    double fscale = c->fscale;
+    const float *ff = c->ff;
+    int LQ = c->LQ;
+    for (int b = (int)i0; b < (int)i1; b++) {
+        float *q = m->bq + (size_t)b * LQ;
+        if (L->bq) for (int i = 0; i < L->q_dim; i++) q[i] += L->bq[i];
+        if (L->q_norm)
+            for (int h = 0; h < L->n_head; h++) rmsnorm_w(q + h * hd, L->q_norm, hd, m->norm_eps);
+        apply_rope(q, L->q_dim, pos0 + b, hd, n_rot, base, fscale, ff, m->rope_neox, m->rope_mscale);
+    }
+}
+
+// forward_chunk: the same for K/V, and into the cache
+typedef struct {
+    model_t *m; layer_t *L; int pos0; int hd; int n_rot; double base; double fscale; const float *ff;
+    int LKV; int il;
+} chunk_kv_loop_t;
+static void chunk_kv_loop(void *ctx, int64_t i0, int64_t i1) {
+    const chunk_kv_loop_t *c = (const chunk_kv_loop_t *)ctx;
+    model_t *m = c->m;
+    layer_t *L = c->L;
+    int pos0 = c->pos0;
+    int hd = c->hd;
+    int n_rot = c->n_rot;
+    double base = c->base;
+    double fscale = c->fscale;
+    const float *ff = c->ff;
+    int LKV = c->LKV;
+    int il = c->il;
+    for (int b = (int)i0; b < (int)i1; b++) {
+        float *k = m->bk + (size_t)b * LKV, *v = m->bv + (size_t)b * LKV;
+        int pos = pos0 + b;
+        if (L->bk) for (int i = 0; i < L->kv_dim; i++) k[i] += L->bk[i];
+        if (L->wv) { if (L->bv) for (int i = 0; i < L->kv_dim; i++) v[i] += L->bv[i]; }
+        else memcpy(v, k, L->kv_dim * sizeof(float)); // V = raw K projection
+        for (int h = 0; h < L->n_head_kv; h++) {
+            if (L->k_norm) rmsnorm_w(k + h * hd, L->k_norm, hd, m->norm_eps);
+            if (m->v_norm) rmsnorm_plain(v + h * hd, hd, m->norm_eps);
+        }
+        apply_rope(k, L->kv_dim, pos, hd, n_rot, base, fscale, ff, m->rope_neox, m->rope_mscale);
+        int slot = pos % m->cache_cap[il];
+        if (m->kvq) {
+            for (int h = 0; h < L->n_head_kv; h++) {
+                kvq_rotate(k + h * hd, hd);
+                kvq_rotate(v + h * hd, hd);
+                kvq_quant_slice(k + h * hd, hd,
+                    m->cache_kq[il] + (size_t)slot * m->kq_stride[il] + h * KVQ_REC(hd, m->kvq_kbits),
+                    m->kvq_kbits);
+                kvq_quant_slice(v + h * hd, hd,
+                    m->cache_vq[il] + (size_t)slot * m->vq_stride[il] + h * KVQ_REC(hd, m->kvq_vbits),
+                    m->kvq_vbits);
+            }
+        } else {
+            memcpy(m->cache_k[il] + (size_t)slot * L->kv_dim, k, L->kv_dim * sizeof(float));
+            memcpy(m->cache_v[il] + (size_t)slot * L->kv_dim, v, L->kv_dim * sizeof(float));
+        }
+    }
+}
+
+// forward_chunk: attention, up to 4 (token, head) rows of one key/value head
+typedef struct {
+    model_t *m; int pos0; int swa; int hd; int LQ; int kv_dim; int cache_cap; const float *ck; const
+    float *cv; float qk_scale; int G; int nrows; int ntile;
+} chunk_att_loop_t;
+static void chunk_att_loop(void *ctx, int64_t i0, int64_t i1) {
+    const chunk_att_loop_t *c = (const chunk_att_loop_t *)ctx;
+    model_t *m = c->m;
+    int pos0 = c->pos0;
+    int swa = c->swa;
+    int hd = c->hd;
+    int LQ = c->LQ;
+    int kv_dim = c->kv_dim;
+    int cache_cap = c->cache_cap;
+    const float *ck = c->ck;
+    const float *cv = c->cv;
+    float qk_scale = c->qk_scale;
+    int G = c->G;
+    int nrows = c->nrows;
+    int ntile = c->ntile;
+    for (int it = (int)i0; it < (int)i1; it++) {
+        int kvh = it / ntile, r0 = (it % ntile) * 4, nr = nrows - r0 < 4 ? nrows - r0 : 4;
+        const float *qr[4]; float *orow[4]; int st[4], en[4];
+        for (int r = 0; r < nr; r++) {
+            int b = (r0 + r) / G, h = kvh * G + (r0 + r) % G, pos = pos0 + b, start = 0;
+            if (swa && m->n_swa > 0 && pos + 1 > m->n_swa) start = pos + 1 - m->n_swa;
+            if (pos + 1 - start > cache_cap) start = pos + 1 - cache_cap;
+            qr[r] = m->bq + (size_t)b * LQ + h * hd;
+            orow[r] = m->batt + (size_t)b * LQ + h * hd;
+            st[r] = start; en[r] = pos;
+        }
+        attn_rows(nr, qr, orow, st, en, ck, cv, kv_dim, kvh * hd, cache_cap, hd, qk_scale,
+                  m->ascores + (size_t)fg_thread_num() * 4 * m->ald, m->ald);
+    }
+}
+
+// forward_chunk: attention, one (token, head) pair at a time
+typedef struct {
+    model_t *m; int pos0; int swa; int hd; int LQ; int kv_dim; int cache_cap; const float *ck; const
+    float *cv; float qk_scale; const uint8_t *ckq; const uint8_t *cvq; int kqs; int vqs; int n_head; int
+    n_head_kv;
+} chunk_att1_loop_t;
+static void chunk_att1_loop(void *ctx, int64_t i0, int64_t i1) {
+    const chunk_att1_loop_t *c = (const chunk_att1_loop_t *)ctx;
+    model_t *m = c->m;
+    int pos0 = c->pos0;
+    int swa = c->swa;
+    int hd = c->hd;
+    int LQ = c->LQ;
+    int kv_dim = c->kv_dim;
+    int cache_cap = c->cache_cap;
+    const float *ck = c->ck;
+    const float *cv = c->cv;
+    float qk_scale = c->qk_scale;
+    const uint8_t *ckq = c->ckq;
+    const uint8_t *cvq = c->cvq;
+    int kqs = c->kqs;
+    int vqs = c->vqs;
+    int n_head = c->n_head;
+    int n_head_kv = c->n_head_kv;
+    for (int bh = (int)i0; bh < (int)i1; bh++) {
+        int b = bh / n_head, h = bh % n_head, pos = pos0 + b;
+        float *scores = m->bscores + (size_t)fg_thread_num() * m->n_ctx;
+        int start = 0;
+        if (swa && m->n_swa > 0 && pos + 1 > m->n_swa) start = pos + 1 - m->n_swa;
+        if (pos + 1 - start > cache_cap) start = pos + 1 - cache_cap;
+        int np = pos + 1 - start;
+        int kvh = h * n_head_kv / n_head, kvo = kvh * hd;
+        float *qh = m->bq + (size_t)b * LQ + h * hd;
+        float *oh = m->batt + (size_t)b * LQ + h * hd;
+        if (m->kvq) {
+            kvq_rotate(qh, hd);
+            for (int p = start; p <= pos; p++)
+                scores[p - start] = kvq_dot_k(qh, ckq + (size_t)(p % cache_cap) * kqs
+                                              + kvh * KVQ_REC(hd, m->kvq_kbits), hd, m->kvq_kbits) * qk_scale;
+        } else {
+            for (int p = start; p <= pos; p++)
+                scores[p - start] = dot_f32v(qh, ck + (size_t)(p % cache_cap) * kv_dim + kvo, hd) * qk_scale;
+        }
+        softmax_inplace(scores, np);
+        memset(oh, 0, hd * sizeof(float));
+        for (int p = start; p <= pos; p++) {
+            float w = scores[p - start];
+            if (w == 0.0f) continue;
+            if (m->kvq) {
+                kvq_axpy_v(oh, w, cvq + (size_t)(p % cache_cap) * vqs
+                                + kvh * KVQ_REC(hd, m->kvq_vbits), hd, m->kvq_vbits);
+            } else {
+                const float *pv = cv + (size_t)(p % cache_cap) * kv_dim + kvo;
+                for (int i = 0; i < hd; i++) oh[i] += w * pv[i];
+            }
+        }
+        if (m->kvq) kvq_unrotate(oh, hd);
+    }
+}
+
+// forward_chunk: the FFN activation, per token
+typedef struct {
+    model_t *m; int LF; int fd; int gelu;
+} chunk_act_loop_t;
+static void chunk_act_loop(void *ctx, int64_t i0, int64_t i1) {
+    const chunk_act_loop_t *c = (const chunk_act_loop_t *)ctx;
+    model_t *m = c->m;
+    int LF = c->LF;
+    int fd = c->fd;
+    int gelu = c->gelu;
+    for (int b = (int)i0; b < (int)i1; b++) {
+        float *g = m->bgate + (size_t)b * LF, *u = m->bup + (size_t)b * LF;
+        if (gelu) gelu_mul(g, u, fd);
+        else      silu_mul(g, u, fd);
+    }
+}
+
 // one batch of nb tokens at positions pos0..pos0+nb-1; logits for the last one when want_logits
 static int forward_chunk(model_t *m, const int *toks, int nb, int pos0, int want_logits) {
     int E = m->n_embd, LQ = m->ld_q, LKV = m->ld_kv, LF = m->ld_ff;
@@ -5227,45 +5995,16 @@ static int forward_chunk(model_t *m, const int *toks, int nb, int pos0, int want
             int lq[3] = { LQ, LKV, LKV };
             if (matmul_multi(L->wv ? 3 : 2, tq, m->bcur, E, oq, lq, nb) != 0) return -1;
         } else if (matmul(L->wq, m->bcur, E, m->bq, LQ, nb) != 0) return -1;
-        #pragma omp parallel for schedule(static)
-        for (int b = 0; b < nb; b++) {
-            float *q = m->bq + (size_t)b * LQ;
-            if (L->bq) for (int i = 0; i < L->q_dim; i++) q[i] += L->bq[i];
-            if (L->q_norm)
-                for (int h = 0; h < L->n_head; h++) rmsnorm_w(q + h * hd, L->q_norm, hd, m->norm_eps);
-            apply_rope(q, L->q_dim, pos0 + b, hd, n_rot, base, fscale, ff, m->rope_neox);
+        {
+            chunk_q_loop_t lc = { m, L, pos0, hd, n_rot, base, fscale, ff, LQ };
+            FG_PAR_FOR(nb, 1, (static), chunk_q_loop, &lc);
         }
 
         // K/V for owning layers, written into the cache for every token of the batch
         if (own_kv) {
-            #pragma omp parallel for schedule(static)
-            for (int b = 0; b < nb; b++) {
-                float *k = m->bk + (size_t)b * LKV, *v = m->bv + (size_t)b * LKV;
-                int pos = pos0 + b;
-                if (L->bk) for (int i = 0; i < L->kv_dim; i++) k[i] += L->bk[i];
-                if (L->wv) { if (L->bv) for (int i = 0; i < L->kv_dim; i++) v[i] += L->bv[i]; }
-                else memcpy(v, k, L->kv_dim * sizeof(float)); // V = raw K projection
-                for (int h = 0; h < L->n_head_kv; h++) {
-                    if (L->k_norm) rmsnorm_w(k + h * hd, L->k_norm, hd, m->norm_eps);
-                    if (m->v_norm) rmsnorm_plain(v + h * hd, hd, m->norm_eps);
-                }
-                apply_rope(k, L->kv_dim, pos, hd, n_rot, base, fscale, ff, m->rope_neox);
-                int slot = pos % m->cache_cap[il];
-                if (m->kvq) {
-                    for (int h = 0; h < L->n_head_kv; h++) {
-                        kvq_rotate(k + h * hd, hd);
-                        kvq_rotate(v + h * hd, hd);
-                        kvq_quant_slice(k + h * hd, hd,
-                            m->cache_kq[il] + (size_t)slot * m->kq_stride[il] + h * KVQ_REC(hd, m->kvq_kbits),
-                            m->kvq_kbits);
-                        kvq_quant_slice(v + h * hd, hd,
-                            m->cache_vq[il] + (size_t)slot * m->vq_stride[il] + h * KVQ_REC(hd, m->kvq_vbits),
-                            m->kvq_vbits);
-                    }
-                } else {
-                    memcpy(m->cache_k[il] + (size_t)slot * L->kv_dim, k, L->kv_dim * sizeof(float));
-                    memcpy(m->cache_v[il] + (size_t)slot * L->kv_dim, v, L->kv_dim * sizeof(float));
-                }
+            {
+                chunk_kv_loop_t lc = { m, L, pos0, hd, n_rot, base, fscale, ff, LKV, il };
+                FG_PAR_FOR(nb, 1, (static), chunk_kv_loop, &lc);
             }
         }
 
@@ -5281,56 +6020,16 @@ static int forward_chunk(model_t *m, const int *toks, int nb, int pos0, int want
         if (!m->kvq && G * n_head_kv == n_head) {
             // rows (token b, head g of the group) of one KV head, 4 at a time
             int nrows = nb * G, ntile = (nrows + 3) / 4;
-            #pragma omp parallel for schedule(dynamic, 1)
-            for (int it = 0; it < n_head_kv * ntile; it++) {
-                int kvh = it / ntile, r0 = (it % ntile) * 4, nr = nrows - r0 < 4 ? nrows - r0 : 4;
-                const float *qr[4]; float *orow[4]; int st[4], en[4];
-                for (int r = 0; r < nr; r++) {
-                    int b = (r0 + r) / G, h = kvh * G + (r0 + r) % G, pos = pos0 + b, start = 0;
-                    if (swa && m->n_swa > 0 && pos + 1 > m->n_swa) start = pos + 1 - m->n_swa;
-                    if (pos + 1 - start > cache_cap) start = pos + 1 - cache_cap;
-                    qr[r] = m->bq + (size_t)b * LQ + h * hd;
-                    orow[r] = m->batt + (size_t)b * LQ + h * hd;
-                    st[r] = start; en[r] = pos;
-                }
-                attn_rows(nr, qr, orow, st, en, ck, cv, kv_dim, kvh * hd, cache_cap, hd, qk_scale,
-                          m->ascores + (size_t)omp_get_thread_num() * 4 * m->ald, m->ald);
+            {
+                chunk_att_loop_t lc = { m, pos0, swa, hd, LQ, kv_dim, cache_cap, ck, cv, qk_scale,
+                    G, nrows, ntile };
+                FG_PAR_FOR(n_head_kv * ntile, 1, (dynamic, 1), chunk_att_loop, &lc);
             }
         } else {
-            #pragma omp parallel for schedule(dynamic, 1)
-            for (int bh = 0; bh < nb * n_head; bh++) {
-                int b = bh / n_head, h = bh % n_head, pos = pos0 + b;
-                float *scores = m->bscores + (size_t)omp_get_thread_num() * m->n_ctx;
-                int start = 0;
-                if (swa && m->n_swa > 0 && pos + 1 > m->n_swa) start = pos + 1 - m->n_swa;
-                if (pos + 1 - start > cache_cap) start = pos + 1 - cache_cap;
-                int np = pos + 1 - start;
-                int kvh = h * n_head_kv / n_head, kvo = kvh * hd;
-                float *qh = m->bq + (size_t)b * LQ + h * hd;
-                float *oh = m->batt + (size_t)b * LQ + h * hd;
-                if (m->kvq) {
-                    kvq_rotate(qh, hd);
-                    for (int p = start; p <= pos; p++)
-                        scores[p - start] = kvq_dot_k(qh, ckq + (size_t)(p % cache_cap) * kqs
-                                                      + kvh * KVQ_REC(hd, m->kvq_kbits), hd, m->kvq_kbits) * qk_scale;
-                } else {
-                    for (int p = start; p <= pos; p++)
-                        scores[p - start] = dot_f32v(qh, ck + (size_t)(p % cache_cap) * kv_dim + kvo, hd) * qk_scale;
-                }
-                softmax_inplace(scores, np);
-                memset(oh, 0, hd * sizeof(float));
-                for (int p = start; p <= pos; p++) {
-                    float w = scores[p - start];
-                    if (w == 0.0f) continue;
-                    if (m->kvq) {
-                        kvq_axpy_v(oh, w, cvq + (size_t)(p % cache_cap) * vqs
-                                        + kvh * KVQ_REC(hd, m->kvq_vbits), hd, m->kvq_vbits);
-                    } else {
-                        const float *pv = cv + (size_t)(p % cache_cap) * kv_dim + kvo;
-                        for (int i = 0; i < hd; i++) oh[i] += w * pv[i];
-                    }
-                }
-                if (m->kvq) kvq_unrotate(oh, hd);
+            {
+                chunk_att1_loop_t lc = { m, pos0, swa, hd, LQ, kv_dim, cache_cap, ck, cv, qk_scale,
+                    ckq, cvq, kqs, vqs, n_head, n_head_kv };
+                FG_PAR_FOR(nb * n_head, 1, (dynamic, 1), chunk_att1_loop, &lc);
             }
         }
 
@@ -5354,11 +6053,9 @@ static int forward_chunk(model_t *m, const int *toks, int nb, int pos0, int want
             int lf[2] = { LF, LF };
             if (matmul_multi(2, tf, m->bf, E, of, lf, nb) != 0) return -1;
             int fd = L->ff_dim, gelu = m->act_gelu;
-            #pragma omp parallel for schedule(static)
-            for (int b = 0; b < nb; b++) {
-                float *g = m->bgate + (size_t)b * LF, *u = m->bup + (size_t)b * LF;
-                if (gelu) for (int i = 0; i < fd; i++) g[i] = gelu_f(g[i]) * u[i];
-                else      for (int i = 0; i < fd; i++) g[i] = silu_f(g[i]) * u[i];
+            {
+                chunk_act_loop_t lc = { m, LF, fd, gelu };
+                FG_PAR_FOR(nb, 1, (static), chunk_act_loop, &lc);
             }
             if (matmul(L->ffn_down, m->bgate, LF, m->bffn, E, nb) != 0) return -1;
         }
@@ -6399,6 +7096,45 @@ static int cmd_selftest(void) {
         free(ck); free(cv); free(qb); free(ob); free(sb);
     }
 
+    // --- SiLU (vectorized) against double, -100..100 plus extreme values; 8k+3 values so the tail runs too ---
+    {
+        enum { NS = 20003 };
+        float *g = (float *)malloc(NS * sizeof(float)), *u = (float *)malloc(NS * sizeof(float));
+        float *x = (float *)malloc(NS * sizeof(float));
+        for (int i = 0; i < NS; i++) { x[i] = (float)(i - NS / 2) / 100.0f; u[i] = (i & 1) ? 1.5f : -0.75f; }
+        x[0] = -1e30f; x[1] = 1e30f; x[2] = -0.0f; x[3] = -1000.0f; x[4] = 1000.0f;
+        memcpy(g, x, NS * sizeof(float));
+        silu_mul(g, u, NS);
+        double worst = 0;
+        int bad = 0;
+        for (int i = 0; i < NS; i++) {
+            double r = (double)x[i] / (1.0 + exp(-(double)x[i])) * u[i];
+            double e = fabs(g[i] - r) / (fabs(r) + 1e-30);
+            if (!isfinite(g[i])) bad = 1;
+            if (x[i] > -80.0f && x[i] != 0.0f && e > worst) worst = e;   // further down the result is ~0
+            if (x[i] <= -80.0f && fabs(g[i] - r) > 1e-30) bad = 1;
+        }
+        if (worst > 1e-6) bad = 1;
+        printf("SiLU vs double reference: rel_err=%.2e %s\n", worst, bad ? "FAIL" : "OK");
+        fails += bad;
+
+        // GELU: absolute error relative to |x|, because gelu_f (tail, non-AVX2 builds) cancels for x < 0
+        memcpy(g, x, NS * sizeof(float));
+        gelu_mul(g, u, NS);
+        worst = 0; bad = 0;
+        for (int i = 0; i < NS; i++) {
+            double v = x[i], t = 0.7978845608028654 * (v + 0.044715 * v * v * v);
+            double r = v / (1.0 + exp(-2.0 * t)) * u[i];
+            double e = fabs(g[i] - r) / (fabs(v) + 1e-30);
+            if (!isfinite(g[i])) bad = 1;
+            if (e > worst) worst = e;
+        }
+        if (worst > 1e-6) bad = 1;
+        printf("GELU vs double reference: err/|x|=%.2e %s\n", worst, bad ? "FAIL" : "OK");
+        fails += bad;
+        free(g); free(u); free(x);
+    }
+
     // --- 4-input kernels (prompt batches) must equal 4 single-input calls ---
     {
         int n4 = 1024;
@@ -6453,9 +7189,9 @@ static int cmd_selftest(void) {
     {
         float a[512], b[512], c[512];
         for (int i = 0; i < 512; i++) a[i] = b[i] = c[i] = (float)(rand() % 2000 - 1000) / 500.0f;
-        apply_rope(a, 512, 1234, 256, 256, 1e6, 0.5, NULL, 1);
-        apply_rope(b, 512, 617, 256, 256, 1e6, 1.0, NULL, 1);
-        apply_rope(c, 512, 1234, 256, 256, 1e6, 1.0, NULL, 1);
+        apply_rope(a, 512, 1234, 256, 256, 1e6, 0.5, NULL, 1, 1.0f);
+        apply_rope(b, 512, 617, 256, 256, 1e6, 1.0, NULL, 1, 1.0f);
+        apply_rope(c, 512, 1234, 256, 256, 1e6, 1.0, NULL, 1, 1.0f);
         float same = 0.0f, diff = 0.0f;
         for (int i = 0; i < 512; i++) {
             same = fmaxf(same, fabsf(a[i] - b[i]));
