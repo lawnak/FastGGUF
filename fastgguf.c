@@ -757,9 +757,52 @@ static int dequantize_row(uint32_t type, const uint8_t *raw, float *out, int n) 
 // (the sums are needed by K-quants: the min term in Q2_K/Q4_K/Q5_K and the zero offset in Q3_K/Q6_K)
 typedef struct { float d; int8_t qs[32]; int16_t s16[2]; } q8_blk_t;
 
+#if defined(__AVX2__)
+// 32 floats → 32 int8 = round(x·id) and the sums of the two halves. _mm256_cvtps_epi32 rounds like
+// lrintf (current mode: to nearest, ties to even), so this gives exactly the scalar loop's bytes
+static inline void q8_pack32(const float *x, float id, int8_t *q, int *s0, int *s1) {
+    __m256 vid = _mm256_set1_ps(id);
+    __m256i i0 = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(x), vid));
+    __m256i i1 = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(x + 8), vid));
+    __m256i i2 = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(x + 16), vid));
+    __m256i i3 = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(x + 24), vid));
+    __m256i a = _mm256_add_epi32(i0, i1), b = _mm256_add_epi32(i2, i3);
+    __m128i a4 = _mm_add_epi32(_mm256_castsi256_si128(a), _mm256_extracti128_si256(a, 1));
+    __m128i b4 = _mm_add_epi32(_mm256_castsi256_si128(b), _mm256_extracti128_si256(b, 1));
+    a4 = _mm_hadd_epi32(a4, b4);   // a0+a1, a2+a3, b0+b1, b2+b3
+    a4 = _mm_hadd_epi32(a4, a4);
+    *s0 = _mm_cvtsi128_si32(a4);
+    *s1 = _mm_extract_epi32(a4, 1);
+    __m256i p = _mm256_packs_epi16(_mm256_packs_epi32(i0, i1), _mm256_packs_epi32(i2, i3));
+    p = _mm256_permutevar8x32_epi32(p, _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7));
+    _mm256_storeu_si256((__m256i *)q, p);
+}
+
+static inline float amax_ps(const float *x, int n) {   // n a multiple of 8
+    const __m256 sgn = _mm256_set1_ps(-0.0f);
+    __m256 m = _mm256_setzero_ps();
+    for (int i = 0; i < n; i += 8) m = _mm256_max_ps(m, _mm256_andnot_ps(sgn, _mm256_loadu_ps(x + i)));
+    __m128 h = _mm_max_ps(_mm256_castps256_ps128(m), _mm256_extractf128_ps(m, 1));
+    h = _mm_max_ps(h, _mm_movehl_ps(h, h));
+    h = _mm_max_ss(h, _mm_movehdup_ps(h));
+    return _mm_cvtss_f32(h);
+}
+#endif
+
 // quantize a float vector into Q8 blocks (once per MatVec, then every row reuses it)
 static void quantize_q8(const float *x, q8_blk_t *out, int n) {
     int nb = n / 32;
+#if defined(__AVX2__)
+    for (int b = 0; b < nb; b++) {
+        float d = amax_ps(x + b * 32, 32) / 127.0f;
+        int s0, s1;
+        q8_pack32(x + b * 32, d > 0.0f ? 1.0f / d : 0.0f, out[b].qs, &s0, &s1);
+        out[b].d = d;
+        out[b].s16[0] = (int16_t)s0;
+        out[b].s16[1] = (int16_t)s1;
+    }
+    return;
+#endif
     for (int b = 0; b < nb; b++) {
         const float *xb = x + b * 32;
         float amax = 0.0f;
@@ -786,6 +829,20 @@ static void quantize_q8(const float *x, q8_blk_t *out, int n) {
 typedef struct { float d; int8_t qs[256]; int16_t bsums[16]; } q8k_blk_t;
 
 static void quantize_q8k(const float *x, q8k_blk_t *out, int n) {
+#if defined(__AVX2__)
+    for (int b = 0; b < n / 256; b++) {
+        const float *xb = x + b * 256;
+        float d = amax_ps(xb, 256) / 127.0f, id = d > 0.0f ? 1.0f / d : 0.0f;
+        out[b].d = d;
+        for (int g = 0; g < 8; g++) {
+            int s0, s1;
+            q8_pack32(xb + 32 * g, id, out[b].qs + 32 * g, &s0, &s1);
+            out[b].bsums[2 * g] = (int16_t)s0;
+            out[b].bsums[2 * g + 1] = (int16_t)s1;
+        }
+    }
+    return;
+#endif
     for (int b = 0; b < n / 256; b++) {
         const float *xb = x + b * 256;
         float amax = 0.0f;
@@ -2837,7 +2894,10 @@ static int matvec(tensor_t *t, const float *x, float *out) {
         return 0;
     }
 
-    #pragma omp parallel for schedule(guided, 32)
+    // chunks of 32 rows, smaller when there are few rows (a 68-row matrix would leave a thread idle)
+    int ch = (int)(rows / (4 * omp_get_max_threads()));
+    ch = ch < 1 ? 1 : ch > 32 ? 32 : ch;
+    #pragma omp parallel for schedule(guided, ch)
     for (int64_t r = 0; r < rows; r++) {
         prefetch_ahead(raw + (uint64_t)r * stride, stride);
         out[r] = dot_row(t->type, use_q8, raw + (uint64_t)r * stride, g_xq8, g_xq8k, x, cols, &fail);
@@ -4892,6 +4952,8 @@ static int moe_ffn(model_t *m, layer_t *L, const float *x, float *out) {
     #pragma omp parallel for schedule(static)
     for (int r = 0; r < k * ff; r++) {
         uint64_t row = (uint64_t)sel[r / ff] * per_e + r % ff;
+        prefetch_ahead(tg->data + row * sg, sg);   // two streams per expert: the gate rows and the up rows
+        prefetch_ahead(tu->data + (row + up_off) * su, su);
         float gv = dot_row(tg->type, qg, tg->data + row * sg, g_xq8, g_xq8k, x, n_embd, &fail);
         float uv = dot_row(tu->type, qu, tu->data + (row + up_off) * su, g_xq8, g_xq8k, x, n_embd, &fail);
         h[r] = silu_f(gv) * uv;
@@ -4902,14 +4964,27 @@ static int moe_ffn(model_t *m, layer_t *L, const float *x, float *out) {
     int qd = type_uses_q8(td->type, ff), nbd = ff / 32, nbk = ff / 256;
     for (int j = 0; j < k; j++)
         quantize_act(qd, h + j * ff, m->moe_xq + j * nbd, m->moe_xk + j * nbk, ff);
+    // expert by expert, so that each thread reads a contiguous run of one expert's rows (not a row
+    // of each of the k experts in turn); the weighted sum then goes in the same order as before
+    static float *dtmp;
+    static size_t dcap;
+    if ((size_t)k * n_embd > dcap) {
+        free(dtmp);
+        dcap = (size_t)k * n_embd;
+        if (!(dtmp = (float *)malloc(dcap * sizeof(float)))) { dcap = 0; return -1; }
+    }
+    #pragma omp parallel for schedule(static)
+    for (int r = 0; r < k * n_embd; r++) {
+        int j = r / n_embd;
+        uint64_t row = (uint64_t)sel[j] * n_embd + r % n_embd;
+        prefetch_ahead(td->data + row * sd, sd);
+        dtmp[r] = dot_row(td->type, qd, td->data + row * sd, m->moe_xq + j * nbd, m->moe_xk + j * nbk,
+                          h + j * ff, ff, &fail);
+    }
     #pragma omp parallel for schedule(static)
     for (int i = 0; i < n_embd; i++) {
         float s = 0.0f;
-        for (int j = 0; j < k; j++) {
-            uint64_t row = (uint64_t)sel[j] * n_embd + i;
-            s += w[j] * dot_row(td->type, qd, td->data + row * sd, m->moe_xq + j * nbd, m->moe_xk + j * nbk,
-                                h + j * ff, ff, &fail);
-        }
+        for (int j = 0; j < k; j++) s += w[j] * dtmp[(size_t)j * n_embd + i];
         out[i] = s;
     }
     if (fail) {
@@ -4936,6 +5011,7 @@ static int moe_ffn(model_t *m, layer_t *L, const float *x, float *out) {
 
 #define Q4_MAX_PLE_HEADS 64
 #define Q4_MAX_NGRAM 16
+#define Q4_MAX_CONV 16                // longest DeltaNet convolution kernel
 
 typedef struct {
     int recr;                         // 1 = Gated DeltaNet layer, 0 = full attention
@@ -5048,6 +5124,7 @@ static int q4_hc_mix(model_t *m, const float *gam, tensor_t *dinj, tensor_t *dow
     }
     for (int i = 0; i < lr; i++) Q->lo[i] = silu_f(Q->lo[i]);
     if (matvec(up, Q->lo, Q->gt) != 0) return -1;
+    #pragma omp parallel for schedule(static)
     for (int i = 0; i < E; i++) {
         float acc = 0.0f;
         for (int s = 0; s < hc; s++) acc += Q->xn[(size_t)s * E + i] * sigmoid_f(Q->gt[(size_t)s * E + i]);
@@ -5067,6 +5144,27 @@ static void q4_hc_combine(model_t *m) {
     }
 }
 
+// a·b and a·c in one pass over a
+static void dot2_f32v(const float *a, const float *b, const float *c, int n, float *ab, float *ac) {
+#if defined(__AVX2__) && defined(__FMA__)
+    __m256 s0 = _mm256_setzero_ps(), s1 = _mm256_setzero_ps(), t0 = _mm256_setzero_ps(), t1 = _mm256_setzero_ps();
+    int i = 0;
+    for (; i + 16 <= n; i += 16) {
+        __m256 a0 = _mm256_loadu_ps(a + i), a1 = _mm256_loadu_ps(a + i + 8);
+        s0 = _mm256_fmadd_ps(a0, _mm256_loadu_ps(b + i), s0);
+        s1 = _mm256_fmadd_ps(a1, _mm256_loadu_ps(b + i + 8), s1);
+        t0 = _mm256_fmadd_ps(a0, _mm256_loadu_ps(c + i), t0);
+        t1 = _mm256_fmadd_ps(a1, _mm256_loadu_ps(c + i + 8), t1);
+    }
+    float x = hsum_ps(_mm256_add_ps(s0, s1)), y = hsum_ps(_mm256_add_ps(t0, t1));
+    for (; i < n; i++) { x += a[i] * b[i]; y += a[i] * c[i]; }
+    *ab = x; *ac = y;
+#else
+    *ab = dot_f32v(a, b, n);
+    *ac = dot_f32v(a, c, n);
+#endif
+}
+
 // Gated DeltaNet, the part that runs token by token: convolution, the delta rule and the gated
 // norm. qkv/z/beta/alpha are this token's projections; the output goes to core [n_v_heads·S]
 static void q4_gdn_step(model_t *m, q4layer_t *QL, const float *qkv, const float *z, const float *beta,
@@ -5075,10 +5173,13 @@ static void q4_gdn_step(model_t *m, q4layer_t *QL, const float *qkv, const float
     int S = Q->hk, nk = Q->n_kh, nv = Q->n_vh, kd = Q->key_dim, cd = Q->conv_dim, K = Q->d_conv;
     // causal depthwise convolution over the last K inputs, then SiLU
     int Kc = K - 1;
+    const float *st[Q4_MAX_CONV];
+    for (int k = 0; k < Kc; k++) st[k] = QL->conv_st + (size_t)((pos + k) % Kc) * cd;
+    #pragma omp parallel for schedule(static)
     for (int c = 0; c < cd; c++) {
         const float *w = QL->conv_w + (size_t)c * K;
         float acc = w[K - 1] * qkv[c];
-        for (int k = 0; k < Kc; k++) acc += w[k] * QL->conv_st[(size_t)((pos + k) % Kc) * cd + c];
+        for (int k = 0; k < Kc; k++) acc += w[k] * st[k][c];
         Q->conv[c] = silu_f(acc);
     }
     if (Kc > 0)
@@ -5087,7 +5188,10 @@ static void q4_gdn_step(model_t *m, q4layer_t *QL, const float *qkv, const float
         l2norm_eps(Q->conv + (size_t)h * S, S, m->norm_eps);
         l2norm_eps(Q->conv + kd + (size_t)h * S, S, m->norm_eps);
     }
-    // the delta rule, one value head per iteration (key heads repeat: head h reads key head h % nk)
+    // the delta rule, one value head per iteration (key heads repeat: head h reads key head h % nk).
+    // Per state row: decay by eg, read with k, add the correction delta·k, read with q. Both reads
+    // come from one pass over the old row: (eg·row)·k = eg·(row·k), and
+    // (eg·row + delta·k)·q = eg·(row·q) + delta·(k·q); a second pass writes the new row
     float scale = 1.0f / sqrtf((float)S);
     #pragma omp parallel for schedule(static) if(nv >= 4)
     for (int h = 0; h < nv; h++) {
@@ -5096,12 +5200,13 @@ static void q4_gdn_step(model_t *m, q4layer_t *QL, const float *qkv, const float
         const float *q = Q->conv + (size_t)(h % nk) * S, *k = Q->conv + kd + (size_t)(h % nk) * S;
         const float *v = Q->conv + 2 * kd + (size_t)h * S;
         float *M = QL->ssm_st + (size_t)h * S * S, *o = core + (size_t)h * S;
-        for (int j = 0; j < S; j++) {   // decay, read with k, write back the correction, read with q
-            float *row = M + (size_t)j * S;
-            for (int i = 0; i < S; i++) row[i] *= eg;
-            float delta = (v[j] - dot_f32v(row, k, S)) * b;
-            for (int i = 0; i < S; i++) row[i] += delta * k[i];
-            o[j] = dot_f32v(row, q, S) * scale;
+        float kq = dot_f32v(k, q, S);
+        for (int j = 0; j < S; j++) {
+            float *row = M + (size_t)j * S, rk, rq;
+            dot2_f32v(row, k, q, S, &rk, &rq);
+            float delta = (v[j] - eg * rk) * b;
+            o[j] = (eg * rq + delta * kq) * scale;
+            for (int i = 0; i < S; i++) row[i] = row[i] * eg + delta * k[i];
         }
         // gated RMSNorm: norm(o) · w · sigmoid(z)
         rmsnorm_w(o, QL->ssm_norm, S, m->norm_eps);
@@ -5751,7 +5856,7 @@ static int q4_load(model_t *m, gguf_t *g, const char *arch, int n_ctx) {
     Q->n_kh   = (int)kv_num(g, QK("ssm.group_count"), 0);
     Q->hc     = (int)kv_num(g, QK("hyper_connection.count"), 0);
     Q->lr     = (int)kv_num(g, QK("hyper_connection.low_rank"), 0);
-    if (Q->d_conv <= 0 || Q->hk <= 0 || Q->n_vh <= 0 || Q->n_kh <= 0 || Q->n_vh % Q->n_kh || Q->hc < 2 || Q->lr <= 0) {
+    if (Q->d_conv <= 0 || Q->d_conv > Q4_MAX_CONV + 1 || Q->hk <= 0 || Q->n_vh <= 0 || Q->n_kh <= 0 || Q->n_vh % Q->n_kh || Q->hc < 2 || Q->lr <= 0) {
         fprintf(stderr, "bad qwen4 config: conv=%d state=%d v_heads=%d k_heads=%d hc=%d low_rank=%d\n",
                 Q->d_conv, Q->hk, Q->n_vh, Q->n_kh, Q->hc, Q->lr);
         return -1;
