@@ -18,6 +18,7 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdarg.h>
 #include <stdint.h>
 #include <string.h>
 #include <math.h>
@@ -465,7 +466,8 @@ typedef struct {
 typedef struct { const uint8_t *b; uint64_t pos, size; int err; } rdr_t;
 
 static int rneed(rdr_t *r, uint64_t n) {
-    if (r->err || r->pos + n > r->size) { r->err = 1; return -1; }
+    // as a subtraction: with a huge n from the file, pos + n would wrap around and pass the check
+    if (r->err || r->pos > r->size || n > r->size - r->pos) { r->err = 1; return -1; }
     return 0;
 }
 static uint8_t  ru8(rdr_t *r)  { if (rneed(r,1)) return 0; return r->b[r->pos++]; }
@@ -479,7 +481,8 @@ static double   rf64(rdr_t *r) { uint64_t v=ru64(r); double f; memcpy(&f,&v,8); 
 static char *rstr(rdr_t *r) {
     uint64_t n = ru64(r);
     if (rneed(r, n)) return NULL;
-    char *s = (char *)malloc(n + 1);
+    char *s = (char *)malloc((size_t)n + 1);   // n ≤ the bytes left in the file, so n + 1 cannot wrap
+    if (!s) { r->err = 1; return NULL; }
     memcpy(s, r->b + r->pos, n);
     s[n] = 0;
     r->pos += n;
@@ -503,6 +506,17 @@ static double read_scalar(rdr_t *r, uint32_t vt) {
     }
 }
 
+// bytes of one GGUF scalar of type vt (0: not a fixed-size scalar — string, array or unknown)
+static uint64_t gguf_scalar_size(uint32_t vt) {
+    switch (vt) {
+    case 0: case 1: case 7:  return 1;   // u8 i8 bool
+    case 2: case 3:          return 2;   // u16 i16
+    case 4: case 5: case 6:  return 4;   // u32 i32 f32
+    case 10: case 11: case 12: return 8; // u64 i64 f64
+    default: return 0;
+    }
+}
+
 static int gguf_open(gguf_t *g, const char *path) {
     memset(g, 0, sizeof(*g));
     g->alignment = 32;
@@ -518,13 +532,27 @@ static int gguf_open(gguf_t *g, const char *path) {
     g->version = ru32(&r);
     uint64_t n_tensors = ru64(&r);
     uint64_t n_kvs = ru64(&r);
+    if (r.err) { fprintf(stderr, "truncated GGUF header\n"); return -1; }
+    // v1 stored lengths as u32 and would be misread; later versions are unknown (llama.cpp does the same)
+    if (g->version < 2 || g->version > 3) {
+        fprintf(stderr, "unsupported GGUF version %u (only v2 and v3)\n", g->version);
+        return -1;
+    }
 
-    g->kvs = (kv_t *)calloc(n_kvs, sizeof(kv_t));
+    // the counts come from the file: every metadata entry takes at least 12 bytes (key length + value
+    // type), so more entries than the rest of the file can hold means a corrupt header — this also
+    // keeps the allocation size below from overflowing
+    if (n_kvs > (r.size - r.pos) / 12) {
+        fprintf(stderr, "corrupt metadata count %llu\n", (unsigned long long)n_kvs);
+        return -1;
+    }
+    g->kvs = (kv_t *)calloc(n_kvs ? (size_t)n_kvs : 1, sizeof(kv_t));
+    if (!g->kvs) { fprintf(stderr, "out of memory reading metadata\n"); return -1; }
     g->n_kvs = n_kvs;
 
     for (uint64_t i = 0; i < n_kvs && !r.err; i++) {
         char *key = rstr(&r);
-        if (!key) return -1;
+        if (!key) { fprintf(stderr, "metadata parse error\n"); return -1; }
         kv_t *kv = &g->kvs[i];
         snprintf(kv->key, sizeof(kv->key), "%s", key);
         free(key);
@@ -535,15 +563,23 @@ static int gguf_open(gguf_t *g, const char *path) {
         } else if (vt == 9) { // array
             uint32_t et = ru32(&r);
             uint64_t n = ru64(&r);
+            if (r.err) break;
+            // n comes from the file: allocating n * size without this check could wrap around to a
+            // small buffer that the loop below then writes past. Each element takes at least esz bytes
+            // (a string at least its 8-byte length), so n can be no larger than the bytes left / esz
+            uint64_t esz = et == 8 ? 8 : gguf_scalar_size(et);
+            if (n > 0 && (esz == 0 || n > (r.size - r.pos) / esz)) { r.err = 1; break; }
             if (et == 8) {
                 kv->kind = KV_STR_ARR;
-                kv->sarr = (char **)malloc(n * sizeof(char *));
+                kv->sarr = (char **)calloc(n ? (size_t)n : 1, sizeof(char *));
+                if (!kv->sarr) { r.err = 1; break; }
                 kv->sarr_n = n;
                 for (uint64_t j = 0; j < n && !r.err; j++) kv->sarr[j] = rstr(&r);
             } else if (et == 4 || et == 5 || et == 7 || et == 0 || et == 1 || et == 10 || et == 11) {
                 kv->kind = KV_INT_ARR;
-                kv->iarr = (int *)malloc((n ? n : 1) * sizeof(int));
-                kv->larr = (int64_t *)malloc((n ? n : 1) * sizeof(int64_t));
+                kv->iarr = (int *)malloc((n ? (size_t)n : 1) * sizeof(int));
+                kv->larr = (int64_t *)malloc((n ? (size_t)n : 1) * sizeof(int64_t));
+                if (!kv->iarr || !kv->larr) { r.err = 1; break; }
                 kv->iarr_n = n;
                 for (uint64_t j = 0; j < n && !r.err; j++) {
                     // 64-bit elements are read raw: a double would round values above 2^53
@@ -551,10 +587,10 @@ static int gguf_open(gguf_t *g, const char *path) {
                     kv->larr[j] = v;
                     kv->iarr[j] = (int)v;
                 }
-            } else { // array of another type: skip it
+            } else { // array of another type: skip it (n * esz ≤ the bytes left, checked above)
                 kv->kind = KV_NUM;
                 kv->num = (double)n;
-                for (uint64_t j = 0; j < n && !r.err; j++) read_scalar(&r, et);
+                r.pos += n * esz;
             }
         } else {
             kv->kind = KV_NUM;
@@ -563,29 +599,73 @@ static int gguf_open(gguf_t *g, const char *path) {
     }
     if (r.err) { fprintf(stderr, "metadata parse error\n"); return -1; }
 
-    // alignment, if present
+    // alignment, if present: a power of two, as llama.cpp requires (0 or a fraction such as 0.5
+    // would become 0 and divide by zero below)
     for (size_t i = 0; i < g->n_kvs; i++)
-        if (strcmp(g->kvs[i].key, "general.alignment") == 0 && g->kvs[i].kind == KV_NUM && g->kvs[i].num > 0)
-            g->alignment = (uint64_t)g->kvs[i].num;
+        if (strcmp(g->kvs[i].key, "general.alignment") == 0 && g->kvs[i].kind == KV_NUM) {
+            double a = g->kvs[i].num;
+            uint64_t ua = (a >= 1.0 && a <= 1073741824.0) ? (uint64_t)a : 0;
+            if (ua == 0 || (double)ua != a || (ua & (ua - 1)) != 0) {
+                fprintf(stderr, "bad general.alignment %g (must be a power of two)\n", a);
+                return -1;
+            }
+            g->alignment = ua;
+        }
 
-    g->tensors = (tensor_t *)calloc(n_tensors, sizeof(tensor_t));
+    // every tensor entry takes at least 24 bytes (name length, n_dims, type, offset)
+    if (n_tensors > (r.size - r.pos) / 24) {
+        fprintf(stderr, "corrupt tensor count %llu\n", (unsigned long long)n_tensors);
+        return -1;
+    }
+    g->tensors = (tensor_t *)calloc(n_tensors ? (size_t)n_tensors : 1, sizeof(tensor_t));
+    uint64_t *offsets = (uint64_t *)malloc((n_tensors ? (size_t)n_tensors : 1) * sizeof(uint64_t));
+    if (!g->tensors || !offsets) {
+        fprintf(stderr, "out of memory reading tensor headers\n");
+        free(offsets);
+        return -1;
+    }
     g->n_tensors = n_tensors;
-    uint64_t *offsets = (uint64_t *)malloc(n_tensors * sizeof(uint64_t));
 
     for (uint64_t i = 0; i < n_tensors && !r.err; i++) {
         char *name = rstr(&r);
-        if (!name) { free(offsets); return -1; }
+        if (!name) { fprintf(stderr, "tensor header parse error\n"); free(offsets); return -1; }
         tensor_t *t = &g->tensors[i];
         snprintf(t->name, sizeof(t->name), "%s", name);
         free(name);
-        t->n_dims = (int)ru32(&r);
+        uint32_t nd = ru32(&r);
+        if (r.err) break;
+        // more than 4 dimensions: the extra sizes would be read as the type and the offset
+        if (nd > 4) {
+            fprintf(stderr, "tensor %s: %u dimensions (at most 4 supported)\n", t->name, nd);
+            free(offsets);
+            return -1;
+        }
+        t->n_dims = (int)nd;
         uint64_t elems = 1;
-        for (int j = 0; j < t->n_dims && j < 4; j++) {
+        for (int j = 0; j < t->n_dims; j++) {
             t->ne[j] = ru64(&r);
+            // rows and columns are used as int everywhere, and the element count must not wrap:
+            // a wrapped count gives a small nbytes, so the EOF check below would pass for a tensor
+            // that is really far larger than the file
+            if (t->ne[j] > (uint64_t)INT32_MAX ||
+                (t->ne[j] != 0 && elems > ((uint64_t)1 << 60) / t->ne[j])) {
+                fprintf(stderr, "tensor %s: shape out of range\n", t->name);
+                free(offsets);
+                return -1;
+            }
             elems *= t->ne[j];
         }
         t->type = ru32(&r);
         offsets[i] = ru64(&r);
+        // every row starts at a block boundary (row_stride rounds up): with a row that ends inside a
+        // block, rows * stride would be larger than nbytes and the last rows would lie past the end
+        uint64_t be, bb;
+        if (block_size_of(t->type, &be, &bb) == 0 && t->ne[0] % be != 0) {
+            fprintf(stderr, "tensor %s: rows of %llu values do not fill the %llu-value blocks of type %s\n", t->name,
+                    (unsigned long long)t->ne[0], (unsigned long long)be, type_name(t->type));
+            free(offsets);
+            return -1;
+        }
         t->nbytes = tensor_nbytes(t->type, elems);
         if (t->nbytes == 0) {
             fprintf(stderr, "tensor %s: unsupported type %s\n", t->name, type_name(t->type));
@@ -597,12 +677,14 @@ static int gguf_open(gguf_t *g, const char *path) {
 
     uint64_t data_start = ((r.pos + g->alignment - 1) / g->alignment) * g->alignment;
     for (uint64_t i = 0; i < n_tensors; i++) {
-        g->tensors[i].data = g->map.data + data_start + offsets[i];
-        if (data_start + offsets[i] + g->tensors[i].nbytes > g->map.size) {
+        uint64_t sz = g->map.size, off = offsets[i], nb = g->tensors[i].nbytes;
+        // as subtractions: data_start + offset + nbytes can wrap around for an offset from the file
+        if (data_start > sz || off > sz - data_start || nb > sz - data_start - off) {
             fprintf(stderr, "tensor %s extends past EOF\n", g->tensors[i].name);
             free(offsets);
             return -1;
         }
+        g->tensors[i].data = g->map.data + data_start + off;
     }
     free(offsets);
     return 0;
@@ -1905,7 +1987,12 @@ static struct {
 
 static int cl_load_runtime(void) {
 #ifdef _WIN32
-    HMODULE h = LoadLibraryA("OpenCL.dll");
+#ifndef LOAD_LIBRARY_SEARCH_SYSTEM32
+#define LOAD_LIBRARY_SEARCH_SYSTEM32 0x00000800
+#endif
+    // from System32 only (the GPU driver installs the OpenCL loader there): a bare LoadLibrary also
+    // searches the program's folder and PATH, where a planted OpenCL.dll would run inside the server
+    HMODULE h = LoadLibraryExA("OpenCL.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!h) return -1;
 #define CLSYM(n) (*(void **)&cl.n = (void *)GetProcAddress(h, "cl" #n))
 #else
@@ -4690,6 +4777,11 @@ static float rng_uniform(uint64_t *s) {
     return (float)(rng_next(s) >> 40) / 16777216.0f;
 }
 
+static int int_cmp_asc(const void *a, const void *b) {
+    int x = *(const int *)a, y = *(const int *)b;
+    return (x > y) - (x < y);
+}
+
 static int cand_cmp_desc(const void *a, const void *b) {
     float x = ((const cand_t *)a)->v, y = ((const cand_t *)b)->v;
     return (x < y) - (x > y);
@@ -4697,10 +4789,12 @@ static int cand_cmp_desc(const void *a, const void *b) {
 
 // fills out with the top k values sorted descending and returns their count
 static int top_k_select(const float *logits, int n, int k, cand_t *out) {
-    if (k <= 0 || k >= n) {
+    // a large k: one sort of everything (the insertion below costs n·k — far too slow for k in the
+    // thousands with a vocabulary of 150-260k); out has room for n entries
+    if (k <= 0 || k >= n || k > 256) {
         for (int i = 0; i < n; i++) { out[i].v = logits[i]; out[i].id = i; }
         qsort(out, (size_t)n, sizeof(cand_t), cand_cmp_desc);
-        return n;
+        return k <= 0 || k >= n ? n : k;
     }
     // insertion into a small sorted array — most of the vocab is rejected with one comparison against the smallest
     int m = 0;
@@ -4718,15 +4812,22 @@ static int top_k_select(const float *logits, int n, int k, cand_t *out) {
 static int sample_next(sampler_t *s, tok_t *tk, float *logits, int n_vocab,
                        const int *hist, int n_hist) {
     if (s->repeat_penalty > 0.0f && s->repeat_penalty != 1.0f && s->repeat_last_n > 0) {
-        int start = n_hist > s->repeat_last_n ? n_hist - s->repeat_last_n : 0;
-        for (int i = start; i < n_hist; i++) {
-            int id = hist[i], seen = 0;
-            // stop tokens (<end_of_turn> in the template) are not penalized, otherwise the model hesitates to end its reply
-            if (id < 0 || id >= n_vocab || tok_is_stop(tk, id)) continue;
-            for (int j = start; j < i; j++) if (hist[j] == id) { seen = 1; break; }
-            if (seen) continue;
-            logits[id] = logits[id] > 0.0f ? logits[id] / s->repeat_penalty
-                                           : logits[id] * s->repeat_penalty;
+        int start = n_hist > s->repeat_last_n ? n_hist - s->repeat_last_n : 0, L = n_hist - start;
+        // every distinct token of the window once — found in a sorted copy (checking each token against
+        // all earlier ones was O(L²) per generated token, slow for a long repeat_last_n)
+        int *u = L > 0 ? (int *)malloc((size_t)L * sizeof(int)) : NULL;
+        if (u) {
+            memcpy(u, hist + start, (size_t)L * sizeof(int));
+            qsort(u, (size_t)L, sizeof(int), int_cmp_asc);
+            for (int i = 0; i < L; i++) {
+                int id = u[i];
+                if (i > 0 && u[i - 1] == id) continue;
+                // stop tokens (<end_of_turn> in the template) are not penalized, otherwise the model hesitates to end its reply
+                if (id < 0 || id >= n_vocab || tok_is_stop(tk, id)) continue;
+                logits[id] = logits[id] > 0.0f ? logits[id] / s->repeat_penalty
+                                               : logits[id] * s->repeat_penalty;
+            }
+            free(u);
         }
     }
     if (s->temp <= 0.0f) return argmax_f(logits, n_vocab);
@@ -4743,6 +4844,9 @@ static int sample_next(sampler_t *s, tok_t *tk, float *logits, int n_vocab,
             if (logits[i] > cut) { c[n].v = logits[i]; c[n].id = i; n++; }
         qsort(c, (size_t)n, sizeof(cand_t), cand_cmp_desc);
     }
+    // every logit NaN or -inf (a numerical blow-up): no candidate passed the cut, and c[0] / c[keep - 1]
+    // below would read an empty array (c[-1]) — fall back to argmax
+    if (n <= 0) return argmax_f(logits, n_vocab);
     float mx = c[0].v, sum = 0.0f;
     for (int i = 0; i < n; i++) { c[i].v = expf((c[i].v - mx) / s->temp); sum += c[i].v; }
 
@@ -4861,7 +4965,9 @@ static float *load_f32(gguf_t *g, const char *name, int *out_n) {
     if (!t) return NULL;
     uint64_t n = 1;
     for (int i = 0; i < t->n_dims; i++) n *= t->ne[i];
-    float *out = (float *)malloc(n * sizeof(float));
+    if (n == 0 || n > (uint64_t)INT32_MAX) return NULL;   // the count is an int from here on
+    float *out = (float *)malloc((size_t)n * sizeof(float));
+    if (!out) return NULL;
     if (dequantize_row(t->type, t->data, out, (int)n) != 0) { free(out); return NULL; }
     if (out_n) *out_n = (int)n;
     return out;
@@ -4910,6 +5016,91 @@ static int exps_shape_ok(const tensor_t *t, int cols, int rows, int n) {
 static double now_sec(void);
 static int q4_load(model_t *m, gguf_t *g, const char *arch, int n_ctx);
 static float *q4_forward(model_t *m, int token, int pos);
+
+// number of elements of a tensor, -1 if it is absent
+static int64_t tensor_numel(gguf_t *g, const char *name) {
+    tensor_t *t = tensor_find(g, name);
+    if (!t) return -1;
+    int64_t n = 1;
+    for (int i = 0; i < t->n_dims; i++) n *= (int64_t)t->ne[i];
+    return n;
+}
+
+// a matrix is [cols = ne[0], rows]: matvec reads cols values of its input and writes rows values of its
+// output. rows < 0 = any number of rows
+static int shape_mat(const tensor_t *t, int cols, int64_t rows) {
+    if (!t) return 0;
+    int64_t r = tensor_rows((tensor_t *)t);
+    if (t->ne[0] == (uint64_t)cols && (rows < 0 || r == rows)) return 0;
+    fprintf(stderr, "bad shape: %s is [%llu x %lld], expected [%d x %lld]\n", t->name,
+            (unsigned long long)t->ne[0], (long long)r, cols, (long long)(rows < 0 ? r : rows));
+    return -1;
+}
+
+// a vector (norm weight, bias) must have want values; an absent one is handled where it is loaded
+static int shape_vec(gguf_t *g, const char *name, int64_t want) {
+    int64_t n = tensor_numel(g, name);
+    if (n < 0 || n == want) return 0;
+    fprintf(stderr, "bad shape: %s has %lld values, expected %lld\n", name, (long long)n, (long long)want);
+    return -1;
+}
+
+// The shapes the forward pass assumes, checked once after loading. Every buffer is sized from the
+// metadata (n_embd, the q/kv/ff widths, n_vocab), so a tensor that disagrees would make matvec read past
+// its input or write past its output, and a norm weight that is too short would be read past its end
+static int model_check_shapes(model_t *m, gguf_t *g) {
+    int E = m->n_embd, bad = 0;
+    char nm[160];
+    bad |= shape_mat(m->tok_embd, E, -1);
+    bad |= shape_mat(m->output, E, m->n_vocab);   // logits has n_vocab entries
+    bad |= shape_vec(g, "output_norm.weight", E);
+    if (m->n_ple > 0) {
+        int64_t tot = (int64_t)m->n_ple * m->n_layer;
+        bad |= shape_mat(m->ple_tok_embd, (int)tot, -1);
+        bad |= shape_mat(m->ple_model_proj, E, tot);
+        bad |= shape_vec(g, "per_layer_proj_norm.weight", m->n_ple);
+    }
+#define SV(fmt, n) (snprintf(nm, sizeof(nm), "blk.%d." fmt, i), shape_vec(g, nm, (n)))
+    for (int i = 0; i < m->n_layer; i++) {
+        layer_t *L = &m->layers[i];
+        bad |= shape_mat(L->wq, E, L->q_dim);
+        bad |= shape_mat(L->wo, L->q_dim, E);
+        bad |= SV("attn_norm.weight", E);
+        bad |= SV("attn_q.bias", L->q_dim);
+        bad |= SV("post_attention_norm.weight", E);
+        bad |= SV("ffn_norm.weight", E);
+        bad |= SV("post_ffw_norm.weight", E);
+        if (i < m->n_kv_from_start) {
+            bad |= shape_mat(L->wk, E, L->kv_dim);
+            bad |= shape_mat(L->wv, E, L->kv_dim);   // V shares the cache layout of K
+            bad |= SV("attn_k_norm.weight", L->head_dim);
+            bad |= SV("attn_k.bias", L->kv_dim);
+            bad |= SV("attn_v.bias", L->kv_dim);
+        } else {
+            // a layer reading another layer's cache uses its own head_dim as the stride in it
+            const layer_t *D = &m->layers[m->kv_donor[i]];
+            if (D->head_dim != L->head_dim || D->n_head_kv <= 0) {
+                fprintf(stderr, "L%d: head_dim %d does not match its KV donor L%d (head_dim %d)\n",
+                        i, L->head_dim, m->kv_donor[i], D->head_dim);
+                bad = 1;
+            }
+        }
+        if (!L->ffn_gate_inp) {   // MoE shapes are checked when the experts are loaded
+            bad |= shape_mat(L->ffn_gate, E, L->ff_dim);
+            bad |= shape_mat(L->ffn_up, E, L->ff_dim);
+            bad |= shape_mat(L->ffn_down, L->ff_dim, E);
+        }
+        if (m->n_ple > 0) {
+            bad |= shape_mat(L->ple_inp_gate, E, m->n_ple);
+            bad |= shape_mat(L->ple_proj, m->n_ple, E);
+            bad |= SV("post_norm.weight", E);
+        }
+        snprintf(nm, sizeof(nm), "blk.%d.layer_output_scale.weight", i);
+        if (tensor_numel(g, nm) == 0) { fprintf(stderr, "bad shape: %s is empty\n", nm); bad = 1; }
+    }
+#undef SV
+    return bad ? -1 : 0;
+}
 
 static int model_load(model_t *m, gguf_t *g, int n_ctx) {
     memset(m, 0, sizeof(*m));
@@ -4964,6 +5155,12 @@ static int model_load(model_t *m, gguf_t *g, int n_ctx) {
     m->n_swa = (int)kv_num(g, K("attention.sliding_window"), 0);
     if (is_phi3) m->n_swa = 0;   // Phi-3 files carry a window, but llama.cpp runs them without one too
     int shared_kv = (int)kv_num(g, K("attention.shared_kv_layers"), 0);
+    // negative would put n_kv_from_start past n_layer (and the KV loops past MAX_LAYERS); n_layer or
+    // more would leave no layer owning a cache
+    if (shared_kv < 0 || shared_kv >= m->n_layer) {
+        fprintf(stderr, "bad config: shared_kv_layers=%d with %d layers\n", shared_kv, m->n_layer);
+        return -1;
+    }
     m->n_kv_from_start = m->n_layer - shared_kv;
     m->rope_base     = kv_num(g, K("rope.freq_base"), m->is_gemma ? 1e6 : 10000.0);
     m->rope_base_swa = kv_num(g, K("rope.freq_base_swa"), 10000.0);
@@ -5176,6 +5373,7 @@ static int model_load(model_t *m, gguf_t *g, int n_ctx) {
         if (L->ff_dim > max_ff) max_ff = L->ff_dim;
     }
     if (err) return -1;
+    if (model_check_shapes(m, g) != 0) return -1;
 
     if (is_g3) {
         // query_pre_attn_scalar in gemma_pytorch: n_embd/n_head for 27B (62 layers), head dim for the others
@@ -5221,7 +5419,7 @@ static int model_load(model_t *m, gguf_t *g, int n_ctx) {
         layer_t *L = &m->layers[i];
         // SWA ring: the window + room for one prompt batch, so writing a whole batch never
         // overwrites positions that earlier tokens of the same batch still attend to
-        int swa_cap = m->n_swa + FG_BATCH;
+        int swa_cap = m->n_swa < n_ctx ? m->n_swa + FG_BATCH : n_ctx;   // no overflow for a huge window
         int cap = m->is_swa[i] && m->n_swa > 0 ? (swa_cap < n_ctx ? swa_cap : n_ctx) : n_ctx;
         m->cache_cap[i] = cap;
         kv_f32_bytes += 2ULL * cap * L->kv_dim * sizeof(float);
@@ -5284,6 +5482,30 @@ static int model_load(model_t *m, gguf_t *g, int n_ctx) {
         m->ple_in = (float *)malloc((size_t)m->n_ple * m->n_layer * sizeof(float));
         m->ple_t  = (float *)malloc(m->n_ple * sizeof(float));
         m->ple_t2 = (float *)malloc(m->n_embd * sizeof(float));
+    }
+
+    // every buffer above must exist: a large ctx makes the KV cache gigabytes, and without enough
+    // memory malloc returns NULL — the first write into it would then crash much later, in forward
+    {
+        int oom = 0;
+        for (int i = 0; i < m->n_kv_from_start; i++) {
+            if (m->kvq) oom |= !m->cache_kq[i] || !m->cache_vq[i];
+            if (!m->kvq || m->kvq == 2) oom |= !m->cache_k[i] || !m->cache_v[i];
+        }
+        void *need[] = { m->seq_ids, m->x, m->cur, m->q, m->k, m->v, m->attn_out, m->ao, m->f,
+                         m->gate, m->up, m->ffn_out, m->scores, m->bscores, m->ascores, m->logits, m->cand,
+                         g_scratch, g_xq8, g_xq8k, g_bxq8, g_bxq8k };
+        for (size_t i = 0; i < sizeof(need) / sizeof(need[0]); i++) oom |= need[i] == NULL;
+        for (int i = 0; g_scratch && i < omp_get_max_threads(); i++) oom |= g_scratch[i] == NULL;
+        if (m->kvq == 2) oom |= !m->dbg_q || !m->dbg_o || !m->dbg_scores;
+        if (m->n_expert > 0)
+            oom |= !m->moe_probs || !m->moe_w || !m->moe_sel || !m->moe_h || !m->moe_xq || !m->moe_xk;
+        if (m->n_ple > 0) oom |= !m->ple_in || !m->ple_t || !m->ple_t2;
+        if (oom) {
+            fprintf(stderr, "out of memory: the KV cache for ctx=%d needs %.0f MB - try a smaller ctx%s\n",
+                    n_ctx, kv_bytes / 1048576.0, m->kvq ? "" : " or FASTGGUF_KV=turbo");
+            return -1;
+        }
     }
 
     // GPU: upload the weights of the large matrices (everything that goes through matvec) to VRAM.
@@ -5365,6 +5587,11 @@ static int model_load(model_t *m, gguf_t *g, int n_ctx) {
 
 // read an embedding row + multiply by sqrt(dim)
 static int read_embedding(tensor_t *t, int row, float *out, int n, float scale) {
+    // the id comes from the tokenizer, whose vocabulary in the file may be longer than the embedding
+    if (row < 0 || row >= tensor_rows(t)) {
+        fprintf(stderr, "token id %d outside the embedding (%lld rows)\n", row, (long long)tensor_rows(t));
+        return -1;
+    }
     uint64_t stride = row_stride(t->type, t->ne[0]);
     if (dequantize_row(t->type, t->data + (uint64_t)row * stride, out, n) != 0) return -1;
     for (int i = 0; i < n; i++) out[i] *= scale;
@@ -6394,11 +6621,11 @@ static int q4_forward_chunk(model_t *m, const int *toks, int nb, int pos0, int w
     return 0;
 }
 
-static float *f32_n(gguf_t *g, const char *name, int n, int *err) {
+static float *f32_n(gguf_t *g, const char *name, int64_t n, int *err) {
     int got = 0;
     float *p = load_f32(g, name, &got);
     if (!p) { fprintf(stderr, "missing tensor: %s\n", name); *err = 1; return NULL; }
-    if (got != n) { fprintf(stderr, "%s: %d values, expected %d\n", name, got, n); *err = 1; free(p); return NULL; }
+    if (got != n) { fprintf(stderr, "%s: %d values, expected %lld\n", name, got, (long long)n); *err = 1; free(p); return NULL; }
     return p;
 }
 
@@ -6456,6 +6683,12 @@ static int q4_load(model_t *m, gguf_t *g, const char *arch, int n_ctx) {
                 Q->d_conv, Q->hk, Q->n_vh, Q->n_kh, Q->hc, Q->lr);
         return -1;
     }
+    // the products below are ints that size buffers: keep them far from overflowing
+    if (Q->d_conv > 4096 || Q->lr > 1 << 20 || (int64_t)Q->hc * E > 1 << 28 ||
+        (int64_t)Q->hk * Q->n_kh > 1 << 24 || (int64_t)Q->hk * Q->n_vh > 1 << 24) {
+        fprintf(stderr, "bad qwen4 config: sizes out of range\n");
+        return -1;
+    }
     Q->hc_dim = Q->hc * E;
     Q->key_dim = Q->hk * Q->n_kh;
     Q->value_dim = Q->hk * Q->n_vh;
@@ -6493,7 +6726,7 @@ static int q4_load(model_t *m, gguf_t *g, const char *arch, int n_ctx) {
         kv_t *of = kv_find(g, QK("ple.head_offsets"));
         kv_t *vs = kv_find(g, QK("ple.head_vocab_sizes"));
         if (Q->ple_layer < 0 || Q->ple_layer >= m->n_layer || Q->ple_ngram < 2 || Q->ple_ngram > Q4_MAX_NGRAM ||
-            Q->ple_nh <= 0 || Q->ple_nh > Q4_MAX_PLE_HEADS || Q->ple_kern <= 0 || Q->ple_hd <= 0 ||
+            Q->ple_nh <= 0 || Q->ple_nh > Q4_MAX_PLE_HEADS || Q->ple_kern <= 0 || Q->ple_kern > 4096 || Q->ple_hd <= 0 ||
             Q->ple_nh * Q->ple_hd != E || !mu || mu->kind != KV_INT_ARR || (int)mu->iarr_n < Q->ple_ngram ||
             !of || of->kind != KV_INT_ARR || (int)of->iarr_n < Q->ple_nh ||
             !vs || vs->kind != KV_INT_ARR || (int)vs->iarr_n < Q->ple_nh) {
@@ -6504,7 +6737,7 @@ static int q4_load(model_t *m, gguf_t *g, const char *arch, int n_ctx) {
         for (int h = 0; h < Q->ple_nh; h++) {
             Q->ple_off[h] = of->larr[h];
             Q->ple_voc[h] = vs->larr[h];
-            if (Q->ple_voc[h] <= 0 || Q->ple_off[h] < 0) { fprintf(stderr, "qwen4: bad PLE head range\n"); return -1; }
+            if (Q->ple_voc[h] <= 0 || Q->ple_voc[h] > INT64_MAX / 2 || Q->ple_off[h] < 0 || Q->ple_off[h] > INT64_MAX / 2) { fprintf(stderr, "qwen4: bad PLE head range\n"); return -1; }
         }
         Q->ple_tab = must_tensor(g, "per_layer_token_embd.weight", &err);
         if (err) return -1;
@@ -6525,6 +6758,8 @@ static int q4_load(model_t *m, gguf_t *g, const char *arch, int n_ctx) {
     m->n_vocab = (int)tensor_rows(m->tok_embd);
     m->output = tensor_find(g, "output.weight");
     if (!m->output) m->output = m->tok_embd;
+    // one embedding per token, one logit per token
+    if (shape_mat(m->tok_embd, E, -1) != 0 || shape_mat(m->output, E, m->n_vocab) != 0) return -1;
     int hc = Q->hc, hcd = Q->hc_dim, lr = Q->lr;
     Q->head_norm = f32_n(g, "output_hc_norm.weight", hcd, &err);
     Q->head_down = mat_n(g, "output_hc_down.weight", hcd, lr, &err);
@@ -6559,7 +6794,7 @@ static int q4_load(model_t *m, gguf_t *g, const char *arch, int n_ctx) {
                 QL->beta  = mat_n(g, QB("ssm_beta.weight"), E, nv, &err);
                 QL->alpha = mat_n(g, QB("ssm_alpha.weight"), E, nv, &err);
             }
-            QL->conv_w   = f32_n(g, QB("ssm_conv1d.weight"), Q->d_conv * cd, &err);
+            QL->conv_w   = f32_n(g, QB("ssm_conv1d.weight"), (int64_t)Q->d_conv * cd, &err);
             QL->dt_b     = f32_n(g, QB("ssm_dt.bias"), nv, &err);
             QL->ssm_a    = f32_n(g, QB("ssm_a"), nv, &err);
             QL->ssm_norm = f32_n(g, QB("ssm_norm.weight"), Q->hk, &err);
@@ -6579,19 +6814,20 @@ static int q4_load(model_t *m, gguf_t *g, const char *arch, int n_ctx) {
             L->k_norm = f32_n(g, QB("attn_k_norm.weight"), qn, &err);
             if (err) break;
             int hd = L->head_dim;
-            L->n_head = (int)(tensor_rows(L->wq) / (2 * hd));
+            L->n_head = (int)(tensor_rows(L->wq) / (2LL * hd));
             L->q_dim = L->n_head * hd;
             L->kv_dim = (int)tensor_rows(L->wk);
             L->n_head_kv = L->kv_dim / hd;
             if (L->n_head <= 0 || tensor_rows(L->wq) != 2LL * L->q_dim || L->n_head_kv <= 0 ||
                 L->n_head_kv * hd != L->kv_dim || L->n_head % L->n_head_kv || tensor_rows(L->wv) != L->kv_dim ||
+                L->wq->ne[0] != (uint64_t)E || L->wk->ne[0] != (uint64_t)E || L->wv->ne[0] != (uint64_t)E ||
                 L->wo->ne[0] != (uint64_t)L->q_dim || tensor_rows(L->wo) != E) {
                 fprintf(stderr, "L%d: attention shapes do not match head_dim %d\n", i, hd);
                 err = 1;
                 break;
             }
             if (tensor_find(g, QB("indexer.q_proj.weight")) && QL->ratio > 1) {
-                if (Q->idx_nh <= 0 || Q->idx_dim <= 0 || Q->top_k <= 0 || Q->top_k % QL->ratio) {
+                if (Q->idx_nh <= 0 || Q->idx_dim <= 0 || (int64_t)Q->idx_nh * Q->idx_dim > 1 << 28 || Q->top_k <= 0 || Q->top_k % QL->ratio) {
                     fprintf(stderr, "L%d: bad indexer config\n", i); err = 1; break;
                 }
                 QL->idx_q  = mat_n(g, QB("indexer.q_proj.weight"), E, (int64_t)Q->idx_nh * Q->idx_dim, &err);
@@ -6617,7 +6853,7 @@ static int q4_load(model_t *m, gguf_t *g, const char *arch, int n_ctx) {
             QL->ple_nk    = f32_n(g, QB("ple_norm_key.weight"), hcd, &err);
             QL->ple_nq    = f32_n(g, QB("ple_norm_query.weight"), hcd, &err);
             QL->ple_nc    = f32_n(g, QB("ple_norm_conv.weight"), hcd, &err);
-            QL->ple_conv  = f32_n(g, QB("ple_conv1d.weight"), Q->ple_kern * hcd, &err);
+            QL->ple_conv  = f32_n(g, QB("ple_conv1d.weight"), (int64_t)Q->ple_kern * hcd, &err);
         }
         // MoE: routed experts (stay in the mmap) + the shared expert
         L->ffn_gate_inp = mat_n(g, QB("ffn_gate_inp.weight"), E, m->n_expert, &err);
@@ -6625,6 +6861,7 @@ static int q4_load(model_t *m, gguf_t *g, const char *arch, int n_ctx) {
         if (err) break;
         if (m->ff_exp <= 0) m->ff_exp = (int)L->ffn_down_exps->ne[0];
         int ffe = m->ff_exp;
+        if (ffe <= 0 || ffe > 1 << 28) { fprintf(stderr, "L%d: bad expert size %d\n", i, ffe); err = 1; break; }
         if (tensor_find(g, QB("ffn_gate_up_exps.weight"))) {
             L->ffn_gate_exps = L->ffn_up_exps = must_tensor(g, nm, &err);
             L->exps_gu = 1;
@@ -6709,6 +6946,26 @@ static int q4_load(model_t *m, gguf_t *g, const char *arch, int n_ctx) {
     m->moe_h     = (float *)malloc((size_t)k * m->ff_exp * sizeof(float));
     m->moe_xq    = (q8_blk_t *)malloc(((size_t)k * (m->ff_exp / 32) + 1) * sizeof(q8_blk_t));
     m->moe_xk    = (q8k_blk_t *)malloc(((size_t)k * (m->ff_exp / 256) + 1) * sizeof(q8k_blk_t));
+
+    // every buffer above must exist (the same check as in model_load): a NULL one would only crash later
+    {
+        int oom = 0;
+        for (int i = 0; i < m->n_layer; i++) {
+            q4layer_t *QL = &Q->L[i];
+            if (QL->recr) oom |= !QL->conv_st || !QL->ssm_st;
+            else oom |= !m->cache_k[i] || !m->cache_v[i] || (QL->idx_q && (!QL->idx_raw || !QL->idx_pool));
+        }
+        void *need[] = { Q->hist, Q->res, Q->xn, Q->gt, Q->lo, Q->inj, Q->mix, Q->blk, Q->proj, Q->bab, Q->conv,
+                         Q->core, Q->qfull, Q->sh_g, Q->sh_u, Q->sh_o, m->seq_ids, m->x, m->q, m->k, m->v,
+                         m->attn_out, m->scores, m->bscores, m->logits, m->cand, m->moe_probs, m->moe_w, m->moe_sel,
+                         m->moe_h, m->moe_xq, m->moe_xk, g_scratch, g_xq8, g_xq8k, g_bxq8, g_bxq8k };
+        for (size_t i = 0; i < sizeof(need) / sizeof(need[0]); i++) oom |= need[i] == NULL;
+        for (int i = 0; g_scratch && i < nt; i++) oom |= g_scratch[i] == NULL;
+        if (has_idx) oom |= !Q->iq || !Q->isc || !Q->isel || !Q->cells;
+        if (Q->ple_layer >= 0)
+            oom |= !Q->pemb || !Q->pkey || !Q->pval || !Q->pg || !Q->pn || (Q->ple_kern > 1 && !Q->ple_st);
+        if (oom) { fprintf(stderr, "out of memory for ctx=%d - try a smaller ctx\n", n_ctx); return -1; }
+    }
 
     // CPU weights: Q4_K and Q4_0 matrices re-arranged for the 8-row generation kernels
     const char *rpenv = getenv("FASTGGUF_REPACK");
@@ -8688,9 +8945,11 @@ typedef SOCKET sock_t;
 #define SOCK_INVALID INVALID_SOCKET
 #else
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <arpa/inet.h>
+#include <signal.h>
 typedef int sock_t;
 #define sock_close close
 #define SOCK_INVALID (-1)
@@ -8701,6 +8960,23 @@ typedef int sock_t;
 static const char *json_skip_ws(const char *p) {
     while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
     return p;
+}
+
+// exactly 4 hex digits at p → *out (stops at the first non-hex character, so it never reads past
+// the string's NUL); -1 if there are fewer than 4. Replaces sscanf("%4x"), which accepts 1-3 digits,
+// leading spaces and a sign, and calls strlen on the rest of the input every time
+static int json_hex4(const char *p, unsigned *out) {
+    unsigned v = 0;
+    for (int i = 0; i < 4; i++) {
+        char c = p[i];
+        int d = (c >= '0' && c <= '9') ? c - '0'
+              : (c >= 'a' && c <= 'f') ? c - 'a' + 10
+              : (c >= 'A' && c <= 'F') ? c - 'A' + 10 : -1;
+        if (d < 0) return -1;
+        v = (v << 4) | (unsigned)d;
+    }
+    *out = v;
+    return 0;
 }
 
 // decode a JSON string (with escapes and \uXXXX) — returns the pointer after the closing quote, or NULL
@@ -8717,6 +8993,7 @@ static const char *json_string(const char *p, char *out, int cap) {
         }
         if (*p == '\\') {
             p++;
+            if (!*p) break;   // a backslash at the very end: stop at the NUL, do not step past it
             switch (*p) {
             case 'n': out[o++] = '\n'; break;
             case 't': out[o++] = '\t'; break;
@@ -8728,12 +9005,13 @@ static const char *json_string(const char *p, char *out, int cap) {
             case '/': out[o++] = '/'; break;
             case 'u': {
                 unsigned int cp = 0;
-                if (sscanf(p + 1, "%4x", &cp) == 1) {
-                    p += 4;
+                // only a full \uXXXX is decoded; anything shorter is dropped (p stays on the 'u')
+                if (json_hex4(p + 1, &cp) == 0) {
+                    p += 4;   // on the last hex digit
                     // surrogate pair
                     if (cp >= 0xD800 && cp <= 0xDBFF && p[1] == '\\' && p[2] == 'u') {
                         unsigned int lo = 0;
-                        if (sscanf(p + 3, "%4x", &lo) == 1 && lo >= 0xDC00 && lo <= 0xDFFF) {
+                        if (json_hex4(p + 3, &lo) == 0 && lo >= 0xDC00 && lo <= 0xDFFF) {
                             cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
                             p += 6;
                         }
@@ -8805,6 +9083,7 @@ static const char *json_field(const char *obj, const char *field) {
         const char *key = p + 1;
         const char *ke = key;
         while (*ke && *ke != '"') { if (*ke == '\\' && ke[1]) ke++; ke++; }
+        if (!*ke) return NULL;   // unterminated key: ke + 1 would be past the NUL
         p = json_skip_ws(ke + 1);
         if (*p != ':') return NULL;
         p++;
@@ -8826,11 +9105,15 @@ static int parse_messages(const char *body, msg_t *msgs, int max_msgs) {
     while (*p && n < max_msgs) {
         p = json_skip_ws(p);
         if (*p == ']') break;
-        if (*p != '{') return -1;
+        if (*p != '{') {   // malformed: the messages parsed so far are not handed back, so free them
+            for (int i = 0; i < n; i++) free(msgs[i].content);
+            return -1;
+        }
         const char *obj_end = json_value_end(p);
         // copy the object to isolate it
         size_t olen = (size_t)(obj_end - p);
         char *obj = (char *)malloc(olen + 1);
+        if (!obj) { for (int i = 0; i < n; i++) free(msgs[i].content); return -1; }
         memcpy(obj, p, olen);
         obj[olen] = 0;
 
@@ -8854,13 +9137,35 @@ static int parse_messages(const char *body, msg_t *msgs, int max_msgs) {
 static double json_number(const char *body, const char *field, double def) {
     const char *p = json_field(body, field);
     if (!p) return def;
-    return atof(p);
+    double v = atof(p);
+    return isfinite(v) ? v : def;   // "nan" / 1e999 from a client: use the default
+}
+
+// an integer field clamped to [lo, hi] before the conversion: (int) of a double outside the int range
+// is undefined behaviour, and huge values (top_k, repeat_last_n) would make every token slow
+static int json_int(const char *body, const char *field, int def, int lo, int hi) {
+    double v = json_number(body, field, (double)def);
+    if (v < (double)lo) return lo;
+    if (v > (double)hi) return hi;
+    return (int)v;
 }
 
 static int json_bool(const char *body, const char *field, int def) {
     const char *p = json_field(body, field);
     if (!p) return def;
     return strncmp(p, "true", 4) == 0;
+}
+
+// snprintf at buf + *n that keeps *n ≤ cap - 1: a plain "n += snprintf(...)" also counts the bytes
+// that did not fit, and the next call's cap - n then wraps around to a huge size and writes past buf
+static void buf_printf(char *buf, size_t cap, int *n, const char *fmt, ...) {
+    if (*n < 0 || (size_t)*n >= cap) return;
+    va_list ap;
+    va_start(ap, fmt);
+    int w = vsnprintf(buf + *n, cap - (size_t)*n, fmt, ap);
+    va_end(ap);
+    if (w < 0) return;
+    *n = (size_t)*n + (size_t)w >= cap ? (int)(cap - 1) : *n + w;
 }
 
 // JSON-encode outgoing strings
@@ -8895,16 +9200,98 @@ static int send_all(sock_t s, const char *buf, int n) {
     return 0;
 }
 
+// CORS headers added to every reply: none by default, so a web page from another site open in the
+// browser cannot read the API's replies (the built-in UI is served from the same origin and does not
+// need them). FASTGGUF_CORS=<origin> (or *) turns them on — set once in cmd_serve_multi
+static char g_cors_hdr[320];
+
 static void http_reply(sock_t s, int code, const char *ctype, const char *body, int blen) {
-    char hdr[512];
+    char hdr[768];
     const char *st = code == 200 ? "OK" : code == 400 ? "Bad Request"
-                   : code == 401 ? "Unauthorized" : code == 404 ? "Not Found" : "Error";
+                   : code == 401 ? "Unauthorized" : code == 404 ? "Not Found"
+                   : code == 413 ? "Payload Too Large" : "Error";
     int hn = snprintf(hdr, sizeof(hdr),
         "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %d\r\n"
-        "Access-Control-Allow-Origin: *\r\n"
-        "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
-        "Connection: close\r\n\r\n", code, st, ctype, blen);
+        "%s"
+        "Connection: close\r\n\r\n", code, st, ctype, blen, g_cors_hdr);
     if (send_all(s, hdr, hn) == 0 && blen > 0) send_all(s, body, blen);
+}
+
+// the value of header `name` (given in lowercase) in the header lines hdr[0..hlen) — the part before
+// the blank line — without the blanks around it; NULL if absent. Names match without regard to case
+static const char *http_header(const char *hdr, size_t hlen, const char *name, size_t *vlen) {
+    const size_t nl = strlen(name);
+    const char *p = hdr, *end = hdr + hlen;
+    while (p < end) {
+        const char *eol = (const char *)memchr(p, '\n', (size_t)(end - p));
+        const char *le = eol ? eol : end;
+        if ((size_t)(le - p) > nl && p[nl] == ':') {
+            size_t i = 0;
+            while (i < nl && (p[i] | 0x20) == name[i]) i++;   // ASCII letters and '-' (0x2D | 0x20 = 0x2D)
+            if (i == nl) {
+                const char *v = p + nl + 1, *ve = le;
+                while (v < ve && (*v == ' ' || *v == '\t')) v++;
+                while (ve > v && (ve[-1] == '\r' || ve[-1] == ' ' || ve[-1] == '\t')) ve--;
+                *vlen = (size_t)(ve - v);
+                return v;
+            }
+        }
+        p = le + 1;
+    }
+    return NULL;
+}
+
+// Content-Length: plain digits. Returns 1 found, 0 absent (no body), -1 malformed (negative, not a
+// number, or absurdly large)
+static int http_content_length(const char *hdr, size_t hlen, uint64_t *out) {
+    size_t vl = 0;
+    const char *v = http_header(hdr, hlen, "content-length", &vl);
+    *out = 0;
+    if (!v) return 0;
+    if (vl == 0) return -1;
+    uint64_t x = 0;
+    for (size_t i = 0; i < vl; i++) {
+        if (v[i] < '0' || v[i] > '9' || x > ((uint64_t)1 << 40)) return -1;
+        x = x * 10 + (uint64_t)(v[i] - '0');
+    }
+    *out = x;
+    return 1;
+}
+
+// FASTGGUF_API_KEY: the request must carry exactly "Authorization: Bearer <key>". The old check looked
+// for that text anywhere in the request (the body too) and also took any longer value starting with
+// it; this compares the header value whole, in time that does not depend on where it differs
+static int http_auth_ok(const char *hdr, size_t hlen, const char *key) {
+    size_t vl = 0;
+    const char *v = http_header(hdr, hlen, "authorization", &vl);
+    static const char scheme[] = "bearer ";
+    if (!v || vl < 7) return 0;
+    for (int i = 0; i < 6; i++) if ((v[i] | 0x20) != scheme[i]) return 0;
+    if (v[6] != ' ') return 0;
+    v += 7; vl -= 7;
+    while (vl && *v == ' ') { v++; vl--; }
+    size_t kl = strlen(key), diff = vl ^ kl;
+    for (size_t i = 0; i < kl; i++) diff |= (size_t)((unsigned char)key[i] ^ (unsigned char)(i < vl ? v[i] : 0));
+    return diff == 0;
+}
+
+// a client that connects and then sends nothing (or stops reading the reply) would block this
+// one-request-at-a-time server for good; with timeouts recv/send fail instead and the request is dropped
+#define REQ_RECV_MS    10000   // longest wait for the next piece of a request
+#define REQ_DEADLINE_S 30.0    // the whole request (headers + body) must arrive within this
+#define REQ_SEND_MS    60000   // longest a send may block on a client that stopped reading
+
+static void sock_set_timeouts(sock_t c, int recv_ms, int send_ms) {
+#ifdef _WIN32
+    DWORD rt = (DWORD)recv_ms, st = (DWORD)send_ms;
+    setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, (const char *)&rt, sizeof(rt));
+    setsockopt(c, SOL_SOCKET, SO_SNDTIMEO, (const char *)&st, sizeof(st));
+#else
+    struct timeval rt = { recv_ms / 1000, (recv_ms % 1000) * 1000 };
+    struct timeval st = { send_ms / 1000, (send_ms % 1000) * 1000 };
+    setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &rt, sizeof(rt));
+    setsockopt(c, SOL_SOCKET, SO_SNDTIMEO, &st, sizeof(st));
+#endif
 }
 
 // --- built-in UI (v2: model and mode selection) ---
@@ -8982,6 +9369,7 @@ typedef struct {
     tok_t  tk;
     model_t *m;
     char name[128];
+    char jname[768];   // the name JSON-escaped, for the replies (a file name may contain " or \)
 } engine_t;
 
 static char *dupstr(const char *s) {
@@ -9082,17 +9470,19 @@ static char *run_engine(engine_t *e, msg_t *msgs, int n_msgs, int max_tokens,
     printf("[%s] %d msgs, %d prompt tokens (%d cached), max_gen=%d, stream=%d\n",
            e->name, n_msgs, n_ids, keep, max_tokens, stream);
 
-    char tbuf[512], ebuf[1200], chunk[1600];
+    char tbuf[512], ebuf[1200], chunk[2400];   // chunk: ~150 fixed + jname (< 768) + ebuf (< 1200)
 
     // section header (parallel/chain) — streamed immediately so the user knows who is answering
     if (stream && label) {
         char hdr[192];
         int hn = snprintf(hdr, sizeof(hdr), "\n### %s\n", label);
+        if (hn >= (int)sizeof(hdr)) hn = (int)sizeof(hdr) - 1;   // snprintf returns the untruncated length
         json_escape(hdr, hn, ebuf, sizeof(ebuf));
         int cn = snprintf(chunk, sizeof(chunk),
             "data: {\"id\":\"chatcmpl-fg\",\"object\":\"chat.completion.chunk\",\"model\":\"%s\","
             "\"choices\":[{\"index\":0,\"delta\":{\"content\":\"%s\"},"
-            "\"finish_reason\":null}]}\n\n", e->name, ebuf);
+            "\"finish_reason\":null}]}\n\n", e->jname, ebuf);
+        if (cn >= (int)sizeof(chunk)) cn = (int)sizeof(chunk) - 1;   // never send past the buffer
         if (send_all(stream_sock, chunk, cn) != 0) { free(ids); *status = 3; return NULL; }
     }
 
@@ -9128,7 +9518,8 @@ static char *run_engine(engine_t *e, msg_t *msgs, int n_msgs, int max_tokens,
                 int cn = snprintf(chunk, sizeof(chunk),
                     "data: {\"id\":\"chatcmpl-fg\",\"object\":\"chat.completion.chunk\",\"model\":\"%s\","
                     "\"choices\":[{\"index\":0,\"delta\":{\"content\":\"%s\"},"
-                    "\"finish_reason\":null}]}\n\n", e->name, ebuf);
+                    "\"finish_reason\":null}]}\n\n", e->jname, ebuf);
+                if (cn >= (int)sizeof(chunk)) cn = (int)sizeof(chunk) - 1;
                 if (send_all(stream_sock, chunk, cn) != 0) { // client disconnected
                     free(out_txt); *status = 3; return NULL;
                 }
@@ -9166,8 +9557,7 @@ static void handle_chat_multi(sock_t s, engine_t *engs, int n_eng, const char *b
                    "{\"error\":\"missing or invalid messages\"}", 39);
         return;
     }
-    int max_tokens = (int)json_number(body, "max_tokens", 1024);
-    if (max_tokens < 1) max_tokens = 1;
+    int max_tokens = json_int(body, "max_tokens", 1024, 1, 1 << 24);   // run_engine caps it at the context
     int stream = json_bool(body, "stream", 0);
 
     // sampling: temperature<=0 (the default) means greedy — any request that does not pass temperature
@@ -9175,14 +9565,15 @@ static void handle_chat_multi(sock_t s, engine_t *engs, int n_eng, const char *b
     sampler_t smp;
     smp.temp    = (float)json_number(body, "temperature", 0.0);
     smp.top_p   = (float)json_number(body, "top_p", 0.95);
-    smp.top_k   = (int)json_number(body, "top_k", 40);
+    smp.top_k   = json_int(body, "top_k", 40, 0, 1 << 30);
     smp.repeat_penalty = (float)json_number(body, "repeat_penalty", 1.1);
-    smp.repeat_last_n  = (int)json_number(body, "repeat_last_n", 64);
+    smp.repeat_last_n  = json_int(body, "repeat_last_n", 64, 0, 1 << 30);
     smp.cand    = NULL;   // run_engine sets the selected model's workspace
     if (smp.temp < 0.0f) smp.temp = 0.0f;
     double seed = json_number(body, "seed", -1.0);
     if (seed >= 0.0) {
-        smp.rng = (uint64_t)seed;
+        // (uint64_t) of a double ≥ 2^64 is undefined: keep it to the largest double below that
+        smp.rng = seed < 18446744073709549568.0 ? (uint64_t)seed : 18446744073709549568ULL;
     } else {
 #ifdef _WIN32
         LARGE_INTEGER ctr; QueryPerformanceCounter(&ctr);
@@ -9209,9 +9600,7 @@ static void handle_chat_multi(sock_t s, engine_t *engs, int n_eng, const char *b
                  strcmp(mode, "pipeline") == 0) && n_eng > 1;
     // loop: the refinement chain repeated for several rounds — works even with one model (self-refinement)
     int m_loop = (strcmp(mode, "loop") == 0) && n_eng >= 1;
-    int rounds = (int)json_number(body, "rounds", 2);
-    if (rounds < 1) rounds = 1;
-    if (rounds > 8) rounds = 8;
+    int rounds = json_int(body, "rounds", 2, 1, 8);
 
     // engine selection for single mode: match the name, otherwise the first one (for OpenAI client compatibility)
     engine_t *sel = &engs[0];
@@ -9231,11 +9620,11 @@ static void handle_chat_multi(sock_t s, engine_t *engs, int n_eng, const char *b
     sock_t ss = SOCK_INVALID;
 
     if (stream) {
-        const char *hdr =
+        char hdr[512];
+        int hn = snprintf(hdr, sizeof(hdr),
             "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
-            "Cache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\n"
-            "Connection: close\r\n\r\n";
-        if (send_all(s, hdr, (int)strlen(hdr)) != 0) goto done_free;
+            "Cache-Control: no-cache\r\n%sConnection: close\r\n\r\n", g_cors_hdr);
+        if (send_all(s, hdr, hn) != 0) goto done_free;
         ss = s;
     }
 
@@ -9250,7 +9639,7 @@ static void handle_chat_multi(sock_t s, engine_t *engs, int n_eng, const char *b
                 t = dupstr("[error: prompt too long or generation failed]");
             }
             texts[n_texts] = t;
-            tnames[n_texts] = engs[i].name;
+            tnames[n_texts] = engs[i].jname;
             n_texts++;
             if (pt > 0) sum_p += pt;
             if (gt > 0) sum_g += gt;
@@ -9279,7 +9668,7 @@ static void handle_chat_multi(sock_t s, engine_t *engs, int n_eng, const char *b
                 break; // keep the last successful draft
             }
             texts[n_texts] = t;
-            tnames[n_texts] = e->name;
+            tnames[n_texts] = e->jname;
             n_texts++;
             sum_p += pt; sum_g += gt;
             // an empty draft does not replace the previous one — the next stage refines the last real text
@@ -9301,17 +9690,17 @@ static void handle_chat_multi(sock_t s, engine_t *engs, int n_eng, const char *b
             if (!stream) {
                 if (status == 1)
                     http_reply(s, 400, "application/json",
-                               "{\"error\":\"prompt too long for context\"}", 40);
+                               "{\"error\":\"prompt too long for context\"}", 39);
                 else
                     http_reply(s, 500, "application/json", "{\"error\":\"forward failed\"}", 26);
             }
             goto done_free;
         }
         texts[n_texts] = t;
-        tnames[n_texts] = sel->name;
+        tnames[n_texts] = sel->jname;
         n_texts++;
         sum_p = pt; sum_g = gt;
-        resp_model = sel->name;
+        resp_model = sel->jname;
     }
 
     if (stream) {
@@ -9321,31 +9710,44 @@ static void handle_chat_multi(sock_t s, engine_t *engs, int n_eng, const char *b
             "data: [DONE]\n\n";
         send_all(s, done, (int)strlen(done));
     } else {
-        size_t rcap = 1024;
-        for (int i = 0; i < n_texts; i++) rcap += strlen(texts[i]) * 6 + 512;
+        // every text escapes to at most 6 bytes per byte (\u00XX); in chain/loop mode the final stage
+        // appears twice (in "stages" and in "choices"), so the longest text is counted once more
+        // per text also its frame and the escaped model name (< 768)
+        size_t rcap = 1024 + sizeof(sel->jname), maxlen = 0;
+        for (int i = 0; i < n_texts; i++) {
+            size_t L = strlen(texts[i]);
+            rcap += L * 6 + 512 + sizeof(sel->jname);
+            if (L > maxlen) maxlen = L;
+        }
+        if (m_chn || m_loop) rcap += maxlen * 6 + 512;
         char *resp = (char *)malloc(rcap);
         char *esc  = (char *)malloc(rcap);
+        if (!resp || !esc) {
+            free(resp); free(esc);
+            http_reply(s, 500, "application/json", "{\"error\":\"out of memory\"}", 25);
+            goto done_free;
+        }
         int rn = 0;
         if (m_par) {
-            rn += snprintf(resp + rn, rcap - rn,
+            buf_printf(resp, rcap, &rn,
                 "{\"id\":\"chatcmpl-fg\",\"object\":\"chat.completion\",\"model\":\"parallel\",\"choices\":[");
             for (int i = 0; i < n_texts; i++) {
                 json_escape(texts[i], (int)strlen(texts[i]), esc, (int)rcap);
-                rn += snprintf(resp + rn, rcap - rn,
+                buf_printf(resp, rcap, &rn,
                     "%s{\"index\":%d,\"model\":\"%s\",\"message\":{\"role\":\"assistant\","
                     "\"content\":\"%s\"},\"finish_reason\":\"stop\"}",
                     i ? "," : "", i, tnames[i], esc);
             }
-            rn += snprintf(resp + rn, rcap - rn,
+            buf_printf(resp, rcap, &rn,
                 "],\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d}}",
                 sum_p, sum_g, sum_p + sum_g);
         } else if (m_chn || m_loop) {
-            rn += snprintf(resp + rn, rcap - rn,
+            buf_printf(resp, rcap, &rn,
                 "{\"id\":\"chatcmpl-fg\",\"object\":\"chat.completion\",\"model\":\"%s\",\"stages\":[",
                 resp_model);
             for (int i = 0; i < n_texts; i++) {
                 json_escape(texts[i], (int)strlen(texts[i]), esc, (int)rcap);
-                rn += snprintf(resp + rn, rcap - rn,
+                buf_printf(resp, rcap, &rn,
                     "%s{\"model\":\"%s\",\"content\":\"%s\"}", i ? "," : "", tnames[i], esc);
             }
             // final answer = the last non-empty stage (a weak model may return empty text)
@@ -9357,14 +9759,14 @@ static void handle_chat_multi(sock_t s, engine_t *engs, int n_eng, const char *b
                 fin--;
             }
             json_escape(texts[fin], (int)strlen(texts[fin]), esc, (int)rcap);
-            rn += snprintf(resp + rn, rcap - rn,
+            buf_printf(resp, rcap, &rn,
                 "],\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"%s\"},"
                 "\"finish_reason\":\"stop\"}],"
                 "\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d}}",
                 esc, sum_p, sum_g, sum_p + sum_g);
         } else {
             json_escape(texts[0], (int)strlen(texts[0]), esc, (int)rcap);
-            rn = snprintf(resp, rcap,
+            buf_printf(resp, rcap, &rn,
                 "{\"id\":\"chatcmpl-fg\",\"object\":\"chat.completion\",\"model\":\"%s\","
                 "\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"%s\"},"
                 "\"finish_reason\":\"stop\"}],"
@@ -9386,6 +9788,11 @@ static int cmd_serve_multi(char **paths, int n_models, int port, int n_ctx) {
 #ifdef _WIN32
     WSADATA wsa;
     if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) { fprintf(stderr, "WSAStartup failed\n"); return 2; }
+#else
+    // a client that disconnects mid-reply (closing the browser tab while streaming) would make the
+    // next send() raise SIGPIPE, which kills the process; ignored, send() returns -1 (EPIPE) instead
+    // and the reply is aborted like any other disconnect
+    signal(SIGPIPE, SIG_IGN);
 #endif
     static engine_t engs[MAX_MODELS];
     if (n_models > MAX_MODELS) n_models = MAX_MODELS;
@@ -9399,10 +9806,37 @@ static int cmd_serve_multi(char **paths, int n_models, int port, int n_ctx) {
                 snprintf(engs[i].name + L, sizeof(engs[i].name) - L, "-%d", i + 1);
                 break;
             }
+        json_escape(engs[i].name, (int)strlen(engs[i].name), engs[i].jname, (int)sizeof(engs[i].jname));
     }
 
     setvbuf(stdout, NULL, _IONBF, 0); // immediate logs
     const char *api_key = getenv("FASTGGUF_API_KEY"); // optional
+    if (api_key && !*api_key) api_key = NULL;          // set but empty: no key (it would accept "Bearer ")
+
+    // CORS: off unless asked for (see g_cors_hdr); the value goes into a header, so no line breaks
+    const char *cors = getenv("FASTGGUF_CORS");
+    g_cors_hdr[0] = 0;
+    if (cors && *cors) {
+        if (strpbrk(cors, "\r\n") || strlen(cors) > 200) {
+            fprintf(stderr, "FASTGGUF_CORS ignored (contains a line break or is too long)\n");
+            cors = NULL;
+        } else {
+            snprintf(g_cors_hdr, sizeof(g_cors_hdr),
+                     "Access-Control-Allow-Origin: %s\r\n"
+                     "Access-Control-Allow-Headers: Content-Type, Authorization\r\n", cors);
+        }
+    } else cors = NULL;
+
+    // listen address: this computer only by default — the API has no key unless FASTGGUF_API_KEY is
+    // set. FASTGGUF_HOST=0.0.0.0 opens it to the whole network (or the IPv4 address of one interface)
+    const char *host = getenv("FASTGGUF_HOST");
+    if (!host || !*host) host = "127.0.0.1";
+    uint32_t ip = (uint32_t)inet_addr(host);
+    if (ip == (uint32_t)INADDR_NONE) {
+        fprintf(stderr, "bad FASTGGUF_HOST '%s' (an IPv4 address such as 127.0.0.1 or 0.0.0.0)\n", host);
+        return 2;
+    }
+    int local_only = (ntohl(ip) >> 24) == 127;
 
     sock_t srv = socket(AF_INET, SOCK_STREAM, 0);
     if (srv == SOCK_INVALID) { fprintf(stderr, "socket failed\n"); return 2; }
@@ -9412,10 +9846,11 @@ static int cmd_serve_multi(char **paths, int n_models, int port, int n_ctx) {
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = INADDR_ANY;   // 0.0.0.0 — reachable from the whole network
+    addr.sin_addr.s_addr = ip;
     addr.sin_port = htons((uint16_t)port);
     if (bind(srv, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
-        fprintf(stderr, "bind failed on port %d (already in use?)\n", port);
+        fprintf(stderr, "bind failed on %s:%d (port already in use, or not an address of this computer?)\n",
+                host, port);
         return 2;
     }
     listen(srv, 8);
@@ -9424,20 +9859,29 @@ static int cmd_serve_multi(char **paths, int n_models, int port, int n_ctx) {
     printf("  models :");
     for (int i = 0; i < n_models; i++) printf(" [%s]", engs[i].name);
     printf("\n");
-    printf("  web UI : http://localhost:%d/\n", port);
-    printf("  API    : http://<your-ip>:%d/v1/chat/completions (OpenAI-compatible)\n", port);
+    printf("  web UI : http://%s:%d/\n", local_only || ip == 0 ? "localhost" : host, port);
+    if (local_only)
+        printf("  API    : http://localhost:%d/v1/chat/completions (OpenAI-compatible) - this computer only"
+               " (FASTGGUF_HOST=0.0.0.0 opens it to the network)\n", port);
+    else
+        printf("  API    : http://%s:%d/v1/chat/completions (OpenAI-compatible) - reachable from the network\n",
+               ip == 0 ? "<your-ip>" : host, port);
     printf("  modes  : \"model\":\"<name>\" | \"mode\":\"parallel\" | \"mode\":\"chain\""
            " | \"mode\":\"loop\" (+\"rounds\":N)\n");
     printf("  auth   : %s\n", api_key ? "API key required (FASTGGUF_API_KEY)" : "open (set FASTGGUF_API_KEY to protect)");
+    if (!local_only && !api_key)
+        printf("  WARNING: open to the network without FASTGGUF_API_KEY - anyone who can reach this port can use it\n");
+    printf("  cors   : %s\n", cors ? cors : "off (FASTGGUF_CORS=<origin> lets web pages from another site call the API)");
     printf("  ctx    : %d tokens/model | Ctrl+C to stop\n\n", n_ctx);
 
     // model list JSON (constant after loading)
-    char models_json[1024];
-    int mj_n = snprintf(models_json, sizeof(models_json), "{\"object\":\"list\",\"data\":[");
+    char models_json[4096];   // MAX_MODELS escaped names (< 768 each) + the frame
+    int mj_n = 0;
+    buf_printf(models_json, sizeof(models_json), &mj_n, "{\"object\":\"list\",\"data\":[");
     for (int i = 0; i < n_models; i++)
-        mj_n += snprintf(models_json + mj_n, sizeof(models_json) - mj_n,
-                         "%s{\"id\":\"%s\",\"object\":\"model\"}", i ? "," : "", engs[i].name);
-    mj_n += snprintf(models_json + mj_n, sizeof(models_json) - mj_n, "]}");
+        buf_printf(models_json, sizeof(models_json), &mj_n,
+                   "%s{\"id\":\"%s\",\"object\":\"model\"}", i ? "," : "", engs[i].jname);
+    buf_printf(models_json, sizeof(models_json), &mj_n, "]}");
 
     size_t req_cap = 1 << 20; // 1MB request size limit
     char *req = (char *)malloc(req_cap);
@@ -9447,31 +9891,59 @@ static int cmd_serve_multi(char **paths, int n_models, int port, int n_ctx) {
         if (c == SOCK_INVALID) continue;
         opt = 1;
         setsockopt(c, IPPROTO_TCP, TCP_NODELAY, (const char *)&opt, sizeof(opt));
+        sock_set_timeouts(c, REQ_RECV_MS, REQ_SEND_MS);
 
-        // read the headers then the body according to Content-Length
+        // read the headers then the body according to Content-Length — all of it within
+        // REQ_DEADLINE_S, so a client sending a byte now and then cannot hold the server either
         size_t got = 0;
         char *body = NULL;
         size_t need_total = 0;
+        int stalled = 0, too_big = 0, bad_len = 0;
+        double t_req = now_sec();
         while (got < req_cap - 1) {
+            if (now_sec() - t_req > REQ_DEADLINE_S) { stalled = 1; break; }
             int r = (int)recv(c, req + got, (int)(req_cap - 1 - got), 0);
-            if (r <= 0) break;
+            if (r < 0) { stalled = 1; break; }   // timed out (or a socket error)
+            if (r == 0) break;                   // the client closed its side: use what arrived
             got += r;
             req[got] = 0;
             if (!body) {
                 char *hdr_end = strstr(req, "\r\n\r\n");
                 if (hdr_end) {
                     body = hdr_end + 4;
-                    size_t clen = 0;
-                    char *cl = strstr(req, "Content-Length:");
-                    if (!cl) cl = strstr(req, "content-length:");
-                    if (cl) clen = (size_t)atol(cl + 15);
-                    need_total = (size_t)(body - req) + clen;
-                    if (need_total >= req_cap) break;
+                    // header names are case-insensitive ("Content-length" from some clients was
+                    // missed and the body cut short), and only the header lines are searched
+                    uint64_t clen = 0;
+                    int cl_ok = http_content_length(req, (size_t)(hdr_end - req), &clen);
+                    if (cl_ok < 0) { bad_len = 1; break; }
+                    if (clen >= req_cap || (size_t)(body - req) + (size_t)clen >= req_cap) { too_big = 1; break; }
+                    need_total = (size_t)(body - req) + (size_t)clen;
                 }
             }
             if (body && got >= need_total) break;
         }
-        if (got == 0) { sock_close(c); continue; }
+        if (!body && got >= req_cap - 1) too_big = 1;   // the headers alone fill the buffer
+        // nothing, or an incomplete request that stopped arriving: drop it without a reply (after a
+        // timeout the socket may not be usable on Windows anyway)
+        if (got == 0 || stalled) { sock_close(c); continue; }
+        if (bad_len) {
+            static const char bad_len_msg[] = "{\"error\":\"invalid Content-Length\"}";
+            http_reply(c, 400, "application/json", bad_len_msg, (int)sizeof(bad_len_msg) - 1);
+            sock_close(c);
+            continue;
+        }
+        if (too_big) {   // used to be processed cut off at 1 MB
+            static const char too_big_msg[] = "{\"error\":\"request too large (limit 1 MB)\"}";
+            http_reply(c, 413, "application/json", too_big_msg, (int)sizeof(too_big_msg) - 1);
+            // closing with unread data would reset the connection and the client might never see the
+            // reply: say "no more from here" and read what is still arriving for a moment
+            shutdown(c, 1);   // 1 = SHUT_WR / SD_SEND
+            sock_set_timeouts(c, 1000, 1000);
+            for (double t_end = now_sec() + 3.0; now_sec() < t_end; )
+                if (recv(c, req, (int)req_cap, 0) <= 0) break;
+            sock_close(c);
+            continue;
+        }
         req[got] = 0;
 
         // request line
@@ -9482,20 +9954,18 @@ static int cmd_serve_multi(char **paths, int n_models, int port, int n_ctx) {
             http_reply(c, 200, "text/plain", "", 0);
         } else if (strcmp(method, "GET") == 0 && strcmp(url, "/") == 0) {
             http_reply(c, 200, "text/html; charset=utf-8", INDEX_HTML, (int)sizeof(INDEX_HTML) - 1);
-        } else if (strcmp(method, "GET") == 0 && strcmp(url, "/v1/models") == 0) {
-            http_reply(c, 200, "application/json", models_json, mj_n);
-        } else if (strcmp(method, "POST") == 0 && strcmp(url, "/v1/chat/completions") == 0 && body) {
-            // check the key if enabled
-            if (api_key) {
-                char expect[256];
-                snprintf(expect, sizeof(expect), "Bearer %s", api_key);
-                if (!strstr(req, expect)) {
-                    http_reply(c, 401, "application/json", "{\"error\":\"invalid api key\"}", 27);
-                    sock_close(c);
-                    continue;
-                }
+        } else if ((strcmp(method, "GET") == 0 && strcmp(url, "/v1/models") == 0) ||
+                   (strcmp(method, "POST") == 0 && strcmp(url, "/v1/chat/completions") == 0 && body)) {
+            // the API (the model list too, as with OpenAI) needs the key when one is set
+            size_t hlen = body ? (size_t)(body - 4 - req) : got;
+            if (api_key && !http_auth_ok(req, hlen, api_key)) {
+                static const char bad_key[] = "{\"error\":\"invalid api key\"}";
+                http_reply(c, 401, "application/json", bad_key, (int)sizeof(bad_key) - 1);
+            } else if (method[0] == 'G') {
+                http_reply(c, 200, "application/json", models_json, mj_n);
+            } else {
+                handle_chat_multi(c, engs, n_models, body);
             }
-            handle_chat_multi(c, engs, n_models, body);
         } else {
             http_reply(c, 404, "application/json", "{\"error\":\"not found\"}", 21);
         }
