@@ -439,7 +439,7 @@ typedef struct {
     const uint8_t *rp;  // the same weights re-arranged for the CPU kernels (q4kx8_t / q40x8_t), or NULL
 } tensor_t;
 
-enum { KV_STR, KV_NUM, KV_INT_ARR, KV_STR_ARR };
+enum { KV_STR, KV_NUM, KV_INT_ARR, KV_STR_ARR, KV_FLT_ARR };
 
 typedef struct {
     char key[96];
@@ -451,6 +451,8 @@ typedef struct {
     size_t iarr_n;
     char **sarr;        // KV_STR_ARR
     size_t sarr_n;
+    float *farr;        // KV_FLT_ARR (f32 arrays: tokenizer.ggml.scores)
+    size_t farr_n;
 } kv_t;
 
 typedef struct {
@@ -587,6 +589,13 @@ static int gguf_open(gguf_t *g, const char *path) {
                     kv->larr[j] = v;
                     kv->iarr[j] = (int)v;
                 }
+            } else if (et == 6) { // f32 array (the SentencePiece piece scores)
+                kv->kind = KV_FLT_ARR;
+                kv->farr = (float *)malloc((n ? (size_t)n : 1) * sizeof(float));
+                if (!kv->farr) { r.err = 1; break; }
+                kv->farr_n = n;
+                memcpy(kv->farr, r.b + r.pos, (size_t)n * 4);   // n * 4 ≤ the bytes left, checked above
+                r.pos += n * 4;
             } else { // array of another type: skip it (n * esz ≤ the bytes left, checked above)
                 kv->kind = KV_NUM;
                 kv->num = (double)n;
@@ -4285,7 +4294,24 @@ typedef struct {
     size_t ttype_n;
     uint16_t byte_cp[256];   // BPE: byte → codepoint (GPT-2 map)
     int16_t  cp_byte[512];   // BPE: codepoint → byte (or -1)
+    // how text becomes tokens (tok_encode): the model's own algorithm when the file carries what it
+    // needs — BPE merges or SentencePiece scores — otherwise the old greedy longest match
+    int mode;                // TOK_GREEDY / TOK_BPE / TOK_BPE_CHARS / TOK_SPM
+    int pre;                 // TOK_BPE: pre-tokenizer rules, PRE_*
+    int ignore_merges;       // Llama 3: a whole pre-token that is in the vocab is taken as is
+    int space_prefix;        // TOK_SPM: text after a special token starts with a space (Phi-3 template)
+    char pre_name[32];
+    struct tok_merge *merges; // BPE: (left, right) → rank + merged token, open addressing
+    size_t merges_cap;        // power of 2
+    int byte_id[256];        // TOK_BPE: token of each byte's mapped character
+    const float *scores;     // TOK_SPM: score of every piece (higher merges first)
+    int *ud;                 // user-defined tokens (matched in the text first), by first byte, longest first
+    int ud_first[257];       // ud[ud_first[b] .. ud_first[b + 1]) start with byte b
 } tok_t;
+
+enum { TOK_GREEDY, TOK_BPE, TOK_BPE_CHARS, TOK_SPM };
+enum { PRE_GPT2, PRE_LLAMA3, PRE_QWEN2, PRE_QWEN35, PRE_GPT4O };
+typedef struct tok_merge { uint32_t l1; uint32_t r; int32_t rank, id; } tok_merge_t;   // l1 = left + 1, 0 = empty
 
 // GPT-2 map: printable bytes stay as-is, the rest are shifted to 256+
 static void bpe_byte_maps(tok_t *t) {
@@ -4367,6 +4393,116 @@ static void add_stop(tok_t *t, int id) {
     add_stop_any(t, id);
 }
 
+#define TOKEN_TYPE_NORMAL 1
+#define TOKEN_TYPE_USER_DEFINED 4
+
+// may typed text turn into this token? Only ordinary pieces: control tokens (<|im_end|>, <end_of_turn>)
+// are added by the template, by id, so the user cannot break the template by typing them; without
+// token types in the file, anything shaped like a special token is kept out the same way
+static int tok_normal(const tok_t *t, int id) {
+    if (id < 0 || id >= t->n_tokens) return 0;
+    if (t->ttype && id < (int)t->ttype_n) return t->ttype[id] == TOKEN_TYPE_NORMAL;
+    const char *w = t->tokens[id];
+    size_t n = strlen(w);
+    return !(n >= 2 && w[0] == '<' && w[n - 1] == '>');
+}
+
+static const tok_merge_t *tok_merge_find(const tok_t *t, int l, int r) {
+    uint64_t key = ((uint64_t)(uint32_t)l << 32) | (uint32_t)r;
+    size_t h = (size_t)((key * 0x9E3779B97F4A7C15ULL) >> 32) & (t->merges_cap - 1);
+    while (t->merges[h].l1) {
+        if (t->merges[h].l1 == (uint32_t)l + 1 && t->merges[h].r == (uint32_t)r) return &t->merges[h];
+        h = (h + 1) & (t->merges_cap - 1);
+    }
+    return NULL;
+}
+
+// BPE merge table from tokenizer.ggml.merges ("left right", in priority order): the rank of a
+// pair is its line number, the result is the token left+right. Merges whose parts or result are not
+// in the vocab, or whose result is not an ordinary piece, are left out
+static int tok_build_merges(tok_t *t, const kv_t *mk) {
+    size_t n = mk->sarr_n, cap = 16;
+    while (cap < n * 2 + 2) cap <<= 1;
+    t->merges = (tok_merge_t *)calloc(cap, sizeof(tok_merge_t));
+    if (!t->merges) return -1;
+    t->merges_cap = cap;
+    char tmp[512];
+    for (size_t i = 0; i < n; i++) {
+        const char *s = mk->sarr[i];
+        const char *sp = s ? strchr(s, ' ') : NULL;
+        if (!sp || sp == s || !sp[1]) continue;
+        size_t la = (size_t)(sp - s), lb = strlen(sp + 1);
+        if (la + lb >= sizeof(tmp)) continue;
+        int a = tok_lookup(t, s, la), b = tok_lookup(t, sp + 1, lb);
+        if (a < 0 || b < 0) continue;
+        memcpy(tmp, s, la);
+        memcpy(tmp + la, sp + 1, lb);
+        int c = tok_lookup(t, tmp, la + lb);
+        if (c < 0 || !tok_normal(t, c)) continue;
+        uint64_t key = ((uint64_t)(uint32_t)a << 32) | (uint32_t)b;
+        size_t h = (size_t)((key * 0x9E3779B97F4A7C15ULL) >> 32) & (cap - 1);
+        while (t->merges[h].l1 && !(t->merges[h].l1 == (uint32_t)a + 1 && t->merges[h].r == (uint32_t)b))
+            h = (h + 1) & (cap - 1);
+        if (!t->merges[h].l1) {   // the first (lowest-ranked) occurrence of a pair wins
+            t->merges[h].l1 = (uint32_t)a + 1;
+            t->merges[h].r = (uint32_t)b;
+            t->merges[h].rank = (int32_t)i;
+            t->merges[h].id = c;
+        }
+    }
+    return 0;
+}
+
+static char **g_ud_sort_tokens;   // tok_build_ud's qsort only (runs once, at load)
+static int ud_cmp(const void *a, const void *b) {
+    const char *x = g_ud_sort_tokens[*(const int *)a], *y = g_ud_sort_tokens[*(const int *)b];
+    int fx = (uint8_t)x[0], fy = (uint8_t)y[0];
+    if (fx != fy) return fx - fy;
+    size_t lx = strlen(x), ly = strlen(y);
+    return lx != ly ? (lx > ly ? -1 : 1) : strcmp(x, y);
+}
+
+// User-defined tokens (type 4: Qwen's <tool_call>, Gemma's runs of spaces/newlines/tabs and tags) are
+// found in the raw text before the merges run, as llama.cpp and HF tokenizers do
+static void tok_build_ud(tok_t *t) {
+    int n = 0;
+    for (int i = 0; t->ttype && i < t->n_tokens && i < (int)t->ttype_n; i++)
+        n += t->ttype[i] == TOKEN_TYPE_USER_DEFINED && t->tokens[i] && t->tokens[i][0];
+    if (!n) return;
+    t->ud = (int *)malloc((size_t)n * sizeof(int));
+    if (!t->ud) return;
+    int k = 0;
+    for (int i = 0; i < t->n_tokens && i < (int)t->ttype_n; i++)
+        if (t->ttype[i] == TOKEN_TYPE_USER_DEFINED && t->tokens[i] && t->tokens[i][0]) t->ud[k++] = i;
+    g_ud_sort_tokens = t->tokens;
+    qsort(t->ud, (size_t)n, sizeof(int), ud_cmp);
+    for (int b = 0, j = 0; b <= 256; b++) {
+        while (j < n && (uint8_t)t->tokens[t->ud[j]][0] < b) j++;
+        t->ud_first[b] = j;
+    }
+    t->ud_first[256] = n;
+}
+
+// the pre-tokenizer rules for a tokenizer.ggml.pre value, under the names llama.cpp uses; *whole: a piece that
+// is a token as it stands is not merged. -1: unknown name
+static int pre_from_name(const char *n, int *whole) {
+    static const struct { const char *name; int pre, whole; } tab[] = {
+        { "llama-bpe", PRE_LLAMA3, 1 }, { "llama3", PRE_LLAMA3, 1 }, { "llama-v3", PRE_LLAMA3, 1 },
+        { "falcon3", PRE_LLAMA3, 1 }, { "falcon-h1", PRE_LLAMA3, 1 }, { "pixtral", PRE_LLAMA3, 1 },
+        { "midm-2.0", PRE_LLAMA3, 1 }, { "lfm2", PRE_LLAMA3, 1 },
+        { "smaug-bpe", PRE_LLAMA3, 0 }, { "dbrx", PRE_LLAMA3, 0 },          // dbrx: also Phi-4
+        { "qwen2", PRE_QWEN2, 0 }, { "deepseek-r1-qwen", PRE_QWEN2, 0 }, { "kormo", PRE_QWEN2, 0 },
+        { "f2llmv2", PRE_QWEN2, 0 }, { "megrez", PRE_QWEN2, 0 }, { "stablelm2", PRE_QWEN2, 0 },
+        { "qwen35", PRE_QWEN35, 0 },
+        { "gpt-4o", PRE_GPT4O, 0 }, { "llama4", PRE_GPT4O, 0 },             // gpt-4o: also Phi-4-mini
+        { "gpt-2", PRE_GPT2, 0 }, { "phi-2", PRE_GPT2, 0 }, { "olmo", PRE_GPT2, 0 }, { "mpt", PRE_GPT2, 0 },
+        { "exaone4", PRE_GPT2, 0 },
+    };
+    for (size_t i = 0; i < sizeof(tab) / sizeof(tab[0]); i++)
+        if (strcmp(n, tab[i].name) == 0) { *whole = tab[i].whole; return tab[i].pre; }
+    return -1;
+}
+
 static int tok_load(tok_t *t, gguf_t *g) {
     memset(t, 0, sizeof(*t));
     kv_t *kv = kv_find(g, "tokenizer.ggml.tokens");
@@ -4414,6 +4550,51 @@ static int tok_load(tok_t *t, gguf_t *g) {
         }
     }
 
+    // the model's own tokenization when the file has what it needs: BPE merges (Qwen, Llama 3, Phi-4,
+    // Gemma 4) or SentencePiece scores (Gemma 3, Mistral, Phi-3). Greedy longest match is only a fallback:
+    // it produces pieces the model never saw in training ("trailing" as trail|ing instead of tr|ailing).
+    // FASTGGUF_TOKENIZER=greedy brings the old behaviour back (a safety switch)
+    const char *tenv = getenv("FASTGGUF_TOKENIZER");
+    int greedy = tenv && strcmp(tenv, "greedy") == 0;
+    kv_t *mk = kv_find(g, "tokenizer.ggml.merges");
+    kv_t *sk = kv_find(g, "tokenizer.ggml.scores");
+    int has_merges = mk && mk->kind == KV_STR_ARR && mk->sarr_n > 0;
+    int is_gemma4 = tm && tm->kind == KV_STR && strcmp(tm->str, "gemma4") == 0;
+    t->mode = TOK_GREEDY;
+    if (!greedy && t->is_bpe && has_merges) {
+        kv_t *pk = kv_find(g, "tokenizer.ggml.pre");
+        const char *pre = (pk && pk->kind == KV_STR) ? pk->str : "default";
+        if (strcmp(pre, "default") == 0) {   // older files do not say which rules apply: recognize the family
+            kv_t *ak = kv_find(g, "general.architecture");
+            if (tok_lookup(t, "<|begin_of_text|>", 17) >= 0) pre = "llama-bpe";
+            else if (ak && ak->kind == KV_STR && strncmp(ak->str, "qwen", 4) == 0) pre = "qwen2";
+        }
+        snprintf(t->pre_name, sizeof(t->pre_name), "%s", pre);
+        t->pre = pre_from_name(pre, &t->ignore_merges);
+        if (t->pre < 0) {
+            fprintf(stderr, "[warn] unknown pre-tokenizer '%s' - using the GPT-2 rules, some text may be split differently\n",
+                    t->pre_name);
+            t->pre = PRE_GPT2;
+        }
+        for (int b = 0; b < 256; b++) {   // the token of every byte's mapped character
+            char s[2];
+            unsigned cp = t->byte_cp[b];
+            int l = 1;
+            if (cp < 0x80) s[0] = (char)cp;
+            else { s[0] = (char)(0xC0 | (cp >> 6)); s[1] = (char)(0x80 | (cp & 0x3F)); l = 2; }
+            t->byte_id[b] = tok_lookup(t, s, (size_t)l);
+        }
+        if (tok_build_merges(t, mk) == 0) t->mode = TOK_BPE;
+    } else if (!greedy && is_gemma4 && has_merges) {
+        // Gemma 4 has merges over plain UTF-8 characters; its scores are all the same and mean nothing
+        if (tok_build_merges(t, mk) == 0) t->mode = TOK_BPE_CHARS;
+    } else if (!greedy && !t->is_bpe && !is_gemma4 && sk && sk->kind == KV_FLT_ARR && (int)sk->farr_n == t->n_tokens) {
+        t->scores = sk->farr;
+        t->mode = TOK_SPM;
+        t->space_prefix = kv_num(g, "tokenizer.ggml.add_space_prefix", 1) != 0;
+    }
+    if (t->mode != TOK_GREEDY) tok_build_ud(t);
+
     // choose the chat template: from tokenizer.chat_template first, then from vocab tokens
     kv_t *ct = kv_find(g, "tokenizer.chat_template");
     const char *cts = (ct && ct->kind == KV_STR) ? ct->str : NULL;
@@ -4454,8 +4635,13 @@ static int tok_load(tok_t *t, gguf_t *g) {
     }
     if (t->tmpl == TMPL_PHI4) add_stop_any(t, tok_lookup(t, "<|im_end|>", 10));
 
+    char how[64];
+    if (t->mode == TOK_BPE)            snprintf(how, sizeof(how), "BPE merges, pre=%s", t->pre_name);
+    else if (t->mode == TOK_BPE_CHARS) snprintf(how, sizeof(how), "BPE merges over characters");
+    else if (t->mode == TOK_SPM)       snprintf(how, sizeof(how), "SentencePiece scores");
+    else snprintf(how, sizeof(how), "%s, greedy longest match", t->is_bpe ? "BPE" : "SPM");
     printf("[Tokenizer] %d tokens (%s), template=%s, bos=%d add_bos=%d, stops=",
-           t->n_tokens, t->is_bpe ? "BPE" : "SPM", tmpl_names[t->tmpl], t->bos_id, t->add_bos);
+           t->n_tokens, how, tmpl_names[t->tmpl], t->bos_id, t->add_bos);
     for (int i = 0; i < t->n_stops; i++) printf("%d ", t->stop_ids[i]);
     printf("\n");
     return 0;
@@ -4469,9 +4655,10 @@ static int tok_is_stop(tok_t *t, int id) {
 
 typedef struct { char role[16]; char *content; } msg_t;
 
-// Encode — SPM: replace space with U+2581 | BPE: GPT-2 byte→codepoint map
+// Greedy encoder (the fallback when the file has neither BPE merges nor SentencePiece scores, or with
+// FASTGGUF_TOKENIZER=greedy) — SPM: replace space with U+2581 | BPE: GPT-2 byte→codepoint map,
 // then greedy longest match on bytes in both cases
-static int *tok_encode(tok_t *t, const char *text, int add_bos, int *out_n) {
+static int *tok_encode_greedy(tok_t *t, const char *text, int add_bos, int *out_n) {
     size_t src_n = strlen(text);
     char *buf;
     size_t bn = 0;
@@ -4528,9 +4715,465 @@ static int *tok_encode(tok_t *t, const char *text, int add_bos, int *out_n) {
     return ids;
 }
 
-// --- building the chat sequence: role tokens are added by id, not as text ---
-// encoding "<end_of_turn>" as text fails after punctuation because longest-match grabs ".<" as an
-// ordinary token, so the model never sees the end of turn; control tokens are excluded from text matching (tok_encode)
+// =========================================================================
+// Tokenizer — the model's own algorithm, as llama.cpp and HF tokenizers run it: user-defined tokens
+// are taken out of the text first, then the rest goes through
+//   BPE (Qwen, Llama 3, Phi-4): the pre-tokenizer rules split it into pieces, and every piece (as bytes
+//       mapped to GPT-2 characters) is merged pair by pair in the order of tokenizer.ggml.merges
+//   BPE over characters (Gemma 4): spaces become U+2581, and the characters of a line are merged the same way
+//   SentencePiece (Gemma 3, Mistral, Phi-3): spaces become U+2581 and neighbouring symbols merge while their
+//       concatenation is a piece, highest score first
+// Whatever is left without a token falls back to <0xXX> bytes (the last two).
+// =========================================================================
+
+// Unicode general categories above ASCII, generated with the Python package regex 2.5.148
+static const uint32_t uc_letter[675][2] = {   // \p{L}
+    {0xAA,0xAA}, {0xB5,0xB5}, {0xBA,0xBA}, {0xC0,0xD6}, {0xD8,0xF6}, {0xF8,0x2C1}, {0x2C6,0x2D1},
+    {0x2E0,0x2E4}, {0x2EC,0x2EC}, {0x2EE,0x2EE}, {0x370,0x374}, {0x376,0x377}, {0x37A,0x37D}, {0x37F,0x37F},
+    {0x386,0x386}, {0x388,0x38A}, {0x38C,0x38C}, {0x38E,0x3A1}, {0x3A3,0x3F5}, {0x3F7,0x481}, {0x48A,0x52F},
+    {0x531,0x556}, {0x559,0x559}, {0x560,0x588}, {0x5D0,0x5EA}, {0x5EF,0x5F2}, {0x620,0x64A}, {0x66E,0x66F},
+    {0x671,0x6D3}, {0x6D5,0x6D5}, {0x6E5,0x6E6}, {0x6EE,0x6EF}, {0x6FA,0x6FC}, {0x6FF,0x6FF}, {0x710,0x710},
+    {0x712,0x72F}, {0x74D,0x7A5}, {0x7B1,0x7B1}, {0x7CA,0x7EA}, {0x7F4,0x7F5}, {0x7FA,0x7FA}, {0x800,0x815},
+    {0x81A,0x81A}, {0x824,0x824}, {0x828,0x828}, {0x840,0x858}, {0x860,0x86A}, {0x870,0x887}, {0x889,0x88E},
+    {0x8A0,0x8C9}, {0x904,0x939}, {0x93D,0x93D}, {0x950,0x950}, {0x958,0x961}, {0x971,0x980}, {0x985,0x98C},
+    {0x98F,0x990}, {0x993,0x9A8}, {0x9AA,0x9B0}, {0x9B2,0x9B2}, {0x9B6,0x9B9}, {0x9BD,0x9BD}, {0x9CE,0x9CE},
+    {0x9DC,0x9DD}, {0x9DF,0x9E1}, {0x9F0,0x9F1}, {0x9FC,0x9FC}, {0xA05,0xA0A}, {0xA0F,0xA10}, {0xA13,0xA28},
+    {0xA2A,0xA30}, {0xA32,0xA33}, {0xA35,0xA36}, {0xA38,0xA39}, {0xA59,0xA5C}, {0xA5E,0xA5E}, {0xA72,0xA74},
+    {0xA85,0xA8D}, {0xA8F,0xA91}, {0xA93,0xAA8}, {0xAAA,0xAB0}, {0xAB2,0xAB3}, {0xAB5,0xAB9}, {0xABD,0xABD},
+    {0xAD0,0xAD0}, {0xAE0,0xAE1}, {0xAF9,0xAF9}, {0xB05,0xB0C}, {0xB0F,0xB10}, {0xB13,0xB28}, {0xB2A,0xB30},
+    {0xB32,0xB33}, {0xB35,0xB39}, {0xB3D,0xB3D}, {0xB5C,0xB5D}, {0xB5F,0xB61}, {0xB71,0xB71}, {0xB83,0xB83},
+    {0xB85,0xB8A}, {0xB8E,0xB90}, {0xB92,0xB95}, {0xB99,0xB9A}, {0xB9C,0xB9C}, {0xB9E,0xB9F}, {0xBA3,0xBA4},
+    {0xBA8,0xBAA}, {0xBAE,0xBB9}, {0xBD0,0xBD0}, {0xC05,0xC0C}, {0xC0E,0xC10}, {0xC12,0xC28}, {0xC2A,0xC39},
+    {0xC3D,0xC3D}, {0xC58,0xC5A}, {0xC5D,0xC5D}, {0xC60,0xC61}, {0xC80,0xC80}, {0xC85,0xC8C}, {0xC8E,0xC90},
+    {0xC92,0xCA8}, {0xCAA,0xCB3}, {0xCB5,0xCB9}, {0xCBD,0xCBD}, {0xCDD,0xCDE}, {0xCE0,0xCE1}, {0xCF1,0xCF2},
+    {0xD04,0xD0C}, {0xD0E,0xD10}, {0xD12,0xD3A}, {0xD3D,0xD3D}, {0xD4E,0xD4E}, {0xD54,0xD56}, {0xD5F,0xD61},
+    {0xD7A,0xD7F}, {0xD85,0xD96}, {0xD9A,0xDB1}, {0xDB3,0xDBB}, {0xDBD,0xDBD}, {0xDC0,0xDC6}, {0xE01,0xE30},
+    {0xE32,0xE33}, {0xE40,0xE46}, {0xE81,0xE82}, {0xE84,0xE84}, {0xE86,0xE8A}, {0xE8C,0xEA3}, {0xEA5,0xEA5},
+    {0xEA7,0xEB0}, {0xEB2,0xEB3}, {0xEBD,0xEBD}, {0xEC0,0xEC4}, {0xEC6,0xEC6}, {0xEDC,0xEDF}, {0xF00,0xF00},
+    {0xF40,0xF47}, {0xF49,0xF6C}, {0xF88,0xF8C}, {0x1000,0x102A}, {0x103F,0x103F}, {0x1050,0x1055},
+    {0x105A,0x105D}, {0x1061,0x1061}, {0x1065,0x1066}, {0x106E,0x1070}, {0x1075,0x1081}, {0x108E,0x108E},
+    {0x10A0,0x10C5}, {0x10C7,0x10C7}, {0x10CD,0x10CD}, {0x10D0,0x10FA}, {0x10FC,0x1248}, {0x124A,0x124D},
+    {0x1250,0x1256}, {0x1258,0x1258}, {0x125A,0x125D}, {0x1260,0x1288}, {0x128A,0x128D}, {0x1290,0x12B0},
+    {0x12B2,0x12B5}, {0x12B8,0x12BE}, {0x12C0,0x12C0}, {0x12C2,0x12C5}, {0x12C8,0x12D6}, {0x12D8,0x1310},
+    {0x1312,0x1315}, {0x1318,0x135A}, {0x1380,0x138F}, {0x13A0,0x13F5}, {0x13F8,0x13FD}, {0x1401,0x166C},
+    {0x166F,0x167F}, {0x1681,0x169A}, {0x16A0,0x16EA}, {0x16F1,0x16F8}, {0x1700,0x1711}, {0x171F,0x1731},
+    {0x1740,0x1751}, {0x1760,0x176C}, {0x176E,0x1770}, {0x1780,0x17B3}, {0x17D7,0x17D7}, {0x17DC,0x17DC},
+    {0x1820,0x1878}, {0x1880,0x1884}, {0x1887,0x18A8}, {0x18AA,0x18AA}, {0x18B0,0x18F5}, {0x1900,0x191E},
+    {0x1950,0x196D}, {0x1970,0x1974}, {0x1980,0x19AB}, {0x19B0,0x19C9}, {0x1A00,0x1A16}, {0x1A20,0x1A54},
+    {0x1AA7,0x1AA7}, {0x1B05,0x1B33}, {0x1B45,0x1B4C}, {0x1B83,0x1BA0}, {0x1BAE,0x1BAF}, {0x1BBA,0x1BE5},
+    {0x1C00,0x1C23}, {0x1C4D,0x1C4F}, {0x1C5A,0x1C7D}, {0x1C80,0x1C8A}, {0x1C90,0x1CBA}, {0x1CBD,0x1CBF},
+    {0x1CE9,0x1CEC}, {0x1CEE,0x1CF3}, {0x1CF5,0x1CF6}, {0x1CFA,0x1CFA}, {0x1D00,0x1DBF}, {0x1E00,0x1F15},
+    {0x1F18,0x1F1D}, {0x1F20,0x1F45}, {0x1F48,0x1F4D}, {0x1F50,0x1F57}, {0x1F59,0x1F59}, {0x1F5B,0x1F5B},
+    {0x1F5D,0x1F5D}, {0x1F5F,0x1F7D}, {0x1F80,0x1FB4}, {0x1FB6,0x1FBC}, {0x1FBE,0x1FBE}, {0x1FC2,0x1FC4},
+    {0x1FC6,0x1FCC}, {0x1FD0,0x1FD3}, {0x1FD6,0x1FDB}, {0x1FE0,0x1FEC}, {0x1FF2,0x1FF4}, {0x1FF6,0x1FFC},
+    {0x2071,0x2071}, {0x207F,0x207F}, {0x2090,0x209C}, {0x2102,0x2102}, {0x2107,0x2107}, {0x210A,0x2113},
+    {0x2115,0x2115}, {0x2119,0x211D}, {0x2124,0x2124}, {0x2126,0x2126}, {0x2128,0x2128}, {0x212A,0x212D},
+    {0x212F,0x2139}, {0x213C,0x213F}, {0x2145,0x2149}, {0x214E,0x214E}, {0x2183,0x2184}, {0x2C00,0x2CE4},
+    {0x2CEB,0x2CEE}, {0x2CF2,0x2CF3}, {0x2D00,0x2D25}, {0x2D27,0x2D27}, {0x2D2D,0x2D2D}, {0x2D30,0x2D67},
+    {0x2D6F,0x2D6F}, {0x2D80,0x2D96}, {0x2DA0,0x2DA6}, {0x2DA8,0x2DAE}, {0x2DB0,0x2DB6}, {0x2DB8,0x2DBE},
+    {0x2DC0,0x2DC6}, {0x2DC8,0x2DCE}, {0x2DD0,0x2DD6}, {0x2DD8,0x2DDE}, {0x2E2F,0x2E2F}, {0x3005,0x3006},
+    {0x3031,0x3035}, {0x303B,0x303C}, {0x3041,0x3096}, {0x309D,0x309F}, {0x30A1,0x30FA}, {0x30FC,0x30FF},
+    {0x3105,0x312F}, {0x3131,0x318E}, {0x31A0,0x31BF}, {0x31F0,0x31FF}, {0x3400,0x4DBF}, {0x4E00,0xA48C},
+    {0xA4D0,0xA4FD}, {0xA500,0xA60C}, {0xA610,0xA61F}, {0xA62A,0xA62B}, {0xA640,0xA66E}, {0xA67F,0xA69D},
+    {0xA6A0,0xA6E5}, {0xA717,0xA71F}, {0xA722,0xA788}, {0xA78B,0xA7CD}, {0xA7D0,0xA7D1}, {0xA7D3,0xA7D3},
+    {0xA7D5,0xA7DC}, {0xA7F2,0xA801}, {0xA803,0xA805}, {0xA807,0xA80A}, {0xA80C,0xA822}, {0xA840,0xA873},
+    {0xA882,0xA8B3}, {0xA8F2,0xA8F7}, {0xA8FB,0xA8FB}, {0xA8FD,0xA8FE}, {0xA90A,0xA925}, {0xA930,0xA946},
+    {0xA960,0xA97C}, {0xA984,0xA9B2}, {0xA9CF,0xA9CF}, {0xA9E0,0xA9E4}, {0xA9E6,0xA9EF}, {0xA9FA,0xA9FE},
+    {0xAA00,0xAA28}, {0xAA40,0xAA42}, {0xAA44,0xAA4B}, {0xAA60,0xAA76}, {0xAA7A,0xAA7A}, {0xAA7E,0xAAAF},
+    {0xAAB1,0xAAB1}, {0xAAB5,0xAAB6}, {0xAAB9,0xAABD}, {0xAAC0,0xAAC0}, {0xAAC2,0xAAC2}, {0xAADB,0xAADD},
+    {0xAAE0,0xAAEA}, {0xAAF2,0xAAF4}, {0xAB01,0xAB06}, {0xAB09,0xAB0E}, {0xAB11,0xAB16}, {0xAB20,0xAB26},
+    {0xAB28,0xAB2E}, {0xAB30,0xAB5A}, {0xAB5C,0xAB69}, {0xAB70,0xABE2}, {0xAC00,0xD7A3}, {0xD7B0,0xD7C6},
+    {0xD7CB,0xD7FB}, {0xF900,0xFA6D}, {0xFA70,0xFAD9}, {0xFB00,0xFB06}, {0xFB13,0xFB17}, {0xFB1D,0xFB1D},
+    {0xFB1F,0xFB28}, {0xFB2A,0xFB36}, {0xFB38,0xFB3C}, {0xFB3E,0xFB3E}, {0xFB40,0xFB41}, {0xFB43,0xFB44},
+    {0xFB46,0xFBB1}, {0xFBD3,0xFD3D}, {0xFD50,0xFD8F}, {0xFD92,0xFDC7}, {0xFDF0,0xFDFB}, {0xFE70,0xFE74},
+    {0xFE76,0xFEFC}, {0xFF21,0xFF3A}, {0xFF41,0xFF5A}, {0xFF66,0xFFBE}, {0xFFC2,0xFFC7}, {0xFFCA,0xFFCF},
+    {0xFFD2,0xFFD7}, {0xFFDA,0xFFDC}, {0x10000,0x1000B}, {0x1000D,0x10026}, {0x10028,0x1003A},
+    {0x1003C,0x1003D}, {0x1003F,0x1004D}, {0x10050,0x1005D}, {0x10080,0x100FA}, {0x10280,0x1029C},
+    {0x102A0,0x102D0}, {0x10300,0x1031F}, {0x1032D,0x10340}, {0x10342,0x10349}, {0x10350,0x10375},
+    {0x10380,0x1039D}, {0x103A0,0x103C3}, {0x103C8,0x103CF}, {0x10400,0x1049D}, {0x104B0,0x104D3},
+    {0x104D8,0x104FB}, {0x10500,0x10527}, {0x10530,0x10563}, {0x10570,0x1057A}, {0x1057C,0x1058A},
+    {0x1058C,0x10592}, {0x10594,0x10595}, {0x10597,0x105A1}, {0x105A3,0x105B1}, {0x105B3,0x105B9},
+    {0x105BB,0x105BC}, {0x105C0,0x105F3}, {0x10600,0x10736}, {0x10740,0x10755}, {0x10760,0x10767},
+    {0x10780,0x10785}, {0x10787,0x107B0}, {0x107B2,0x107BA}, {0x10800,0x10805}, {0x10808,0x10808},
+    {0x1080A,0x10835}, {0x10837,0x10838}, {0x1083C,0x1083C}, {0x1083F,0x10855}, {0x10860,0x10876},
+    {0x10880,0x1089E}, {0x108E0,0x108F2}, {0x108F4,0x108F5}, {0x10900,0x10915}, {0x10920,0x10939},
+    {0x10980,0x109B7}, {0x109BE,0x109BF}, {0x10A00,0x10A00}, {0x10A10,0x10A13}, {0x10A15,0x10A17},
+    {0x10A19,0x10A35}, {0x10A60,0x10A7C}, {0x10A80,0x10A9C}, {0x10AC0,0x10AC7}, {0x10AC9,0x10AE4},
+    {0x10B00,0x10B35}, {0x10B40,0x10B55}, {0x10B60,0x10B72}, {0x10B80,0x10B91}, {0x10C00,0x10C48},
+    {0x10C80,0x10CB2}, {0x10CC0,0x10CF2}, {0x10D00,0x10D23}, {0x10D4A,0x10D65}, {0x10D6F,0x10D85},
+    {0x10E80,0x10EA9}, {0x10EB0,0x10EB1}, {0x10EC2,0x10EC4}, {0x10F00,0x10F1C}, {0x10F27,0x10F27},
+    {0x10F30,0x10F45}, {0x10F70,0x10F81}, {0x10FB0,0x10FC4}, {0x10FE0,0x10FF6}, {0x11003,0x11037},
+    {0x11071,0x11072}, {0x11075,0x11075}, {0x11083,0x110AF}, {0x110D0,0x110E8}, {0x11103,0x11126},
+    {0x11144,0x11144}, {0x11147,0x11147}, {0x11150,0x11172}, {0x11176,0x11176}, {0x11183,0x111B2},
+    {0x111C1,0x111C4}, {0x111DA,0x111DA}, {0x111DC,0x111DC}, {0x11200,0x11211}, {0x11213,0x1122B},
+    {0x1123F,0x11240}, {0x11280,0x11286}, {0x11288,0x11288}, {0x1128A,0x1128D}, {0x1128F,0x1129D},
+    {0x1129F,0x112A8}, {0x112B0,0x112DE}, {0x11305,0x1130C}, {0x1130F,0x11310}, {0x11313,0x11328},
+    {0x1132A,0x11330}, {0x11332,0x11333}, {0x11335,0x11339}, {0x1133D,0x1133D}, {0x11350,0x11350},
+    {0x1135D,0x11361}, {0x11380,0x11389}, {0x1138B,0x1138B}, {0x1138E,0x1138E}, {0x11390,0x113B5},
+    {0x113B7,0x113B7}, {0x113D1,0x113D1}, {0x113D3,0x113D3}, {0x11400,0x11434}, {0x11447,0x1144A},
+    {0x1145F,0x11461}, {0x11480,0x114AF}, {0x114C4,0x114C5}, {0x114C7,0x114C7}, {0x11580,0x115AE},
+    {0x115D8,0x115DB}, {0x11600,0x1162F}, {0x11644,0x11644}, {0x11680,0x116AA}, {0x116B8,0x116B8},
+    {0x11700,0x1171A}, {0x11740,0x11746}, {0x11800,0x1182B}, {0x118A0,0x118DF}, {0x118FF,0x11906},
+    {0x11909,0x11909}, {0x1190C,0x11913}, {0x11915,0x11916}, {0x11918,0x1192F}, {0x1193F,0x1193F},
+    {0x11941,0x11941}, {0x119A0,0x119A7}, {0x119AA,0x119D0}, {0x119E1,0x119E1}, {0x119E3,0x119E3},
+    {0x11A00,0x11A00}, {0x11A0B,0x11A32}, {0x11A3A,0x11A3A}, {0x11A50,0x11A50}, {0x11A5C,0x11A89},
+    {0x11A9D,0x11A9D}, {0x11AB0,0x11AF8}, {0x11BC0,0x11BE0}, {0x11C00,0x11C08}, {0x11C0A,0x11C2E},
+    {0x11C40,0x11C40}, {0x11C72,0x11C8F}, {0x11D00,0x11D06}, {0x11D08,0x11D09}, {0x11D0B,0x11D30},
+    {0x11D46,0x11D46}, {0x11D60,0x11D65}, {0x11D67,0x11D68}, {0x11D6A,0x11D89}, {0x11D98,0x11D98},
+    {0x11EE0,0x11EF2}, {0x11F02,0x11F02}, {0x11F04,0x11F10}, {0x11F12,0x11F33}, {0x11FB0,0x11FB0},
+    {0x12000,0x12399}, {0x12480,0x12543}, {0x12F90,0x12FF0}, {0x13000,0x1342F}, {0x13441,0x13446},
+    {0x13460,0x143FA}, {0x14400,0x14646}, {0x16100,0x1611D}, {0x16800,0x16A38}, {0x16A40,0x16A5E},
+    {0x16A70,0x16ABE}, {0x16AD0,0x16AED}, {0x16B00,0x16B2F}, {0x16B40,0x16B43}, {0x16B63,0x16B77},
+    {0x16B7D,0x16B8F}, {0x16D40,0x16D6C}, {0x16E40,0x16E7F}, {0x16F00,0x16F4A}, {0x16F50,0x16F50},
+    {0x16F93,0x16F9F}, {0x16FE0,0x16FE1}, {0x16FE3,0x16FE3}, {0x17000,0x187F7}, {0x18800,0x18CD5},
+    {0x18CFF,0x18D08}, {0x1AFF0,0x1AFF3}, {0x1AFF5,0x1AFFB}, {0x1AFFD,0x1AFFE}, {0x1B000,0x1B122},
+    {0x1B132,0x1B132}, {0x1B150,0x1B152}, {0x1B155,0x1B155}, {0x1B164,0x1B167}, {0x1B170,0x1B2FB},
+    {0x1BC00,0x1BC6A}, {0x1BC70,0x1BC7C}, {0x1BC80,0x1BC88}, {0x1BC90,0x1BC99}, {0x1D400,0x1D454},
+    {0x1D456,0x1D49C}, {0x1D49E,0x1D49F}, {0x1D4A2,0x1D4A2}, {0x1D4A5,0x1D4A6}, {0x1D4A9,0x1D4AC},
+    {0x1D4AE,0x1D4B9}, {0x1D4BB,0x1D4BB}, {0x1D4BD,0x1D4C3}, {0x1D4C5,0x1D505}, {0x1D507,0x1D50A},
+    {0x1D50D,0x1D514}, {0x1D516,0x1D51C}, {0x1D51E,0x1D539}, {0x1D53B,0x1D53E}, {0x1D540,0x1D544},
+    {0x1D546,0x1D546}, {0x1D54A,0x1D550}, {0x1D552,0x1D6A5}, {0x1D6A8,0x1D6C0}, {0x1D6C2,0x1D6DA},
+    {0x1D6DC,0x1D6FA}, {0x1D6FC,0x1D714}, {0x1D716,0x1D734}, {0x1D736,0x1D74E}, {0x1D750,0x1D76E},
+    {0x1D770,0x1D788}, {0x1D78A,0x1D7A8}, {0x1D7AA,0x1D7C2}, {0x1D7C4,0x1D7CB}, {0x1DF00,0x1DF1E},
+    {0x1DF25,0x1DF2A}, {0x1E030,0x1E06D}, {0x1E100,0x1E12C}, {0x1E137,0x1E13D}, {0x1E14E,0x1E14E},
+    {0x1E290,0x1E2AD}, {0x1E2C0,0x1E2EB}, {0x1E4D0,0x1E4EB}, {0x1E5D0,0x1E5ED}, {0x1E5F0,0x1E5F0},
+    {0x1E7E0,0x1E7E6}, {0x1E7E8,0x1E7EB}, {0x1E7ED,0x1E7EE}, {0x1E7F0,0x1E7FE}, {0x1E800,0x1E8C4},
+    {0x1E900,0x1E943}, {0x1E94B,0x1E94B}, {0x1EE00,0x1EE03}, {0x1EE05,0x1EE1F}, {0x1EE21,0x1EE22},
+    {0x1EE24,0x1EE24}, {0x1EE27,0x1EE27}, {0x1EE29,0x1EE32}, {0x1EE34,0x1EE37}, {0x1EE39,0x1EE39},
+    {0x1EE3B,0x1EE3B}, {0x1EE42,0x1EE42}, {0x1EE47,0x1EE47}, {0x1EE49,0x1EE49}, {0x1EE4B,0x1EE4B},
+    {0x1EE4D,0x1EE4F}, {0x1EE51,0x1EE52}, {0x1EE54,0x1EE54}, {0x1EE57,0x1EE57}, {0x1EE59,0x1EE59},
+    {0x1EE5B,0x1EE5B}, {0x1EE5D,0x1EE5D}, {0x1EE5F,0x1EE5F}, {0x1EE61,0x1EE62}, {0x1EE64,0x1EE64},
+    {0x1EE67,0x1EE6A}, {0x1EE6C,0x1EE72}, {0x1EE74,0x1EE77}, {0x1EE79,0x1EE7C}, {0x1EE7E,0x1EE7E},
+    {0x1EE80,0x1EE89}, {0x1EE8B,0x1EE9B}, {0x1EEA1,0x1EEA3}, {0x1EEA5,0x1EEA9}, {0x1EEAB,0x1EEBB},
+    {0x20000,0x2A6DF}, {0x2A700,0x2B739}, {0x2B740,0x2B81D}, {0x2B820,0x2CEA1}, {0x2CEB0,0x2EBE0},
+    {0x2EBF0,0x2EE5D}, {0x2F800,0x2FA1D}, {0x30000,0x3134A}, {0x31350,0x323AF},
+};
+static const uint32_t uc_number[143][2] = {   // \p{N}
+    {0xB2,0xB3}, {0xB9,0xB9}, {0xBC,0xBE}, {0x660,0x669}, {0x6F0,0x6F9}, {0x7C0,0x7C9}, {0x966,0x96F},
+    {0x9E6,0x9EF}, {0x9F4,0x9F9}, {0xA66,0xA6F}, {0xAE6,0xAEF}, {0xB66,0xB6F}, {0xB72,0xB77}, {0xBE6,0xBF2},
+    {0xC66,0xC6F}, {0xC78,0xC7E}, {0xCE6,0xCEF}, {0xD58,0xD5E}, {0xD66,0xD78}, {0xDE6,0xDEF}, {0xE50,0xE59},
+    {0xED0,0xED9}, {0xF20,0xF33}, {0x1040,0x1049}, {0x1090,0x1099}, {0x1369,0x137C}, {0x16EE,0x16F0},
+    {0x17E0,0x17E9}, {0x17F0,0x17F9}, {0x1810,0x1819}, {0x1946,0x194F}, {0x19D0,0x19DA}, {0x1A80,0x1A89},
+    {0x1A90,0x1A99}, {0x1B50,0x1B59}, {0x1BB0,0x1BB9}, {0x1C40,0x1C49}, {0x1C50,0x1C59}, {0x2070,0x2070},
+    {0x2074,0x2079}, {0x2080,0x2089}, {0x2150,0x2182}, {0x2185,0x2189}, {0x2460,0x249B}, {0x24EA,0x24FF},
+    {0x2776,0x2793}, {0x2CFD,0x2CFD}, {0x3007,0x3007}, {0x3021,0x3029}, {0x3038,0x303A}, {0x3192,0x3195},
+    {0x3220,0x3229}, {0x3248,0x324F}, {0x3251,0x325F}, {0x3280,0x3289}, {0x32B1,0x32BF}, {0xA620,0xA629},
+    {0xA6E6,0xA6EF}, {0xA830,0xA835}, {0xA8D0,0xA8D9}, {0xA900,0xA909}, {0xA9D0,0xA9D9}, {0xA9F0,0xA9F9},
+    {0xAA50,0xAA59}, {0xABF0,0xABF9}, {0xFF10,0xFF19}, {0x10107,0x10133}, {0x10140,0x10178},
+    {0x1018A,0x1018B}, {0x102E1,0x102FB}, {0x10320,0x10323}, {0x10341,0x10341}, {0x1034A,0x1034A},
+    {0x103D1,0x103D5}, {0x104A0,0x104A9}, {0x10858,0x1085F}, {0x10879,0x1087F}, {0x108A7,0x108AF},
+    {0x108FB,0x108FF}, {0x10916,0x1091B}, {0x109BC,0x109BD}, {0x109C0,0x109CF}, {0x109D2,0x109FF},
+    {0x10A40,0x10A48}, {0x10A7D,0x10A7E}, {0x10A9D,0x10A9F}, {0x10AEB,0x10AEF}, {0x10B58,0x10B5F},
+    {0x10B78,0x10B7F}, {0x10BA9,0x10BAF}, {0x10CFA,0x10CFF}, {0x10D30,0x10D39}, {0x10D40,0x10D49},
+    {0x10E60,0x10E7E}, {0x10F1D,0x10F26}, {0x10F51,0x10F54}, {0x10FC5,0x10FCB}, {0x11052,0x1106F},
+    {0x110F0,0x110F9}, {0x11136,0x1113F}, {0x111D0,0x111D9}, {0x111E1,0x111F4}, {0x112F0,0x112F9},
+    {0x11450,0x11459}, {0x114D0,0x114D9}, {0x11650,0x11659}, {0x116C0,0x116C9}, {0x116D0,0x116E3},
+    {0x11730,0x1173B}, {0x118E0,0x118F2}, {0x11950,0x11959}, {0x11BF0,0x11BF9}, {0x11C50,0x11C6C},
+    {0x11D50,0x11D59}, {0x11DA0,0x11DA9}, {0x11F50,0x11F59}, {0x11FC0,0x11FD4}, {0x12400,0x1246E},
+    {0x16130,0x16139}, {0x16A60,0x16A69}, {0x16AC0,0x16AC9}, {0x16B50,0x16B59}, {0x16B5B,0x16B61},
+    {0x16D70,0x16D79}, {0x16E80,0x16E96}, {0x1CCF0,0x1CCF9}, {0x1D2C0,0x1D2D3}, {0x1D2E0,0x1D2F3},
+    {0x1D360,0x1D378}, {0x1D7CE,0x1D7FF}, {0x1E140,0x1E149}, {0x1E2F0,0x1E2F9}, {0x1E4F0,0x1E4F9},
+    {0x1E5F1,0x1E5FA}, {0x1E8C7,0x1E8CF}, {0x1E950,0x1E959}, {0x1EC71,0x1ECAB}, {0x1ECAD,0x1ECAF},
+    {0x1ECB1,0x1ECB4}, {0x1ED01,0x1ED2D}, {0x1ED2F,0x1ED3D}, {0x1F100,0x1F10C}, {0x1FBF0,0x1FBF9},
+};
+static const uint32_t uc_mark[321][2] = {   // \p{M}: combining marks, such as the Arabic vowel signs
+    {0x300,0x36F}, {0x483,0x489}, {0x591,0x5BD}, {0x5BF,0x5BF}, {0x5C1,0x5C2}, {0x5C4,0x5C5}, {0x5C7,0x5C7},
+    {0x610,0x61A}, {0x64B,0x65F}, {0x670,0x670}, {0x6D6,0x6DC}, {0x6DF,0x6E4}, {0x6E7,0x6E8}, {0x6EA,0x6ED},
+    {0x711,0x711}, {0x730,0x74A}, {0x7A6,0x7B0}, {0x7EB,0x7F3}, {0x7FD,0x7FD}, {0x816,0x819}, {0x81B,0x823},
+    {0x825,0x827}, {0x829,0x82D}, {0x859,0x85B}, {0x897,0x89F}, {0x8CA,0x8E1}, {0x8E3,0x903}, {0x93A,0x93C},
+    {0x93E,0x94F}, {0x951,0x957}, {0x962,0x963}, {0x981,0x983}, {0x9BC,0x9BC}, {0x9BE,0x9C4}, {0x9C7,0x9C8},
+    {0x9CB,0x9CD}, {0x9D7,0x9D7}, {0x9E2,0x9E3}, {0x9FE,0x9FE}, {0xA01,0xA03}, {0xA3C,0xA3C}, {0xA3E,0xA42},
+    {0xA47,0xA48}, {0xA4B,0xA4D}, {0xA51,0xA51}, {0xA70,0xA71}, {0xA75,0xA75}, {0xA81,0xA83}, {0xABC,0xABC},
+    {0xABE,0xAC5}, {0xAC7,0xAC9}, {0xACB,0xACD}, {0xAE2,0xAE3}, {0xAFA,0xAFF}, {0xB01,0xB03}, {0xB3C,0xB3C},
+    {0xB3E,0xB44}, {0xB47,0xB48}, {0xB4B,0xB4D}, {0xB55,0xB57}, {0xB62,0xB63}, {0xB82,0xB82}, {0xBBE,0xBC2},
+    {0xBC6,0xBC8}, {0xBCA,0xBCD}, {0xBD7,0xBD7}, {0xC00,0xC04}, {0xC3C,0xC3C}, {0xC3E,0xC44}, {0xC46,0xC48},
+    {0xC4A,0xC4D}, {0xC55,0xC56}, {0xC62,0xC63}, {0xC81,0xC83}, {0xCBC,0xCBC}, {0xCBE,0xCC4}, {0xCC6,0xCC8},
+    {0xCCA,0xCCD}, {0xCD5,0xCD6}, {0xCE2,0xCE3}, {0xCF3,0xCF3}, {0xD00,0xD03}, {0xD3B,0xD3C}, {0xD3E,0xD44},
+    {0xD46,0xD48}, {0xD4A,0xD4D}, {0xD57,0xD57}, {0xD62,0xD63}, {0xD81,0xD83}, {0xDCA,0xDCA}, {0xDCF,0xDD4},
+    {0xDD6,0xDD6}, {0xDD8,0xDDF}, {0xDF2,0xDF3}, {0xE31,0xE31}, {0xE34,0xE3A}, {0xE47,0xE4E}, {0xEB1,0xEB1},
+    {0xEB4,0xEBC}, {0xEC8,0xECE}, {0xF18,0xF19}, {0xF35,0xF35}, {0xF37,0xF37}, {0xF39,0xF39}, {0xF3E,0xF3F},
+    {0xF71,0xF84}, {0xF86,0xF87}, {0xF8D,0xF97}, {0xF99,0xFBC}, {0xFC6,0xFC6}, {0x102B,0x103E},
+    {0x1056,0x1059}, {0x105E,0x1060}, {0x1062,0x1064}, {0x1067,0x106D}, {0x1071,0x1074}, {0x1082,0x108D},
+    {0x108F,0x108F}, {0x109A,0x109D}, {0x135D,0x135F}, {0x1712,0x1715}, {0x1732,0x1734}, {0x1752,0x1753},
+    {0x1772,0x1773}, {0x17B4,0x17D3}, {0x17DD,0x17DD}, {0x180B,0x180D}, {0x180F,0x180F}, {0x1885,0x1886},
+    {0x18A9,0x18A9}, {0x1920,0x192B}, {0x1930,0x193B}, {0x1A17,0x1A1B}, {0x1A55,0x1A5E}, {0x1A60,0x1A7C},
+    {0x1A7F,0x1A7F}, {0x1AB0,0x1ACE}, {0x1B00,0x1B04}, {0x1B34,0x1B44}, {0x1B6B,0x1B73}, {0x1B80,0x1B82},
+    {0x1BA1,0x1BAD}, {0x1BE6,0x1BF3}, {0x1C24,0x1C37}, {0x1CD0,0x1CD2}, {0x1CD4,0x1CE8}, {0x1CED,0x1CED},
+    {0x1CF4,0x1CF4}, {0x1CF7,0x1CF9}, {0x1DC0,0x1DFF}, {0x20D0,0x20F0}, {0x2CEF,0x2CF1}, {0x2D7F,0x2D7F},
+    {0x2DE0,0x2DFF}, {0x302A,0x302F}, {0x3099,0x309A}, {0xA66F,0xA672}, {0xA674,0xA67D}, {0xA69E,0xA69F},
+    {0xA6F0,0xA6F1}, {0xA802,0xA802}, {0xA806,0xA806}, {0xA80B,0xA80B}, {0xA823,0xA827}, {0xA82C,0xA82C},
+    {0xA880,0xA881}, {0xA8B4,0xA8C5}, {0xA8E0,0xA8F1}, {0xA8FF,0xA8FF}, {0xA926,0xA92D}, {0xA947,0xA953},
+    {0xA980,0xA983}, {0xA9B3,0xA9C0}, {0xA9E5,0xA9E5}, {0xAA29,0xAA36}, {0xAA43,0xAA43}, {0xAA4C,0xAA4D},
+    {0xAA7B,0xAA7D}, {0xAAB0,0xAAB0}, {0xAAB2,0xAAB4}, {0xAAB7,0xAAB8}, {0xAABE,0xAABF}, {0xAAC1,0xAAC1},
+    {0xAAEB,0xAAEF}, {0xAAF5,0xAAF6}, {0xABE3,0xABEA}, {0xABEC,0xABED}, {0xFB1E,0xFB1E}, {0xFE00,0xFE0F},
+    {0xFE20,0xFE2F}, {0x101FD,0x101FD}, {0x102E0,0x102E0}, {0x10376,0x1037A}, {0x10A01,0x10A03},
+    {0x10A05,0x10A06}, {0x10A0C,0x10A0F}, {0x10A38,0x10A3A}, {0x10A3F,0x10A3F}, {0x10AE5,0x10AE6},
+    {0x10D24,0x10D27}, {0x10D69,0x10D6D}, {0x10EAB,0x10EAC}, {0x10EFC,0x10EFF}, {0x10F46,0x10F50},
+    {0x10F82,0x10F85}, {0x11000,0x11002}, {0x11038,0x11046}, {0x11070,0x11070}, {0x11073,0x11074},
+    {0x1107F,0x11082}, {0x110B0,0x110BA}, {0x110C2,0x110C2}, {0x11100,0x11102}, {0x11127,0x11134},
+    {0x11145,0x11146}, {0x11173,0x11173}, {0x11180,0x11182}, {0x111B3,0x111C0}, {0x111C9,0x111CC},
+    {0x111CE,0x111CF}, {0x1122C,0x11237}, {0x1123E,0x1123E}, {0x11241,0x11241}, {0x112DF,0x112EA},
+    {0x11300,0x11303}, {0x1133B,0x1133C}, {0x1133E,0x11344}, {0x11347,0x11348}, {0x1134B,0x1134D},
+    {0x11357,0x11357}, {0x11362,0x11363}, {0x11366,0x1136C}, {0x11370,0x11374}, {0x113B8,0x113C0},
+    {0x113C2,0x113C2}, {0x113C5,0x113C5}, {0x113C7,0x113CA}, {0x113CC,0x113D0}, {0x113D2,0x113D2},
+    {0x113E1,0x113E2}, {0x11435,0x11446}, {0x1145E,0x1145E}, {0x114B0,0x114C3}, {0x115AF,0x115B5},
+    {0x115B8,0x115C0}, {0x115DC,0x115DD}, {0x11630,0x11640}, {0x116AB,0x116B7}, {0x1171D,0x1172B},
+    {0x1182C,0x1183A}, {0x11930,0x11935}, {0x11937,0x11938}, {0x1193B,0x1193E}, {0x11940,0x11940},
+    {0x11942,0x11943}, {0x119D1,0x119D7}, {0x119DA,0x119E0}, {0x119E4,0x119E4}, {0x11A01,0x11A0A},
+    {0x11A33,0x11A39}, {0x11A3B,0x11A3E}, {0x11A47,0x11A47}, {0x11A51,0x11A5B}, {0x11A8A,0x11A99},
+    {0x11C2F,0x11C36}, {0x11C38,0x11C3F}, {0x11C92,0x11CA7}, {0x11CA9,0x11CB6}, {0x11D31,0x11D36},
+    {0x11D3A,0x11D3A}, {0x11D3C,0x11D3D}, {0x11D3F,0x11D45}, {0x11D47,0x11D47}, {0x11D8A,0x11D8E},
+    {0x11D90,0x11D91}, {0x11D93,0x11D97}, {0x11EF3,0x11EF6}, {0x11F00,0x11F01}, {0x11F03,0x11F03},
+    {0x11F34,0x11F3A}, {0x11F3E,0x11F42}, {0x11F5A,0x11F5A}, {0x13440,0x13440}, {0x13447,0x13455},
+    {0x1611E,0x1612F}, {0x16AF0,0x16AF4}, {0x16B30,0x16B36}, {0x16F4F,0x16F4F}, {0x16F51,0x16F87},
+    {0x16F8F,0x16F92}, {0x16FE4,0x16FE4}, {0x16FF0,0x16FF1}, {0x1BC9D,0x1BC9E}, {0x1CF00,0x1CF2D},
+    {0x1CF30,0x1CF46}, {0x1D165,0x1D169}, {0x1D16D,0x1D172}, {0x1D17B,0x1D182}, {0x1D185,0x1D18B},
+    {0x1D1AA,0x1D1AD}, {0x1D242,0x1D244}, {0x1DA00,0x1DA36}, {0x1DA3B,0x1DA6C}, {0x1DA75,0x1DA75},
+    {0x1DA84,0x1DA84}, {0x1DA9B,0x1DA9F}, {0x1DAA1,0x1DAAF}, {0x1E000,0x1E006}, {0x1E008,0x1E018},
+    {0x1E01B,0x1E021}, {0x1E023,0x1E024}, {0x1E026,0x1E02A}, {0x1E08F,0x1E08F}, {0x1E130,0x1E136},
+    {0x1E2AE,0x1E2AE}, {0x1E2EC,0x1E2EF}, {0x1E4EC,0x1E4EF}, {0x1E5EE,0x1E5EF}, {0x1E8D0,0x1E8D6},
+    {0x1E944,0x1E94A}, {0xE0100,0xE01EF},
+};
+// {first, last, step} — step 2: every other codepoint (upper and lower case often alternate)
+static const uint32_t uc_upper[166][3] = {   // \p{Lu} \p{Lt}
+    {0xC0,0xD6,1}, {0xD8,0xDE,1}, {0x100,0x136,2}, {0x139,0x147,2}, {0x14A,0x178,2}, {0x179,0x17D,2},
+    {0x181,0x182,1}, {0x184,0x186,2}, {0x187,0x189,2}, {0x18A,0x18B,1}, {0x18E,0x191,1}, {0x193,0x194,1},
+    {0x196,0x198,1}, {0x19C,0x19D,1}, {0x19F,0x1A0,1}, {0x1A2,0x1A6,2}, {0x1A7,0x1A9,2}, {0x1AC,0x1AE,2},
+    {0x1AF,0x1B1,2}, {0x1B2,0x1B3,1}, {0x1B5,0x1B7,2}, {0x1B8,0x1B8,1}, {0x1BC,0x1BC,1}, {0x1C4,0x1C5,1},
+    {0x1C7,0x1C8,1}, {0x1CA,0x1CB,1}, {0x1CD,0x1DB,2}, {0x1DE,0x1EE,2}, {0x1F1,0x1F2,1}, {0x1F4,0x1F6,2},
+    {0x1F7,0x1F8,1}, {0x1FA,0x232,2}, {0x23A,0x23B,1}, {0x23D,0x23E,1}, {0x241,0x243,2}, {0x244,0x246,1},
+    {0x248,0x24E,2}, {0x370,0x372,2}, {0x376,0x376,1}, {0x37F,0x37F,1}, {0x386,0x388,2}, {0x389,0x38A,1},
+    {0x38C,0x38E,2}, {0x38F,0x391,2}, {0x392,0x3A1,1}, {0x3A3,0x3AB,1}, {0x3CF,0x3CF,1}, {0x3D2,0x3D4,1},
+    {0x3D8,0x3EE,2}, {0x3F4,0x3F4,1}, {0x3F7,0x3F9,2}, {0x3FA,0x3FA,1}, {0x3FD,0x42F,1}, {0x460,0x480,2},
+    {0x48A,0x4C0,2}, {0x4C1,0x4CD,2}, {0x4D0,0x52E,2}, {0x531,0x556,1}, {0x10A0,0x10C5,1},
+    {0x10C7,0x10C7,1}, {0x10CD,0x10CD,1}, {0x13A0,0x13F5,1}, {0x1C89,0x1C89,1}, {0x1C90,0x1CBA,1},
+    {0x1CBD,0x1CBF,1}, {0x1E00,0x1E94,2}, {0x1E9E,0x1EFE,2}, {0x1F08,0x1F0F,1}, {0x1F18,0x1F1D,1},
+    {0x1F28,0x1F2F,1}, {0x1F38,0x1F3F,1}, {0x1F48,0x1F4D,1}, {0x1F59,0x1F5F,2}, {0x1F68,0x1F6F,1},
+    {0x1F88,0x1F8F,1}, {0x1F98,0x1F9F,1}, {0x1FA8,0x1FAF,1}, {0x1FB8,0x1FBC,1}, {0x1FC8,0x1FCC,1},
+    {0x1FD8,0x1FDB,1}, {0x1FE8,0x1FEC,1}, {0x1FF8,0x1FFC,1}, {0x2102,0x2102,1}, {0x2107,0x2107,1},
+    {0x210B,0x210D,1}, {0x2110,0x2112,1}, {0x2115,0x2115,1}, {0x2119,0x211D,1}, {0x2124,0x212A,2},
+    {0x212B,0x212D,1}, {0x2130,0x2133,1}, {0x213E,0x213F,1}, {0x2145,0x2145,1}, {0x2183,0x2183,1},
+    {0x2C00,0x2C2F,1}, {0x2C60,0x2C62,2}, {0x2C63,0x2C64,1}, {0x2C67,0x2C6D,2}, {0x2C6E,0x2C70,1},
+    {0x2C72,0x2C72,1}, {0x2C75,0x2C75,1}, {0x2C7E,0x2C80,1}, {0x2C82,0x2CE2,2}, {0x2CEB,0x2CED,2},
+    {0x2CF2,0x2CF2,1}, {0xA640,0xA66C,2}, {0xA680,0xA69A,2}, {0xA722,0xA72E,2}, {0xA732,0xA76E,2},
+    {0xA779,0xA77D,2}, {0xA77E,0xA786,2}, {0xA78B,0xA78D,2}, {0xA790,0xA792,2}, {0xA796,0xA7AA,2},
+    {0xA7AB,0xA7AE,1}, {0xA7B0,0xA7B4,1}, {0xA7B6,0xA7C4,2}, {0xA7C5,0xA7C7,1}, {0xA7C9,0xA7CB,2},
+    {0xA7CC,0xA7CC,1}, {0xA7D0,0xA7D0,1}, {0xA7D6,0xA7DC,2}, {0xA7F5,0xA7F5,1}, {0xFF21,0xFF3A,1},
+    {0x10400,0x10427,1}, {0x104B0,0x104D3,1}, {0x10570,0x1057A,1}, {0x1057C,0x1058A,1}, {0x1058C,0x10592,1},
+    {0x10594,0x10595,1}, {0x10C80,0x10CB2,1}, {0x10D50,0x10D65,1}, {0x118A0,0x118BF,1}, {0x16E40,0x16E5F,1},
+    {0x1D400,0x1D419,1}, {0x1D434,0x1D44D,1}, {0x1D468,0x1D481,1}, {0x1D49C,0x1D49E,2}, {0x1D49F,0x1D49F,1},
+    {0x1D4A2,0x1D4A2,1}, {0x1D4A5,0x1D4A6,1}, {0x1D4A9,0x1D4AC,1}, {0x1D4AE,0x1D4B5,1}, {0x1D4D0,0x1D4E9,1},
+    {0x1D504,0x1D505,1}, {0x1D507,0x1D50A,1}, {0x1D50D,0x1D514,1}, {0x1D516,0x1D51C,1}, {0x1D538,0x1D539,1},
+    {0x1D53B,0x1D53E,1}, {0x1D540,0x1D544,1}, {0x1D546,0x1D546,1}, {0x1D54A,0x1D550,1}, {0x1D56C,0x1D585,1},
+    {0x1D5A0,0x1D5B9,1}, {0x1D5D4,0x1D5ED,1}, {0x1D608,0x1D621,1}, {0x1D63C,0x1D655,1}, {0x1D670,0x1D689,1},
+    {0x1D6A8,0x1D6C0,1}, {0x1D6E2,0x1D6FA,1}, {0x1D71C,0x1D734,1}, {0x1D756,0x1D76E,1}, {0x1D790,0x1D7A8,1},
+    {0x1D7CA,0x1D7CA,1}, {0x1E900,0x1E921,1},
+};
+static const uint32_t uc_lower[177][3] = {   // \p{Ll}
+    {0xB5,0xB5,1}, {0xDF,0xF6,1}, {0xF8,0xFF,1}, {0x101,0x137,2}, {0x138,0x148,2}, {0x149,0x177,2},
+    {0x17A,0x17E,2}, {0x17F,0x180,1}, {0x183,0x185,2}, {0x188,0x188,1}, {0x18C,0x18D,1}, {0x192,0x192,1},
+    {0x195,0x195,1}, {0x199,0x19B,1}, {0x19E,0x19E,1}, {0x1A1,0x1A5,2}, {0x1A8,0x1AA,2}, {0x1AB,0x1AD,2},
+    {0x1B0,0x1B0,1}, {0x1B4,0x1B6,2}, {0x1B9,0x1BA,1}, {0x1BD,0x1BF,1}, {0x1C6,0x1C6,1}, {0x1C9,0x1C9,1},
+    {0x1CC,0x1DC,2}, {0x1DD,0x1EF,2}, {0x1F0,0x1F0,1}, {0x1F3,0x1F5,2}, {0x1F9,0x233,2}, {0x234,0x239,1},
+    {0x23C,0x23C,1}, {0x23F,0x240,1}, {0x242,0x242,1}, {0x247,0x24F,2}, {0x250,0x293,1}, {0x295,0x2AF,1},
+    {0x371,0x373,2}, {0x377,0x377,1}, {0x37B,0x37D,1}, {0x390,0x390,1}, {0x3AC,0x3CE,1}, {0x3D0,0x3D1,1},
+    {0x3D5,0x3D7,1}, {0x3D9,0x3EF,2}, {0x3F0,0x3F3,1}, {0x3F5,0x3F5,1}, {0x3F8,0x3F8,1}, {0x3FB,0x3FC,1},
+    {0x430,0x45F,1}, {0x461,0x481,2}, {0x48B,0x4BF,2}, {0x4C2,0x4CE,2}, {0x4CF,0x52F,2}, {0x560,0x588,1},
+    {0x10D0,0x10FA,1}, {0x10FD,0x10FF,1}, {0x13F8,0x13FD,1}, {0x1C80,0x1C88,1}, {0x1C8A,0x1C8A,1},
+    {0x1D00,0x1D2B,1}, {0x1D6B,0x1D77,1}, {0x1D79,0x1D9A,1}, {0x1E01,0x1E95,2}, {0x1E96,0x1E9D,1},
+    {0x1E9F,0x1EFF,2}, {0x1F00,0x1F07,1}, {0x1F10,0x1F15,1}, {0x1F20,0x1F27,1}, {0x1F30,0x1F37,1},
+    {0x1F40,0x1F45,1}, {0x1F50,0x1F57,1}, {0x1F60,0x1F67,1}, {0x1F70,0x1F7D,1}, {0x1F80,0x1F87,1},
+    {0x1F90,0x1F97,1}, {0x1FA0,0x1FA7,1}, {0x1FB0,0x1FB4,1}, {0x1FB6,0x1FB7,1}, {0x1FBE,0x1FBE,1},
+    {0x1FC2,0x1FC4,1}, {0x1FC6,0x1FC7,1}, {0x1FD0,0x1FD3,1}, {0x1FD6,0x1FD7,1}, {0x1FE0,0x1FE7,1},
+    {0x1FF2,0x1FF4,1}, {0x1FF6,0x1FF7,1}, {0x210A,0x210A,1}, {0x210E,0x210F,1}, {0x2113,0x2113,1},
+    {0x212F,0x212F,1}, {0x2134,0x2134,1}, {0x2139,0x2139,1}, {0x213C,0x213D,1}, {0x2146,0x2149,1},
+    {0x214E,0x214E,1}, {0x2184,0x2184,1}, {0x2C30,0x2C5F,1}, {0x2C61,0x2C61,1}, {0x2C65,0x2C66,1},
+    {0x2C68,0x2C6C,2}, {0x2C71,0x2C73,2}, {0x2C74,0x2C76,2}, {0x2C77,0x2C7B,1}, {0x2C81,0x2CE3,2},
+    {0x2CE4,0x2CE4,1}, {0x2CEC,0x2CEE,2}, {0x2CF3,0x2CF3,1}, {0x2D00,0x2D25,1}, {0x2D27,0x2D27,1},
+    {0x2D2D,0x2D2D,1}, {0xA641,0xA66D,2}, {0xA681,0xA69B,2}, {0xA723,0xA72F,2}, {0xA730,0xA731,1},
+    {0xA733,0xA771,2}, {0xA772,0xA778,1}, {0xA77A,0xA77C,2}, {0xA77F,0xA787,2}, {0xA78C,0xA78E,2},
+    {0xA791,0xA793,2}, {0xA794,0xA795,1}, {0xA797,0xA7A9,2}, {0xA7AF,0xA7AF,1}, {0xA7B5,0xA7C3,2},
+    {0xA7C8,0xA7CA,2}, {0xA7CD,0xA7CD,1}, {0xA7D1,0xA7DB,2}, {0xA7F6,0xA7F6,1}, {0xA7FA,0xA7FA,1},
+    {0xAB30,0xAB5A,1}, {0xAB60,0xAB68,1}, {0xAB70,0xABBF,1}, {0xFB00,0xFB06,1}, {0xFB13,0xFB17,1},
+    {0xFF41,0xFF5A,1}, {0x10428,0x1044F,1}, {0x104D8,0x104FB,1}, {0x10597,0x105A1,1}, {0x105A3,0x105B1,1},
+    {0x105B3,0x105B9,1}, {0x105BB,0x105BC,1}, {0x10CC0,0x10CF2,1}, {0x10D70,0x10D85,1}, {0x118C0,0x118DF,1},
+    {0x16E60,0x16E7F,1}, {0x1D41A,0x1D433,1}, {0x1D44E,0x1D454,1}, {0x1D456,0x1D467,1}, {0x1D482,0x1D49B,1},
+    {0x1D4B6,0x1D4B9,1}, {0x1D4BB,0x1D4BD,2}, {0x1D4BE,0x1D4C3,1}, {0x1D4C5,0x1D4CF,1}, {0x1D4EA,0x1D503,1},
+    {0x1D51E,0x1D537,1}, {0x1D552,0x1D56B,1}, {0x1D586,0x1D59F,1}, {0x1D5BA,0x1D5D3,1}, {0x1D5EE,0x1D607,1},
+    {0x1D622,0x1D63B,1}, {0x1D656,0x1D66F,1}, {0x1D68A,0x1D6A5,1}, {0x1D6C2,0x1D6DA,1}, {0x1D6DC,0x1D6E1,1},
+    {0x1D6FC,0x1D714,1}, {0x1D716,0x1D71B,1}, {0x1D736,0x1D74E,1}, {0x1D750,0x1D755,1}, {0x1D770,0x1D788,1},
+    {0x1D78A,0x1D78F,1}, {0x1D7AA,0x1D7C2,1}, {0x1D7C4,0x1D7C9,1}, {0x1D7CB,0x1D7CB,1}, {0x1DF00,0x1DF09,1},
+    {0x1DF0B,0x1DF1E,1}, {0x1DF25,0x1DF2A,1}, {0x1E922,0x1E943,1},
+};
+
+static int uc_in(const uint32_t (*r)[2], int n, unsigned cp) {
+    int lo = 0, hi = n - 1;
+    while (lo <= hi) {
+        int mid = (lo + hi) >> 1;
+        if (cp < r[mid][0]) hi = mid - 1;
+        else if (cp > r[mid][1]) lo = mid + 1;
+        else return 1;
+    }
+    return 0;
+}
+
+static int uc_in3(const uint32_t (*r)[3], int n, unsigned cp) {
+    int lo = 0, hi = n - 1;
+    while (lo <= hi) {
+        int mid = (lo + hi) >> 1;
+        if (cp < r[mid][0]) hi = mid - 1;
+        else if (cp > r[mid][1]) lo = mid + 1;
+        else return (cp - r[mid][0]) % r[mid][2] == 0;
+    }
+    return 0;
+}
+
+// class of a codepoint for the pre-tokenizer rules: \p{L}, \p{N}, \s (Unicode White_Space), or other.
+// Only some rules tell marks (\p{M}) and the letter cases apart; for the rest marks are "other"
+enum { UC_NONE, UC_LETTER, UC_UPPER, UC_LOWER, UC_MARK, UC_NUMBER, UC_SPACE, UC_OTHER };
+#define UC_IN(tab, cp) uc_in(tab, (int)(sizeof(tab) / sizeof(tab[0])), cp)
+#define UC_IN3(tab, cp) uc_in3(tab, (int)(sizeof(tab) / sizeof(tab[0])), cp)
+static int uc_class(int pre, unsigned cp) {
+    int cased = pre == PRE_GPT4O, marks = cased || pre == PRE_QWEN35;
+    if (cp < 0x80) {
+        if (cp >= 'a' && cp <= 'z') return cased ? UC_LOWER : UC_LETTER;
+        if (cp >= 'A' && cp <= 'Z') return cased ? UC_UPPER : UC_LETTER;
+        if (cp >= '0' && cp <= '9') return UC_NUMBER;
+        if (cp == ' ' || (cp >= 0x09 && cp <= 0x0D)) return UC_SPACE;
+        return UC_OTHER;
+    }
+    if (cp == 0x85 || cp == 0xA0 || cp == 0x1680 || (cp >= 0x2000 && cp <= 0x200A) || cp == 0x2028 ||
+        cp == 0x2029 || cp == 0x202F || cp == 0x205F || cp == 0x3000) return UC_SPACE;
+    if (UC_IN(uc_letter, cp))
+        return !cased ? UC_LETTER : UC_IN3(uc_upper, cp) ? UC_UPPER : UC_IN3(uc_lower, cp) ? UC_LOWER : UC_LETTER;
+    if (UC_IN(uc_number, cp)) return UC_NUMBER;
+    if (marks && UC_IN(uc_mark, cp)) return UC_MARK;
+    return UC_OTHER;
+}
+
+static int uc_is_word(int c) { return c >= UC_LETTER && c <= UC_MARK; }   // [\p{L}\p{M}] where marks are told apart
+
+// length of the contraction at cp[pos] ('s 't 'm 'd 're 've 'll), 0 if there is none
+static int pt_contraction(const unsigned *cp, int n, int pos, int any_case) {
+    if (pos + 1 >= n || cp[pos] != '\'') return 0;
+    unsigned a = cp[pos + 1], b = pos + 2 < n ? cp[pos + 2] : 0;
+    if (any_case) {
+        if (a >= 'A' && a <= 'Z') a += 32;
+        if (b >= 'A' && b <= 'Z') b += 32;
+    }
+    if (a == 's' || a == 't' || a == 'm' || a == 'd') return 2;
+    return (a == 'r' && b == 'e') || (a == 'v' && b == 'e') || (a == 'l' && b == 'l') ? 3 : 0;
+}
+
+// GPT-4o words from p: "up" = letters that are not lower case + marks, "low" = not upper case + marks.
+// up*low+ (lead = 0) or up+low* (lead = 1), as a regex engine with backtracking matches them.
+// Returns the end, or -1
+static int pt_gpt4o_word(const uint8_t *cl, int n, int p, int lead) {
+#define PT_UP(c)  ((c) == UC_UPPER || (c) == UC_LETTER || (c) == UC_MARK)
+#define PT_LOW(c) ((c) == UC_LOWER || (c) == UC_LETTER || (c) == UC_MARK)
+    int a = p;
+    while (a < n && PT_UP(cl[a])) a++;
+    if (lead && a == p) return -1;
+    if (!lead && !(a < n && cl[a] == UC_LOWER)) {
+        // up* took everything: it gives characters back until low+ finds one it accepts
+        int q = a - 1;
+        while (q >= p && !PT_LOW(cl[q])) q--;
+        return q < p ? -1 : q + 1;
+    }
+    while (a < n && PT_LOW(cl[a])) a++;
+    return a;
+#undef PT_UP
+#undef PT_LOW
+}
+
+// The BPE pre-tokenizer: splits the codepoints cp[0..n) (classes cl) the way the model's regex does,
+// written out by hand like llama.cpp's unicode.cpp:
+//   GPT-2:    's|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+
+//   Llama 3:  (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
+//   Qwen2:    the same as Llama 3 with \p{N} (one digit per piece)
+//   Qwen 3.5: the same as Qwen2 with [\p{L}\p{M}] for \p{L}, so that marks stay inside words
+//   GPT-4o:   words are split where the case changes and keep their contraction:
+//             [^\r\n\p{L}\p{N}]?up*low+(?i:'s|...)?|[^\r\n\p{L}\p{N}]?up+low*(?i:'s|...)?  (see pt_gpt4o_word),
+//             then \p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*| and the same spaces as Llama 3
+// ends[k] = where piece k ends (exclusive); returns the number of pieces
+static int pretok_split(int kind, const unsigned *cp, const uint8_t *cl, int n, int *ends) {
+    int ne = 0, pos = 0, maxd = kind == PRE_QWEN2 || kind == PRE_QWEN35 ? 1 : 3;
+#define PT_CP(i) ((i) < n ? cp[i] : 0xFFFFFFFFu)
+#define PT_CL(i) ((i) < n ? cl[i] : UC_NONE)
+#define PT_END(e) do { int e_ = (e); if (e_ > (ne ? ends[ne - 1] : 0)) ends[ne++] = e_; } while (0)
+    while (pos < n) {
+        unsigned c = cp[pos];
+        int f = cl[pos];
+        if (kind != PRE_GPT4O) {
+            int k = pt_contraction(cp, n, pos, kind != PRE_GPT2);
+            if (k) { pos += k; PT_END(pos); continue; }
+        }
+        if (kind == PRE_GPT2) {
+            int f2 = c == ' ' ? PT_CL(pos + 1) : f;
+            if (f2 == UC_LETTER || f2 == UC_NUMBER || f2 == UC_OTHER) {   // ' ?\p{L}+' ' ?\p{N}+' ' ?[^\s\p{L}\p{N}]+'
+                pos += c == ' ';
+                while (PT_CL(pos) == f2) pos++;
+                PT_END(pos); continue;
+            }
+        } else {
+            // may this character be the [^\r\n\p{L}\p{N}]? in front of a word?
+            int lead = c != '\r' && c != '\n' && f != UC_NUMBER && (f == UC_MARK || !uc_is_word(f));
+            if (kind == PRE_GPT4O) {
+                int e = -1;
+                for (int alt = 0; alt < 2 && e < 0; alt++) {
+                    if (lead) e = pt_gpt4o_word(cl, n, pos + 1, alt);
+                    if (e < 0) e = pt_gpt4o_word(cl, n, pos, alt);
+                }
+                if (e >= 0) { pos = e + pt_contraction(cp, n, e, 1); PT_END(pos); continue; }
+            } else if (uc_is_word(f) || (lead && uc_is_word(PT_CL(pos + 1)))) {
+                pos++;                                              // '[^\r\n\p{L}\p{N}]?\p{L}+'
+                while (uc_is_word(PT_CL(pos))) pos++;
+                PT_END(pos); continue;
+            }
+            if (f == UC_NUMBER) {                                   // '\p{N}{1,3}' (Qwen2: '\p{N}')
+                int ini = pos;
+                while (PT_CL(pos) == UC_NUMBER)
+                    if (++pos - ini >= maxd) { PT_END(pos); ini = pos; }
+                PT_END(pos); continue;
+            }
+            int f2 = c == ' ' ? PT_CL(pos + 1) : f;
+            if (f2 == UC_OTHER) {                                   // ' ?[^\s\p{L}\p{N}]+[\r\n]*'
+                pos += c == ' ';
+                while (PT_CL(pos) == UC_OTHER || (kind == PRE_GPT4O && PT_CL(pos) == UC_MARK)) pos++;
+                while (PT_CP(pos) == '\r' || PT_CP(pos) == '\n' || (kind == PRE_GPT4O && PT_CP(pos) == '/')) pos++;
+                PT_END(pos); continue;
+            }
+        }
+        int nws = 0, last_rn = 0;
+        while (PT_CL(pos + nws) == UC_SPACE) {
+            unsigned w = cp[pos + nws];
+            if (kind != PRE_GPT2 && (w == '\r' || w == '\n')) last_rn = pos + nws + 1;
+            nws++;
+        }
+        if (last_rn > 0) { pos = last_rn; PT_END(pos); continue; }                // '\s*[\r\n]+'
+        if (nws > 1 && pos + nws < n) { pos += nws - 1; PT_END(pos); continue; }  // '\s+(?!\S)'
+        if (nws > 0) { pos += nws; PT_END(pos); continue; }                       // '\s+'
+        pos++; PT_END(pos);                                                       // anything else, alone
+    }
+#undef PT_CP
+#undef PT_CL
+#undef PT_END
+    return ne;
+}
+
+// the UTF-8 character at s (at most n bytes): its codepoint and length; a broken sequence is one byte
+static int utf8_next(const char *s, int n, unsigned *cp) {
+    uint8_t c = (uint8_t)s[0];
+    int l = c < 0x80 ? 1 : (c >> 5) == 6 ? 2 : (c >> 4) == 14 ? 3 : (c >> 3) == 30 ? 4 : 1;
+    if (l > n) l = 1;
+    for (int i = 1; i < l; i++)
+        if (((uint8_t)s[i] & 0xC0) != 0x80) { l = 1; break; }
+    if (l == 1) { *cp = c; return 1; }
+    unsigned v = l == 2 ? (c & 0x1Fu) : l == 3 ? (c & 0x0Fu) : (c & 0x07u);
+    for (int i = 1; i < l; i++) v = (v << 6) | ((uint8_t)s[i] & 0x3Fu);
+    *cp = v;
+    return l;
+}
 
 typedef struct { int *ids; int n, cap; } idbuf_t;
 
@@ -4539,25 +5182,335 @@ static void ids_push(idbuf_t *b, int id) {
     b->ids[b->n++] = id;
 }
 
-// plain text = a then b (b may be NULL)
-static void ids_push_text(tok_t *t, idbuf_t *b, const char *a, const char *c) {
-    size_t na = strlen(a), nc = c ? strlen(c) : 0;
-    if (na + nc == 0) return;
-    char *s = (char *)malloc(na + nc + 1);
-    memcpy(s, a, na);
-    if (nc) memcpy(s + na, c, nc);
-    s[na + nc] = 0;
+// a pair of neighbouring symbols that could merge: key orders the queue (BPE: the merge rank,
+// SentencePiece: minus the piece score), then the leftmost pair first — as llama.cpp and HF do
+typedef struct { double key; int left, right, size, id, lid, rid; } tok_cand_t;
+
+// working memory of one tok_encode call: the symbols (a linked list over the text) and the queue
+typedef struct {
+    int *id, *prv, *nxt, *off, *len;   // per symbol: token (-1: none), neighbours, byte span
+    int cap;
+    tok_cand_t *h;                      // binary heap
+    int hn, hcap;
+} tok_work_t;
+
+static int tok_work_reserve(tok_work_t *w, int n) {
+    if (n <= w->cap) return 0;
+    int c = n + 64;
+    int **arr[5] = { &w->id, &w->prv, &w->nxt, &w->off, &w->len };
+    for (int i = 0; i < 5; i++) {
+        int *p = (int *)realloc(*arr[i], (size_t)c * sizeof(int));
+        if (!p) return -1;
+        *arr[i] = p;
+    }
+    w->cap = c;
+    return 0;
+}
+
+static void tok_work_free(tok_work_t *w) {
+    free(w->id); free(w->prv); free(w->nxt); free(w->off); free(w->len); free(w->h);
+}
+
+static int cand_before(const tok_cand_t *a, const tok_cand_t *b) {
+    return a->key < b->key || (a->key == b->key && a->left < b->left);
+}
+
+static void cand_push(tok_work_t *w, tok_cand_t c) {
+    if (w->hn == w->hcap) {
+        int nc = w->hcap ? w->hcap * 2 : 256;
+        tok_cand_t *p = (tok_cand_t *)realloc(w->h, (size_t)nc * sizeof(tok_cand_t));
+        if (!p) return;   // out of memory: this pair simply does not merge
+        w->h = p;
+        w->hcap = nc;
+    }
+    int i = w->hn++;
+    while (i > 0) {
+        int up = (i - 1) / 2;
+        if (!cand_before(&c, &w->h[up])) break;
+        w->h[i] = w->h[up];
+        i = up;
+    }
+    w->h[i] = c;
+}
+
+static tok_cand_t cand_pop(tok_work_t *w) {
+    tok_cand_t top = w->h[0], last = w->h[--w->hn];
+    int i = 0;
+    for (;;) {
+        int c = 2 * i + 1;
+        if (c >= w->hn) break;
+        if (c + 1 < w->hn && cand_before(&w->h[c + 1], &w->h[c])) c++;
+        if (!cand_before(&w->h[c], &last)) break;
+        w->h[i] = w->h[c];
+        i = c;
+    }
+    if (w->hn > 0) w->h[i] = last;
+    return top;
+}
+
+static void bpe_pair(const tok_t *t, tok_work_t *w, int a, int b) {
+    if (a < 0 || b < 0) return;
+    const tok_merge_t *m = tok_merge_find(t, w->id[a], w->id[b]);
+    if (!m) return;
+    tok_cand_t c = { (double)m->rank, a, b, 0, m->id, w->id[a], w->id[b] };
+    cand_push(w, c);
+}
+
+// the merges on the symbols 0..k-1 of w (ids set; -1 = no token, never merges)
+static void bpe_merge(const tok_t *t, tok_work_t *w, int k) {
+    for (int i = 0; i < k; i++) { w->prv[i] = i - 1; w->nxt[i] = i + 1 < k ? i + 1 : -1; }
+    w->hn = 0;
+    for (int i = 0; i + 1 < k; i++) bpe_pair(t, w, i, i + 1);
+    while (w->hn > 0) {
+        tok_cand_t c = cand_pop(w);
+        // stale: one of the two has merged with another neighbour since this pair was queued
+        if (w->id[c.left] != c.lid || w->id[c.right] != c.rid || w->nxt[c.left] != c.right) continue;
+        w->id[c.left] = c.id;
+        w->id[c.right] = -1;
+        int nx = w->nxt[c.right];
+        w->nxt[c.left] = nx;
+        if (nx >= 0) w->prv[nx] = c.left;
+        bpe_pair(t, w, w->prv[c.left], c.left);
+        bpe_pair(t, w, c.left, nx);
+    }
+}
+
+// one pre-token (bytes s[0..n)) through the merges; map: room for 2n bytes
+static void bpe_word(tok_t *t, tok_work_t *w, const uint8_t *s, int n, char *map, idbuf_t *out) {
+    if (t->ignore_merges) {   // Llama 3: a pre-token that is one token as a whole is taken directly
+        int mn = 0;
+        for (int i = 0; i < n; i++) {
+            unsigned cp = t->byte_cp[s[i]];
+            if (cp < 0x80) map[mn++] = (char)cp;
+            else { map[mn++] = (char)(0xC0 | (cp >> 6)); map[mn++] = (char)(0x80 | (cp & 0x3F)); }
+        }
+        int id = tok_lookup(t, map, (size_t)mn);
+        if (id >= 0 && tok_normal(t, id)) { ids_push(out, id); return; }
+    }
+    if (tok_work_reserve(w, n) != 0) return;
+    int k = 0;
+    for (int i = 0; i < n; i++) {
+        int id = t->byte_id[s[i]];
+        if (id < 0) continue;   // no token for this byte (not a byte-level vocab): dropped, as before
+        w->id[k++] = id;
+    }
+    if (k == 0) return;
+    bpe_merge(t, w, k);
+    for (int i = 0; i >= 0; i = w->nxt[i]) ids_push(out, w->id[i]);
+}
+
+static void bpe_segment(tok_t *t, tok_work_t *w, const char *s, int n, idbuf_t *out) {
+    unsigned *cp = (unsigned *)malloc((size_t)n * sizeof(unsigned));
+    uint8_t *cl = (uint8_t *)malloc((size_t)n);
+    int *off = (int *)malloc(((size_t)n + 1) * sizeof(int));
+    int *ends = (int *)malloc((size_t)n * sizeof(int));
+    char *map = (char *)malloc((size_t)n * 2 + 1);
+    if (cp && cl && off && ends && map) {
+        int nc = 0;
+        for (int i = 0; i < n; ) {
+            unsigned c;
+            int l = utf8_next(s + i, n - i, &c);
+            cp[nc] = c; cl[nc] = (uint8_t)uc_class(t->pre, c); off[nc] = i; nc++;
+            i += l;
+        }
+        off[nc] = n;
+        int ne = pretok_split(t->pre, cp, cl, nc, ends);
+        for (int k = 0, st = 0; k < ne; st = ends[k++])
+            bpe_word(t, w, (const uint8_t *)s + off[st], off[ends[k]] - off[st], map, out);
+    }
+    free(cp); free(cl); free(off); free(ends); free(map);
+}
+
+// s with every space written as U+2581 (newly allocated, *en bytes), or NULL
+static char *spaces_to_2581(const char *s, int n, int *en) {
+    int spaces = 0, k = 0;
+    for (int i = 0; i < n; i++) spaces += s[i] == ' ';
+    char *e = (char *)malloc((size_t)n + 2 * (size_t)spaces + 1);
+    if (!e) return NULL;
+    for (int i = 0; i < n; i++) {
+        if (s[i] == ' ') { e[k++] = (char)0xE2; e[k++] = (char)0x96; e[k++] = (char)0x81; }
+        else e[k++] = s[i];
+    }
+    *en = k;
+    return e;
+}
+
+// Gemma 4: runs of newlines and the text between them, each merged from its UTF-8 characters
+static void chars_segment(tok_t *t, tok_work_t *w, const char *s, int n, idbuf_t *out) {
+    int en = 0;
+    char *e = spaces_to_2581(s, n, &en);
+    if (!e) return;
+    for (int st = 0, nd; st < en; st = nd) {
+        int nl = e[st] == '\n';
+        for (nd = st; nd < en && (e[nd] == '\n') == nl; ) nd++;
+        if (nl) {   // a run of newlines that is one token is taken directly
+            int id = tok_lookup(t, e + st, (size_t)(nd - st));
+            if (id >= 0 && !tok_is_control(t, id)) { ids_push(out, id); continue; }
+        }
+        if (tok_work_reserve(w, nd - st) != 0) break;
+        int k = 0;
+        for (int i = st; i < nd; k++) {
+            unsigned c;
+            int l = utf8_next(e + i, nd - i, &c);
+            w->off[k] = i; w->len[k] = l;
+            w->id[k] = tok_lookup(t, e + i, (size_t)l);
+            if (w->id[k] >= 0 && !tok_normal(t, w->id[k])) w->id[k] = -1;
+            i += l;
+        }
+        bpe_merge(t, w, k);
+        for (int i = 0; i >= 0; i = w->nxt[i]) {
+            if (w->id[i] >= 0) { ids_push(out, w->id[i]); continue; }
+            for (int j = 0; j < w->len[i]; j++) {   // a character without a token: its bytes
+                int b = t->byte_tok[(uint8_t)e[w->off[i] + j]];
+                if (b >= 0) ids_push(out, b);
+            }
+        }
+    }
+    free(e);
+}
+
+static void spm_pair(tok_t *t, tok_work_t *w, const char *s, int a, int b) {
+    if (a < 0 || b < 0) return;
+    int size = w->len[a] + w->len[b];
+    int id = tok_lookup(t, s + w->off[a], (size_t)size);
+    if (id < 0 || !tok_normal(t, id)) return;
+    tok_cand_t c = { -(double)t->scores[id], a, b, size, id, 0, 0 };
+    cand_push(w, c);
+}
+
+static void spm_segment(tok_t *t, tok_work_t *w, const char *s, int n, idbuf_t *out) {
+    int en = 0;
+    char *e = spaces_to_2581(s, n, &en);
+    if (!e) return;
+    if (tok_work_reserve(w, en) != 0) { free(e); return; }
+    int k = 0;
+    for (int i = 0; i < en; ) {   // one symbol per UTF-8 character
+        unsigned c;
+        int l = utf8_next(e + i, en - i, &c);
+        w->off[k] = i; w->len[k] = l; w->prv[k] = k - 1; w->nxt[k] = k + 1; k++;
+        i += l;
+    }
+    if (k == 0) { free(e); return; }
+    w->nxt[k - 1] = -1;
+    w->hn = 0;
+    for (int i = 0; i + 1 < k; i++) spm_pair(t, w, e, i, i + 1);
+    while (w->hn > 0) {
+        tok_cand_t c = cand_pop(w);
+        if (!w->len[c.left] || !w->len[c.right] || w->len[c.left] + w->len[c.right] != c.size ||
+            w->nxt[c.left] != c.right) continue;   // stale
+        w->len[c.left] = c.size;
+        w->len[c.right] = 0;
+        int nx = w->nxt[c.right];
+        w->nxt[c.left] = nx;
+        if (nx >= 0) w->prv[nx] = c.left;
+        spm_pair(t, w, e, w->prv[c.left], c.left);
+        spm_pair(t, w, e, c.left, nx);
+    }
+    for (int i = 0; i >= 0; i = w->nxt[i]) {
+        int id = tok_lookup(t, e + w->off[i], (size_t)w->len[i]);
+        if (id >= 0 && tok_normal(t, id)) { ids_push(out, id); continue; }
+        for (int j = 0; j < w->len[i]; j++) {   // not a piece: its bytes
+            int b = t->byte_tok[(uint8_t)e[w->off[i] + j]];
+            if (b >= 0) ids_push(out, b);
+        }
+    }
+    free(e);
+}
+
+// the longest user-defined token at s (n bytes left), or -1
+static int tok_match_ud(const tok_t *t, const char *s, size_t n, size_t *len) {
+    if (!t->ud) return -1;
+    int c = (uint8_t)s[0];
+    for (int j = t->ud_first[c]; j < t->ud_first[c + 1]; j++) {
+        const char *u = t->tokens[t->ud[j]];
+        size_t l = strlen(u);
+        if (l <= n && memcmp(u, s, l) == 0) { *len = l; return t->ud[j]; }
+    }
+    return -1;
+}
+
+static void tok_encode_segment(tok_t *t, tok_work_t *w, const char *s, int n, idbuf_t *out) {
+    if (t->mode == TOK_BPE) bpe_segment(t, w, s, n, out);
+    else if (t->mode == TOK_BPE_CHARS) chars_segment(t, w, s, n, out);
+    else spm_segment(t, w, s, n, out);
+}
+
+// text → token ids (newly allocated, *out_n of them; NULL when there are none)
+static int *tok_encode(tok_t *t, const char *text, int add_bos, int *out_n) {
+    if (t->mode == TOK_GREEDY) return tok_encode_greedy(t, text, add_bos, out_n);
+    idbuf_t b = { NULL, 0, 0 };
+    if (add_bos && t->bos_id >= 0) ids_push(&b, t->bos_id);
+    tok_work_t w;
+    memset(&w, 0, sizeof(w));
+    size_t n = strlen(text), seg = 0, i = 0;
+    while (i < n) {
+        size_t ul = 0;
+        int ud = tok_match_ud(t, text + i, n - i, &ul);
+        if (ud < 0) { i++; continue; }
+        if (i > seg) tok_encode_segment(t, &w, text + seg, (int)(i - seg), &b);
+        ids_push(&b, ud);
+        i += ul;
+        seg = i;
+    }
+    if (n > seg) tok_encode_segment(t, &w, text + seg, (int)(n - seg), &b);
+    tok_work_free(&w);
+    *out_n = b.n;
+    return b.ids;
+}
+
+// --- building the chat sequence: role tokens are added by id, not as text ---
+// encoding "<end_of_turn>" as text fails after punctuation because longest-match grabs ".<" as an
+// ordinary token, so the model never sees the end of turn; control tokens are excluded from text matching (tok_encode)
+
+// The text between two special tokens is collected and tokenized in one piece: cutting it ("[INST]", " ",
+// message) would keep the merges from working across the cuts
+typedef struct { idbuf_t out; char *txt; size_t n, cap; } chatbuf_t;
+
+static void chat_flush(tok_t *t, chatbuf_t *b) {
+    if (b->n == 0) return;
+    char *s = b->txt;
+    s[b->n] = 0;
+    b->n = 0;
+    if (t->space_prefix && t->tmpl != TMPL_GEMMA) {
+        // SentencePiece vocabs start the text after a special token with a space (one byte is kept free for it)
+        if (t->tmpl == TMPL_PHI3)   // Phi-3's special tokens also swallow the whitespace that follows them
+            while (*s == ' ' || (*s >= '\t' && *s <= '\r')) s++;
+        if (!*s) return;
+        if (*s != ' ') {
+            if (s == b->txt) memmove(s + 1, s, strlen(s) + 1);
+            else s--;
+            *s = ' ';
+        }
+    }
     int k = 0;
     int *v = tok_encode(t, s, 0, &k);
-    for (int i = 0; i < k; i++) ids_push(b, v[i]);
+    for (int i = 0; i < k; i++) ids_push(&b->out, v[i]);
     free(v);
-    free(s);
+}
+
+// plain text = a then c (c may be NULL)
+static void ids_push_text(tok_t *t, chatbuf_t *b, const char *a, const char *c) {
+    for (int part = 0; part < 2; part++) {
+        const char *s = part ? c : a;
+        size_t l = s ? strlen(s) : 0;
+        if (l == 0) continue;
+        if (b->n + l + 2 > b->cap) {
+            size_t nc = (b->n + l) * 2 + 64;
+            char *p = (char *)realloc(b->txt, nc);
+            if (!p) return;
+            b->txt = p;
+            b->cap = nc;
+        }
+        memcpy(b->txt + b->n, s, l);
+        b->n += l;
+    }
+    if (t->mode == TOK_GREEDY) chat_flush(t, b);   // as it always was
 }
 
 // special token by name — by id if present in the vocab, otherwise as text (old vocabs without it)
-static void ids_push_special(tok_t *t, idbuf_t *b, const char *name) {
+static void ids_push_special(tok_t *t, chatbuf_t *b, const char *name) {
     int id = tok_lookup(t, name, strlen(name));
-    if (id >= 0) ids_push(b, id);
+    if (id >= 0) { chat_flush(t, b); ids_push(&b->out, id); }
     else ids_push_text(t, b, name, NULL);
 }
 
@@ -4565,8 +5518,8 @@ static void ids_push_special(tok_t *t, idbuf_t *b, const char *name) {
 // close_prev: closes the model's previous reply first (console mode: everything before is in the cache,
 // and the stop token that ended the reply was never passed through forward)
 static int *encode_chat(tok_t *t, msg_t *msgs, int n_msgs, int add_bos, int close_prev, int *out_n) {
-    idbuf_t b = { NULL, 0, 0 };
-    if (add_bos && t->bos_id >= 0) ids_push(&b, t->bos_id);
+    chatbuf_t b = { { NULL, 0, 0 }, NULL, 0, 0 };
+    if (add_bos && t->bos_id >= 0) ids_push(&b.out, t->bos_id);
 
     switch (t->tmpl) {
     case TMPL_CHATML:
@@ -4672,8 +5625,10 @@ static int *encode_chat(tok_t *t, msg_t *msgs, int n_msgs, int add_bos, int clos
         ids_push_text(t, &b, "model\n", NULL);
         break;
     }
-    *out_n = b.n;
-    return b.ids;
+    chat_flush(t, &b);
+    free(b.txt);
+    *out_n = b.out.n;
+    return b.out.ids;
 }
 
 // next user turn in console mode; the first turn (pos == 0) starts with BOS, later ones close the previous reply
@@ -8093,6 +9048,7 @@ static int cmd_dump(const char *path) {
         case KV_NUM:     printf("%s = %g\n", kv->key, kv->num); break;
         case KV_INT_ARR: printf("%s = [%zu ints]\n", kv->key, kv->iarr_n); break;
         case KV_STR_ARR: printf("%s = [%zu strings]\n", kv->key, kv->sarr_n); break;
+        case KV_FLT_ARR: printf("%s = [%zu floats]\n", kv->key, kv->farr_n); break;
         }
     }
     return 0;
@@ -8199,6 +9155,73 @@ static int test_sampler(void) {
 }
 
 // Self-test: compare the AVX2 kernel against the scalar path and against dequantization
+// the text encoder on a small hand-made vocab: pre-tokenizer rules, merge order, SentencePiece scores, characters
+static int test_tokenizer(void) {
+    int fails = 0;
+    // pre-tokenizer: the pieces of one text, separated by '|'
+    static const struct { int pre; const char *text, *want; } sp[] = {
+        { PRE_GPT2,   "I've 123  a'S!\n\nb", "I|'ve| 123| | a|'|S|!|\n|\n|b" },
+        { PRE_LLAMA3, "I'VE 12345  a!\n\nb", "I|'VE| |123|45| | a|!\n\n|b" },
+        { PRE_QWEN2,  "I'VE 123  a!\n\nb",   "I|'VE| |1|2|3| | a|!\n\n|b" },
+        // a word with Arabic vowel signs (U+0643 U+064E U+062A): marks split it unless the rules keep them
+        { PRE_QWEN2,  "\xD9\x83\xD9\x8E\xD8\xAA", "\xD9\x83|\xD9\x8E\xD8\xAA" },
+        { PRE_QWEN35, "\xD9\x83\xD9\x8E\xD8\xAA", "\xD9\x83\xD9\x8E\xD8\xAA" },
+        { PRE_GPT4O,  "getURLName I'll 1234 x/\n", "get|URLName| I'll| |123|4| x|/\n" },
+    };
+    int ok = 1;
+    for (size_t k = 0; k < sizeof(sp) / sizeof(sp[0]); k++) {
+        unsigned cp[64];
+        uint8_t cl[64];
+        int off[65], ends[64], n = (int)strlen(sp[k].text), nc = 0, o = 0;
+        char got[160];
+        for (int i = 0; i < n; nc++) {
+            off[nc] = i;
+            i += utf8_next(sp[k].text + i, n - i, &cp[nc]);
+            cl[nc] = (uint8_t)uc_class(sp[k].pre, cp[nc]);
+        }
+        off[nc] = n;
+        int ne = pretok_split(sp[k].pre, cp, cl, nc, ends);
+        for (int e = 0, st = 0; e < ne; st = ends[e++])
+            o += snprintf(got + o, sizeof(got) - (size_t)o, "%s%.*s", e ? "|" : "", off[ends[e]] - off[st], sp[k].text + off[st]);
+        if (strcmp(got, sp[k].want) != 0) ok = 0;
+    }
+    printf("tokenizer pre-tokenizer rules %s\n", ok ? "OK" : "FAIL");
+    fails += !ok;
+
+    // "trailing" = tr|ailing by the merges, trail|ing by longest match; "tr" also wins by score
+    static char *toks[] = { "t", "r", "a", "i", "l", "n", "g", "tr", "ai", "ail", "in", "ing", "ailing", "trail", "<s>" };
+    static char *mg[] = { "i n", "in g", "a i", "ai l", "t r", "ail ing", "tr ail", "x y", "bad" };
+    static float sc[] = { -9, -9, -9, -9, -9, -9, -9, -1, -4, -3, -2, -1.5f, -2.5f, -5, 0 };
+    static int ty[] = { 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, TOKEN_TYPE_CONTROL };
+    enum { NT = sizeof(toks) / sizeof(toks[0]) };
+    kv_t mk;
+    memset(&mk, 0, sizeof(mk));
+    mk.kind = KV_STR_ARR; mk.sarr = mg; mk.sarr_n = sizeof(mg) / sizeof(mg[0]);
+    tok_t t;
+    for (int mode = TOK_GREEDY; mode <= TOK_SPM; mode++) {
+        uint32_t map[64] = { 0 };
+        memset(&t, 0, sizeof(t));
+        t.tokens = toks; t.n_tokens = NT; t.map = map; t.map_cap = 64;
+        for (int i = 0; i < NT; i++) tok_map_put(&t, i);
+        t.mode = mode; t.pre = PRE_QWEN2; t.ttype = ty; t.ttype_n = NT; t.scores = sc; t.bos_id = -1;
+        for (int b = 0; b < 256; b++) {
+            char c = (char)b;
+            t.byte_id[b] = tok_lookup(&t, &c, 1);
+            t.byte_tok[b] = -1;
+        }
+        if (tok_build_merges(&t, &mk) != 0) return fails + 1;
+        int n = 0, *ids = tok_encode(&t, "trailing<s>", 0, &n);
+        // typed text never becomes the control token <s> ('<', 's' and '>' have no token here)
+        ok = n == 2 && (mode == TOK_GREEDY ? ids[0] == 13 && ids[1] == 11 : ids[0] == 7 && ids[1] == 12);
+        static const char *names[] = { "greedy", "BPE merges", "BPE over characters", "SentencePiece" };
+        printf("tokenizer %s: %d tokens %s\n", names[mode], n, ok ? "OK" : "FAIL");
+        fails += !ok;
+        free(ids);
+        free(t.merges);
+    }
+    return fails;
+}
+
 static int cmd_selftest(void) {
     printf("kernels: %s\n", FG_CPU_BUILD);
     srand(42);
@@ -8742,6 +9765,9 @@ static int cmd_selftest(void) {
 
     // --- sampler ---
     fails += test_sampler();
+
+    // --- tokenizer ---
+    fails += test_tokenizer();
 
     // --- RoPE: linear scaling 0.5 at position 2p = no scaling at p, and really differs from no scaling ---
     {

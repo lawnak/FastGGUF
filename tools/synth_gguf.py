@@ -147,7 +147,7 @@ def main():
     w.add_tokenizer_model(model)
     w.add_token_list(toks)
     w.add_token_types(types)
-    if model == "gpt2":  # llama.cpp refuses BPE vocabs without merges (fastgguf ignores them)
+    if model == "gpt2":  # llama.cpp refuses BPE vocabs without merges
         w.add_tokenizer_pre("llama-bpe" if arch == "llama" else "qwen2")
         w.add_token_merges(["Ġ t"])
     else:
