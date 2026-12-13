@@ -151,10 +151,22 @@ fastgguf reads the architecture name stored inside the GGUF file
 | `gemma3` | Gemma 3 (1B – 27B) text | Sliding-window attention, RoPE scaling. |
 | `gemma4` | Gemma 4 | Per-layer embeddings, shared KV layers. |
 | `phi3` | Phi-3 / Phi-3.5-mini (4k and 128k), Phi-4, Phi-4-mini | Fused Q/K/V and gate/up tensors, LongRoPE, partial RoPE (Phi-4-mini). Phi-3 and Phi-4 chat templates. |
+| `qwen4exp` | Qwen 4 (35B-A3B), text only | Gated DeltaNet + QSA sparse attention, hyper-connections, n-gram embeddings, MoE with shared expert. CPU only, see below. |
 
 Anything else prints a warning and is tried with the Llama code path — it may work for
 close relatives, but usually will not. Supported chat templates: Llama 3, ChatML (Qwen), Mistral/Llama 2 `[INST]`, Gemma, Gemma 4, Phi-3, Phi-4 — models trained on another template (for example the DeepSeek-R1 distills) run, but answer worse. **Not supported:** Phi-2, Phi-3.5-MoE, Gemma 1/2, DeepSeek V2/V3,
 Qwen2 MoE (shared experts), GPT-OSS, vision/multimodal projectors, embedding models.
+
+**Qwen 4 notes.** The math follows llama.cpp's `qwen4exp` implementation; on small random-weight
+test models (`tools/synth_qwen4.py`) fastgguf's logits match llama.cpp's to about 1e-5. It has
+not been tried on the real Qwen 4 weights yet. Images and the MTP (multi-token prediction) head
+are ignored. Prompts are read in batches of up to 256 tokens; on a test model with the same
+per-token work as Qwen 4 35B-A3B (random weights, 48 layers, 64 instead of 256 experts so it fits
+in 15 GB) and 4 CPU cores, fastgguf read a 512-token prompt at 50–53 tok/s and llama.cpp at
+48–49 tok/s, and both generated at about 7–9 tok/s. Most layers keep a recurrent state instead of a
+KV cache, so speculative decoding is off, and the server can reuse its cache only when a new request
+continues exactly where the previous one ended (otherwise the prompt is read again from the start).
+The model runs on the CPU only (no GPU offload).
 
 ### Weight (quantization) types
 
@@ -515,6 +527,7 @@ dispatch.c              start-up CPU check for the portable builds
 chat.bat, server.bat    Windows drag-and-drop launchers
 run.sh                  Linux/macOS launcher
 tools/synth_gguf.py     synthetic GGUF models for benchmarks and tests
+tools/synth_qwen4.py    tiny random Qwen 4 model for tests
 tools/bench.py          speed benchmark
 tools/spec_bench.py     speculative decoding benchmark (real models)
 docs/images/            pictures used in this README
