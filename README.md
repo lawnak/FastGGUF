@@ -470,6 +470,7 @@ system message and the latest message are always kept).
 | `FASTGGUF_SPEC` | `0`, `1`…`8` | speculative decoding: most tokens guessed per step (default 8); `0` = off |
 | `FASTGGUF_BATCH` | `0` | read prompts token by token instead of in batches (same results up to float rounding, much slower; for troubleshooting) |
 | `FASTGGUF_CPU` | `avx512`, `avxvnni`, `avx2`, `sse2` | release downloads only: force one of the built-in kernel sets (default: the fastest your CPU supports) |
+| `FASTGGUF_TOKENIZER` | `greedy` | split text by longest match, as versions up to 0.11.1 did, instead of with the model's own tokenizer (for troubleshooting) |
 | `FASTGGUF_REPACK` | `0` | do not re-arrange Q4_K / Q4_0 weights at load time (less RAM, faster start, slower generation) |
 | `FASTGGUF_POOL` | `0` | Windows: run the parallel loops with OpenMP instead of the built-in thread pool (on by default; MinGW's OpenMP needs ~45 µs to start and end a loop, which costs 4–9 ms per token) |
 | `FASTGGUF_THP` | `0` | Linux: do not ask for 2 MB pages when mapping the model file (on by default; ~5 % faster generation on recent kernels) |
@@ -519,8 +520,9 @@ real model's, because speed depends only on the sizes and weight types.
   No ARM NEON kernels yet.
 - The server handles one request at a time.
 - Text only: no images/audio, no tool calling / JSON mode, no embeddings endpoint.
-- GGUF tokenizers are matched greedily (longest token first) instead of applying BPE merges,
-  so prompts can be split into slightly different tokens than the reference tokenizer.
+- Text is split into tokens with the model's own BPE merges or SentencePiece scores. The pre-tokenizer rules
+  of GPT-2, Llama 3, Qwen 2 to 3.5, GPT-4o (Phi-4-mini) and Gemma 4 are built in; a file that names other
+  rules gets a warning at start-up and the GPT-2 ones.
 
 ## Project layout
 
