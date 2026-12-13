@@ -150,10 +150,11 @@ fastgguf reads the architecture name stored inside the GGUF file
 | `qwen3moe` | Qwen3 MoE (30B-A3B, 235B-A22B) | Experts streamed from disk. |
 | `gemma3` | Gemma 3 (1B – 27B) text | Sliding-window attention, RoPE scaling. |
 | `gemma4` | Gemma 4 | Per-layer embeddings, shared KV layers. |
+| `phi3` | Phi-3 / Phi-3.5-mini (4k and 128k), Phi-4, Phi-4-mini | Fused Q/K/V and gate/up tensors, LongRoPE, partial RoPE (Phi-4-mini). Phi-3 and Phi-4 chat templates. |
 | `qwen4exp` | Qwen 4 (35B-A3B), text only | Gated DeltaNet + QSA sparse attention, hyper-connections, n-gram embeddings, MoE with shared expert. CPU only, see below. |
 
 Anything else prints a warning and is tried with the Llama code path — it may work for
-close relatives, but usually will not. Supported chat templates: Llama 3, ChatML (Qwen), Mistral/Llama 2 `[INST]`, Gemma, Gemma 4 — models trained on another template (for example the DeepSeek-R1 distills) run, but answer worse. **Not supported:** Phi, Gemma 1/2, DeepSeek V2/V3,
+close relatives, but usually will not. Supported chat templates: Llama 3, ChatML (Qwen), Mistral/Llama 2 `[INST]`, Gemma, Gemma 4, Phi-3, Phi-4 — models trained on another template (for example the DeepSeek-R1 distills) run, but answer worse. **Not supported:** Phi-2, Phi-3.5-MoE, Gemma 1/2, DeepSeek V2/V3,
 Qwen2 MoE (shared experts), GPT-OSS, vision/multimodal projectors, embedding models.
 
 **Qwen 4 notes.** The math follows llama.cpp's `qwen4exp` implementation; on small random-weight
@@ -466,6 +467,7 @@ system message and the latest message are always kept).
 | `FASTGGUF_BATCH` | `0` | read prompts token by token instead of in batches (same results up to float rounding, much slower; for troubleshooting) |
 | `FASTGGUF_CPU` | `avx512`, `avxvnni`, `avx2`, `sse2` | release downloads only: force one of the built-in kernel sets (default: the fastest your CPU supports) |
 | `FASTGGUF_REPACK` | `0` | do not re-arrange Q4_K / Q4_0 weights at load time (less RAM, faster start, slower generation) |
+| `FASTGGUF_POOL` | `0` | Windows: run the parallel loops with OpenMP instead of the built-in thread pool (on by default; MinGW's OpenMP needs ~45 µs to start and end a loop, which costs 4–9 ms per token) |
 | `FASTGGUF_THP` | `0` | Linux: do not ask for 2 MB pages when mapping the model file (on by default; ~5 % faster generation on recent kernels) |
 
 Windows example: `set FASTGGUF_KV=turbo` then `fastgguf.exe chat model.gguf 16384`.
