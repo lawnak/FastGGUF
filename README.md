@@ -149,7 +149,7 @@ fastgguf reads the architecture name stored inside the GGUF file
 | `qwen3` | Qwen3 dense (0.6B – 32B) | q/k norm supported. |
 | `qwen3moe` | Qwen3 MoE (30B-A3B, 235B-A22B) | Experts streamed from disk. |
 | `gemma3` | Gemma 3 (1B – 27B) text | Sliding-window attention, RoPE scaling. |
-| `gemma4` | Gemma 4 | Per-layer embeddings, shared KV layers. |
+| `gemma4` | Gemma 4 | Per-layer embeddings, shared KV layers. Answers directly, without the thinking phase. |
 | `phi3` | Phi-3 / Phi-3.5-mini (4k and 128k), Phi-4, Phi-4-mini | Fused Q/K/V and gate/up tensors, LongRoPE, partial RoPE (Phi-4-mini). Phi-3 and Phi-4 chat templates. |
 | `qwen4exp` | Qwen 4 (35B-A3B), text only | Gated DeltaNet + QSA sparse attention, hyper-connections, n-gram embeddings, MoE with shared expert. CPU only, see below. |
 
