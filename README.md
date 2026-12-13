@@ -403,9 +403,11 @@ themselves, which would flatter prompt lookup, so `tools/bench.py` turns specula
 
 ## Web UI and API
 
-The server listens on all network interfaces (`0.0.0.0`), so other devices on your network
-can use it at `http://<your-ip>:8080`. Set `FASTGGUF_API_KEY` to require a key.
-Requests are processed one at a time.
+The server listens on this computer only (`127.0.0.1`). To use it from a phone or another computer
+at `http://<your-ip>:8080`, start it with `FASTGGUF_HOST=0.0.0.0`, and set `FASTGGUF_API_KEY` so that
+not everyone on the network can use it (the built-in web page does not send a key, so with a key set
+only API clients work). Web pages from other sites cannot read the replies unless you allow their
+origin with `FASTGGUF_CORS`. Requests are processed one at a time and may be up to 1 MB.
 
 ![Server modes](docs/images/modes.svg)
 
@@ -461,7 +463,9 @@ system message and the latest message are always kept).
 | `FASTGGUF_GPU_MEM` | GB, e.g. `6` | cap how much VRAM is used for weights (default 87.5 % of VRAM) |
 | `FASTGGUF_GPU_LAYERS` | number | put exactly this many layers on the GPU (more than the layer count = also the output head) |
 | `FASTGGUF_KV` | `turbo`, `turbo8`, `turbo4`, `turbo2` | compressed KV cache (see above) |
-| `FASTGGUF_API_KEY` | any text | server requires `Authorization: Bearer <key>` |
+| `FASTGGUF_HOST` | IPv4 address (default `127.0.0.1`) | address the server listens on; `0.0.0.0` opens it to the whole network |
+| `FASTGGUF_API_KEY` | any text | the API (chat and model list) requires `Authorization: Bearer <key>` |
+| `FASTGGUF_CORS` | an origin, e.g. `https://example.com`, or `*` | let web pages from that site call the API (default: off) |
 | `OMP_NUM_THREADS` | number | CPU threads (default: all) |
 | `FASTGGUF_SPEC` | `0`, `1`…`8` | speculative decoding: most tokens guessed per step (default 8); `0` = off |
 | `FASTGGUF_BATCH` | `0` | read prompts token by token instead of in batches (same results up to float rounding, much slower; for troubleshooting) |
