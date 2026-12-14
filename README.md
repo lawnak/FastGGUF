@@ -524,7 +524,7 @@ real model's, because speed depends only on the sizes and weight types.
 - The server handles one request at a time.
 - Text only: no images/audio, no tool calling / JSON mode, no embeddings endpoint.
 - Text is split into tokens with the model's own BPE merges or SentencePiece scores. The pre-tokenizer rules
-  of GPT-2, Llama 3, Qwen 2 to 3.5, GPT-4o (Phi-4-mini) and Gemma 4 are built in; a file that names other
+  of GPT-2, Llama 3, Qwen 2 to 4, GPT-4o (Phi-4-mini) and Gemma 4 are built in; a file that names other
   rules gets a warning at start-up and the GPT-2 ones.
 
 ## Project layout

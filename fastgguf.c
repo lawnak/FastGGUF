@@ -4555,7 +4555,7 @@ static int pre_from_name(const char *n, int *whole) {
         { "smaug-bpe", PRE_LLAMA3, 0 }, { "dbrx", PRE_LLAMA3, 0 },          // dbrx: also Phi-4
         { "qwen2", PRE_QWEN2, 0 }, { "deepseek-r1-qwen", PRE_QWEN2, 0 }, { "kormo", PRE_QWEN2, 0 },
         { "f2llmv2", PRE_QWEN2, 0 }, { "megrez", PRE_QWEN2, 0 }, { "stablelm2", PRE_QWEN2, 0 },
-        { "qwen35", PRE_QWEN35, 0 },
+        { "qwen35", PRE_QWEN35, 0 }, { "qwen4", PRE_QWEN35, 1 },
         { "gpt-4o", PRE_GPT4O, 0 }, { "llama4", PRE_GPT4O, 0 },             // gpt-4o: also Phi-4-mini
         { "gpt-2", PRE_GPT2, 0 }, { "phi-2", PRE_GPT2, 0 }, { "olmo", PRE_GPT2, 0 }, { "mpt", PRE_GPT2, 0 },
         { "exaone4", PRE_GPT2, 0 },
