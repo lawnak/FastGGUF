@@ -158,14 +158,18 @@ close relatives, but usually will not. Supported chat templates: Llama 3, ChatML
 Qwen2 MoE (shared experts), GPT-OSS, vision/multimodal projectors, embedding models.
 
 **Qwen 4 notes.** The math follows llama.cpp's `qwen4exp` implementation; on small random-weight
-test models (`tools/synth_qwen4.py`) fastgguf's logits match llama.cpp's to about 1e-5. It has
-not been tried on the real Qwen 4 weights yet. Images and the MTP (multi-token prediction) head
-are ignored. Prompts are read in batches of up to 256 tokens; on a test model with the same
+test models (`tools/synth_qwen4.py`) fastgguf's logits match llama.cpp's to about 1e-5. The
+real Qwen4-35B-A3B (Q2_K, single file) loads and answers sensibly in English and Arabic. It answers
+directly, without the thinking phase (the template's "reasoning effort off"). Images and the MTP
+(multi-token prediction) head are ignored. Prompts are read in batches of up to 256 tokens; on a test model with the same
 per-token work as Qwen 4 35B-A3B (random weights, 48 layers, 64 instead of 256 experts so it fits
 in 15 GB) and 4 CPU cores, fastgguf read a 512-token prompt at 50–53 tok/s and llama.cpp at
-48–49 tok/s, and both generated at about 7–9 tok/s. Most layers keep a recurrent state instead of a
-KV cache, so speculative decoding is off, and the server can reuse its cache only when a new request
-continues exactly where the previous one ended (otherwise the prompt is read again from the start).
+48–49 tok/s. Generation (128 tokens, runs alternated in one session): fastgguf 14.3–15.2 tok/s,
+llama.cpp 8.2–8.4 tok/s. The VM's speed varies between sessions: in an earlier one, llama.cpp and
+fastgguf (before its generation changes) both generated at about 7.5–8 tok/s. Most layers keep a
+recurrent state instead of a KV cache, so speculative decoding is off, and the server can reuse its
+cache only when a new request continues exactly where the previous one ended (otherwise the prompt
+is read again from the start).
 The model runs on the CPU only (no GPU offload).
 
 ### Weight (quantization) types
@@ -521,7 +525,7 @@ real model's, because speed depends only on the sizes and weight types.
 - The server handles one request at a time.
 - Text only: no images/audio, no tool calling / JSON mode, no embeddings endpoint.
 - Text is split into tokens with the model's own BPE merges or SentencePiece scores. The pre-tokenizer rules
-  of GPT-2, Llama 3, Qwen 2 to 3.5, GPT-4o (Phi-4-mini) and Gemma 4 are built in; a file that names other
+  of GPT-2, Llama 3, Qwen 2 to 4, GPT-4o (Phi-4-mini) and Gemma 4 are built in; a file that names other
   rules gets a warning at start-up and the GPT-2 ones.
 
 ## Project layout

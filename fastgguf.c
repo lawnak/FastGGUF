@@ -1009,9 +1009,52 @@ static int dequantize_row(uint32_t type, const uint8_t *raw, float *out, int n) 
 // (the sums are needed by K-quants: the min term in Q2_K/Q4_K/Q5_K and the zero offset in Q3_K/Q6_K)
 typedef struct { float d; int8_t qs[32]; int16_t s16[2]; } q8_blk_t;
 
+#if defined(__AVX2__)
+// 32 floats → 32 int8 = round(x·id) and the sums of the two halves. _mm256_cvtps_epi32 rounds like
+// lrintf (current mode: to nearest, ties to even), so this gives exactly the scalar loop's bytes
+static inline void q8_pack32(const float *x, float id, int8_t *q, int *s0, int *s1) {
+    __m256 vid = _mm256_set1_ps(id);
+    __m256i i0 = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(x), vid));
+    __m256i i1 = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(x + 8), vid));
+    __m256i i2 = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(x + 16), vid));
+    __m256i i3 = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(x + 24), vid));
+    __m256i a = _mm256_add_epi32(i0, i1), b = _mm256_add_epi32(i2, i3);
+    __m128i a4 = _mm_add_epi32(_mm256_castsi256_si128(a), _mm256_extracti128_si256(a, 1));
+    __m128i b4 = _mm_add_epi32(_mm256_castsi256_si128(b), _mm256_extracti128_si256(b, 1));
+    a4 = _mm_hadd_epi32(a4, b4);   // a0+a1, a2+a3, b0+b1, b2+b3
+    a4 = _mm_hadd_epi32(a4, a4);
+    *s0 = _mm_cvtsi128_si32(a4);
+    *s1 = _mm_extract_epi32(a4, 1);
+    __m256i p = _mm256_packs_epi16(_mm256_packs_epi32(i0, i1), _mm256_packs_epi32(i2, i3));
+    p = _mm256_permutevar8x32_epi32(p, _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7));
+    _mm256_storeu_si256((__m256i *)q, p);
+}
+
+static inline float amax_ps(const float *x, int n) {   // n a multiple of 8
+    const __m256 sgn = _mm256_set1_ps(-0.0f);
+    __m256 m = _mm256_setzero_ps();
+    for (int i = 0; i < n; i += 8) m = _mm256_max_ps(m, _mm256_andnot_ps(sgn, _mm256_loadu_ps(x + i)));
+    __m128 h = _mm_max_ps(_mm256_castps256_ps128(m), _mm256_extractf128_ps(m, 1));
+    h = _mm_max_ps(h, _mm_movehl_ps(h, h));
+    h = _mm_max_ss(h, _mm_movehdup_ps(h));
+    return _mm_cvtss_f32(h);
+}
+#endif
+
 // quantize a float vector into Q8 blocks (once per MatVec, then every row reuses it)
 static void quantize_q8(const float *x, q8_blk_t *out, int n) {
     int nb = n / 32;
+#if defined(__AVX2__)
+    for (int b = 0; b < nb; b++) {
+        float d = amax_ps(x + b * 32, 32) / 127.0f;
+        int s0, s1;
+        q8_pack32(x + b * 32, d > 0.0f ? 1.0f / d : 0.0f, out[b].qs, &s0, &s1);
+        out[b].d = d;
+        out[b].s16[0] = (int16_t)s0;
+        out[b].s16[1] = (int16_t)s1;
+    }
+    return;
+#endif
     for (int b = 0; b < nb; b++) {
         const float *xb = x + b * 32;
         float amax = 0.0f;
@@ -1038,6 +1081,20 @@ static void quantize_q8(const float *x, q8_blk_t *out, int n) {
 typedef struct { float d; int8_t qs[256]; int16_t bsums[16]; } q8k_blk_t;
 
 static void quantize_q8k(const float *x, q8k_blk_t *out, int n) {
+#if defined(__AVX2__)
+    for (int b = 0; b < n / 256; b++) {
+        const float *xb = x + b * 256;
+        float d = amax_ps(xb, 256) / 127.0f, id = d > 0.0f ? 1.0f / d : 0.0f;
+        out[b].d = d;
+        for (int g = 0; g < 8; g++) {
+            int s0, s1;
+            q8_pack32(xb + 32 * g, id, out[b].qs + 32 * g, &s0, &s1);
+            out[b].bsums[2 * g] = (int16_t)s0;
+            out[b].bsums[2 * g + 1] = (int16_t)s1;
+        }
+    }
+    return;
+#endif
     for (int b = 0; b < n / 256; b++) {
         const float *xb = x + b * 256;
         float amax = 0.0f;
@@ -3129,7 +3186,10 @@ static int matvec(tensor_t *t, const float *x, float *out) {
         return 0;
     }
 
-    FG_PAR_FOR(rows, 32, (guided, 32), mv_loop, &c);
+    // chunks of 32 rows, smaller when there are few rows (a 68-row matrix would leave a thread idle)
+    int ch = (int)(rows / (4 * omp_get_max_threads()));
+    ch = ch < 1 ? 1 : ch > 32 ? 32 : ch;
+    FG_PAR_FOR(rows, ch, (guided, ch), mv_loop, &c);
     if (c.fail) {
         fprintf(stderr, "matvec: unsupported type %s in %s\n", type_name(t->type), t->name);
         return -1;
@@ -4291,7 +4351,8 @@ typedef struct {
     int tmpl;            // TMPL_*
     int tmpl_nl;         // TMPL_PHI3: newline after each role tag and <|end|> (Phi-3/3.5), not in Phi-4-mini
     int tmpl_nothink;    // TMPL_GEMMA4: the reply starts with an empty thought channel (what the template writes
-                         // when thinking is off); without it the model writes one itself, starting with "thought"
+                         // when thinking is off); without it the model writes one itself, starting with "thought".
+                         // TMPL_CHATML: Qwen 4's form of the same, see tmpl_qwen4
     const int *ttype;    // tokenizer.ggml.token_type (may be NULL)
     size_t ttype_n;
     uint16_t byte_cp[256];   // BPE: byte → codepoint (GPT-2 map)
@@ -4495,7 +4556,7 @@ static int pre_from_name(const char *n, int *whole) {
         { "smaug-bpe", PRE_LLAMA3, 0 }, { "dbrx", PRE_LLAMA3, 0 },          // dbrx: also Phi-4
         { "qwen2", PRE_QWEN2, 0 }, { "deepseek-r1-qwen", PRE_QWEN2, 0 }, { "kormo", PRE_QWEN2, 0 },
         { "f2llmv2", PRE_QWEN2, 0 }, { "megrez", PRE_QWEN2, 0 }, { "stablelm2", PRE_QWEN2, 0 },
-        { "qwen35", PRE_QWEN35, 0 },
+        { "qwen35", PRE_QWEN35, 0 }, { "qwen4", PRE_QWEN35, 1 },
         { "gpt-4o", PRE_GPT4O, 0 }, { "llama4", PRE_GPT4O, 0 },             // gpt-4o: also Phi-4-mini
         { "gpt-2", PRE_GPT2, 0 }, { "phi-2", PRE_GPT2, 0 }, { "olmo", PRE_GPT2, 0 }, { "mpt", PRE_GPT2, 0 },
         { "exaone4", PRE_GPT2, 0 },
@@ -4510,6 +4571,13 @@ static int pre_from_name(const char *n, int *whole) {
 // The newline is normally written as an escape (a backslash and an n) inside a template string
 static int tmpl_empty_thought(const char *tmpl) {
     return tmpl && (strstr(tmpl, "<|channel>thought\\n<channel|>") || strstr(tmpl, "<|channel>thought\n<channel|>"));
+}
+
+// Qwen 4's ChatML: a system turn that sets the reasoning effort comes first, and every reply opens with <think>.
+// With the effort off the template closes it right away, which is what we write: </think> is a control token, so
+// the thoughts would otherwise run into the answer. Qwen 3 and 3.5 templates have no effort line and stay as they are
+static int tmpl_qwen4(const char *tmpl) {
+    return tmpl && strstr(tmpl, "Reasoning effort is set to ") && strstr(tmpl, "</think>");
 }
 
 static int tok_load(tok_t *t, gguf_t *g) {
@@ -4644,6 +4712,7 @@ static int tok_load(tok_t *t, gguf_t *g) {
     }
     if (t->tmpl == TMPL_PHI4) add_stop_any(t, tok_lookup(t, "<|im_end|>", 10));
     if (t->tmpl == TMPL_GEMMA4) t->tmpl_nothink = tmpl_empty_thought(cts);
+    if (t->tmpl == TMPL_CHATML) t->tmpl_nothink = tmpl_qwen4(cts);
 
     char how[64];
     if (t->mode == TOK_BPE)            snprintf(how, sizeof(how), "BPE merges, pre=%s", t->pre_name);
@@ -5534,16 +5603,31 @@ static int *encode_chat(tok_t *t, msg_t *msgs, int n_msgs, int add_bos, int clos
     switch (t->tmpl) {
     case TMPL_CHATML:
         if (close_prev) { ids_push_special(t, &b, "<|im_end|>"); ids_push_text(t, &b, "\n", NULL); }
+        else if (t->tmpl_nothink) {
+            ids_push_special(t, &b, "<|im_start|>");
+            ids_push_text(t, &b, "system\n", "Reasoning effort is set to off.");
+            ids_push_special(t, &b, "<|im_end|>");
+            ids_push_text(t, &b, "\n", NULL);
+        }
         for (int i = 0; i < n_msgs; i++) {
             char hdr[24];
             snprintf(hdr, sizeof(hdr), "%.15s\n", msgs[i].role);
             ids_push_special(t, &b, "<|im_start|>");
-            ids_push_text(t, &b, hdr, msgs[i].content);
+            if (t->tmpl_nothink && strcmp(msgs[i].role, "assistant") == 0) {
+                ids_push_text(t, &b, hdr, NULL);
+                ids_push_special(t, &b, "<think>");
+                ids_push_special(t, &b, "</think>");
+                ids_push_text(t, &b, msgs[i].content, NULL);
+            } else ids_push_text(t, &b, hdr, msgs[i].content);
             ids_push_special(t, &b, "<|im_end|>");
             ids_push_text(t, &b, "\n", NULL);
         }
         ids_push_special(t, &b, "<|im_start|>");
         ids_push_text(t, &b, "assistant\n", NULL);
+        if (t->tmpl_nothink) {
+            ids_push_special(t, &b, "<think>");
+            ids_push_special(t, &b, "</think>");
+        }
         break;
     case TMPL_LLAMA3:
         if (close_prev) ids_push_special(t, &b, "<|eot_id|>");
@@ -6591,6 +6675,8 @@ static void moe_up_loop(void *ctx, int64_t i0, int64_t i1) {
     int fail = 0;
     for (int r = (int)i0; r < (int)i1; r++) {
         uint64_t row = (uint64_t)sel[r / ff] * per_e + r % ff;
+        prefetch_ahead(tg->data + row * sg, sg);   // two streams per expert: the gate rows and the up rows
+        prefetch_ahead(tu->data + (row + up_off) * su, su);
         float gv = dot_row(tg->type, qg, tg->data + row * sg, g_xq8, g_xq8k, x, n_embd, &fail);
         float uv = dot_row(tu->type, qu, tu->data + (row + up_off) * su, g_xq8, g_xq8k, x, n_embd, &fail);
         h[r] = silu_f(gv) * uv;
@@ -6598,37 +6684,41 @@ static void moe_up_loop(void *ctx, int64_t i0, int64_t i1) {
     if (fail) c->fail = 1;
 }
 
-// moe_ffn: down rows, summed over the selected experts
+// moe_ffn: down rows, expert by expert (row r = row r % n_embd of the r / n_embd-th selected expert)
 typedef struct {
-    model_t *m; tensor_t *td; uint64_t sd; int qd; int nbd; int nbk; const int *sel; const float *w;
-    const float *h; int k; int ff; int n_embd; float *out; int fail;
+    model_t *m; tensor_t *td; uint64_t sd; int qd; int nbd; int nbk; const int *sel;
+    const float *h; int ff; int n_embd; float *dtmp; int fail;
 } moe_down_loop_t;
 static void moe_down_loop(void *ctx, int64_t i0, int64_t i1) {
     moe_down_loop_t *c = (moe_down_loop_t *)ctx;
     model_t *m = c->m;
     tensor_t *td = c->td;
     uint64_t sd = c->sd;
-    int qd = c->qd;
-    int nbd = c->nbd;
-    int nbk = c->nbk;
-    const int *sel = c->sel;
-    const float *w = c->w;
-    const float *h = c->h;
-    int k = c->k;
-    int ff = c->ff;
-    int n_embd = c->n_embd;
-    float *out = c->out;
-    int fail = 0;
-    for (int i = (int)i0; i < (int)i1; i++) {
-        float s = 0.0f;
-        for (int j = 0; j < k; j++) {
-            uint64_t row = (uint64_t)sel[j] * n_embd + i;
-            s += w[j] * dot_row(td->type, qd, td->data + row * sd, m->moe_xq + j * nbd, m->moe_xk + j * nbk,
-                                h + j * ff, ff, &fail);
-        }
-        out[i] = s;
+    int n_embd = c->n_embd, ff = c->ff, fail = 0;
+    for (int r = (int)i0; r < (int)i1; r++) {
+        int j = r / n_embd;
+        uint64_t row = (uint64_t)c->sel[j] * n_embd + r % n_embd;
+        prefetch_ahead(td->data + row * sd, sd);
+        c->dtmp[r] = dot_row(td->type, c->qd, td->data + row * sd, m->moe_xq + j * c->nbd, m->moe_xk + j * c->nbk,
+                             c->h + j * ff, ff, &fail);
     }
     if (fail) c->fail = 1;
+}
+
+// loops over single floats are handed out in blocks of this many
+#define FG_FBLK 64
+#define FG_NFBLK(n) (((int64_t)(n) + FG_FBLK - 1) / FG_FBLK)
+
+// moe_ffn: weighted sum of the experts' outputs, blocks i0..i1 of FG_FBLK floats
+typedef struct { const float *w; const float *dtmp; int k; int n_embd; float *out; } moe_sum_loop_t;
+static void moe_sum_loop(void *ctx, int64_t i0, int64_t i1) {
+    const moe_sum_loop_t *c = (const moe_sum_loop_t *)ctx;
+    int n_embd = c->n_embd, end = (int)(i1 * FG_FBLK < n_embd ? i1 * FG_FBLK : n_embd);
+    for (int i = (int)(i0 * FG_FBLK); i < end; i++) {
+        float s = 0.0f;
+        for (int j = 0; j < c->k; j++) s += c->w[j] * c->dtmp[(size_t)j * n_embd + i];
+        c->out[i] = s;
+    }
 }
 
 // FFN with experts (MoE) — matches llama.cpp build_moe_ffn for qwen3moe:
@@ -6675,10 +6765,21 @@ static int moe_ffn(model_t *m, layer_t *L, const float *x, float *out) {
     int qd = type_uses_q8(td->type, ff), nbd = ff / 32, nbk = ff / 256;
     for (int j = 0; j < k; j++)
         quantize_act(qd, h + j * ff, m->moe_xq + j * nbd, m->moe_xk + j * nbk, ff);
+    // expert by expert, so that each thread reads a contiguous run of one expert's rows (not a row
+    // of each of the k experts in turn); the weighted sum then goes in the same order as before
+    static float *dtmp;
+    static size_t dcap;
+    if ((size_t)k * n_embd > dcap) {
+        free(dtmp);
+        dcap = (size_t)k * n_embd;
+        if (!(dtmp = (float *)malloc(dcap * sizeof(float)))) { dcap = 0; return -1; }
+    }
     {
-        moe_down_loop_t lc = { m, td, sd, qd, nbd, nbk, sel, w, h, k, ff, n_embd, out, 0 };
-        FG_PAR_FOR(n_embd, 16, (static), moe_down_loop, &lc);
+        moe_down_loop_t lc = { m, td, sd, qd, nbd, nbk, sel, h, ff, n_embd, dtmp, 0 };
+        FG_PAR_FOR((int64_t)k * n_embd, 16, (static), moe_down_loop, &lc);
         if (lc.fail) fail = 1;
+        moe_sum_loop_t sc = { w, dtmp, k, n_embd, out };
+        FG_PAR_FOR(FG_NFBLK(n_embd), 4, (static), moe_sum_loop, &sc);
     }
     if (fail) {
         fprintf(stderr, "moe: unsupported expert type %s/%s/%s\n",
@@ -6704,6 +6805,7 @@ static int moe_ffn(model_t *m, layer_t *L, const float *x, float *out) {
 
 #define Q4_MAX_PLE_HEADS 64
 #define Q4_MAX_NGRAM 16
+#define Q4_MAX_CONV 16                // longest DeltaNet convolution kernel
 
 typedef struct {
     int recr;                         // 1 = Gated DeltaNet layer, 0 = full attention
@@ -6791,6 +6893,19 @@ static void l2norm_eps(float *x, int n, float eps) {
     for (int i = 0; i < n; i++) x[i] *= inv;
 }
 
+// q4_hc_mix: gated mean of the streams, blocks i0..i1 of FG_FBLK floats
+typedef struct { q4_t *Q; int E; int hc; float ih; } q4_mix_loop_t;
+static void q4_mix_loop(void *ctx, int64_t i0, int64_t i1) {
+    const q4_mix_loop_t *c = (const q4_mix_loop_t *)ctx;
+    q4_t *Q = c->Q;
+    int E = c->E, end = (int)(i1 * FG_FBLK < E ? i1 * FG_FBLK : E);
+    for (int i = (int)(i0 * FG_FBLK); i < end; i++) {
+        float acc = 0.0f;
+        for (int s = 0; s < c->hc; s++) acc += Q->xn[(size_t)s * E + i] * sigmoid_f(Q->gt[(size_t)s * E + i]);
+        Q->mix[i] = acc * c->ih;
+    }
+}
+
 // hyper-connection mixer: Q->mix = the block input read from the hc streams of Q->res;
 // Q->inj[s] = 2·sigmoid(inject_s), the weight stream s gives the block output (when want_inj)
 static int q4_hc_mix(model_t *m, const float *gam, tensor_t *dinj, tensor_t *down, tensor_t *inj,
@@ -6816,10 +6931,9 @@ static int q4_hc_mix(model_t *m, const float *gam, tensor_t *dinj, tensor_t *dow
     }
     for (int i = 0; i < lr; i++) Q->lo[i] = silu_f(Q->lo[i]);
     if (matvec(up, Q->lo, Q->gt) != 0) return -1;
-    for (int i = 0; i < E; i++) {
-        float acc = 0.0f;
-        for (int s = 0; s < hc; s++) acc += Q->xn[(size_t)s * E + i] * sigmoid_f(Q->gt[(size_t)s * E + i]);
-        Q->mix[i] = acc * ih;
+    {
+        q4_mix_loop_t lc = { Q, E, hc, ih };
+        FG_PAR_FOR(FG_NFBLK(E), 4, (static), q4_mix_loop, &lc);
     }
     if (want_inj) for (int s = 0; s < hc; s++) Q->inj[s] = 2.0f * sigmoid_f(Q->inj[s]);
     return 0;
@@ -6832,6 +6946,40 @@ static void q4_hc_combine(model_t *m) {
         float w = Q->inj[s];
         float *r = Q->res + (size_t)s * E;
         for (int i = 0; i < E; i++) r[i] += w * Q->blk[i];
+    }
+}
+
+// a·b and a·c in one pass over a
+static void dot2_f32v(const float *a, const float *b, const float *c, int n, float *ab, float *ac) {
+#if defined(__AVX2__) && defined(__FMA__)
+    __m256 s0 = _mm256_setzero_ps(), s1 = _mm256_setzero_ps(), t0 = _mm256_setzero_ps(), t1 = _mm256_setzero_ps();
+    int i = 0;
+    for (; i + 16 <= n; i += 16) {
+        __m256 a0 = _mm256_loadu_ps(a + i), a1 = _mm256_loadu_ps(a + i + 8);
+        s0 = _mm256_fmadd_ps(a0, _mm256_loadu_ps(b + i), s0);
+        s1 = _mm256_fmadd_ps(a1, _mm256_loadu_ps(b + i + 8), s1);
+        t0 = _mm256_fmadd_ps(a0, _mm256_loadu_ps(c + i), t0);
+        t1 = _mm256_fmadd_ps(a1, _mm256_loadu_ps(c + i + 8), t1);
+    }
+    float x = hsum_ps(_mm256_add_ps(s0, s1)), y = hsum_ps(_mm256_add_ps(t0, t1));
+    for (; i < n; i++) { x += a[i] * b[i]; y += a[i] * c[i]; }
+    *ab = x; *ac = y;
+#else
+    *ab = dot_f32v(a, b, n);
+    *ac = dot_f32v(a, c, n);
+#endif
+}
+
+// q4_gdn_step: the convolution, blocks i0..i1 of FG_FBLK channels; st[k] = the input k steps into the window
+typedef struct { const float *conv_w; const float *const *st; const float *qkv; int K; int cd; float *conv; } q4_conv_loop_t;
+static void q4_conv_loop(void *ctx, int64_t i0, int64_t i1) {
+    const q4_conv_loop_t *l = (const q4_conv_loop_t *)ctx;
+    int K = l->K, Kc = K - 1, end = (int)(i1 * FG_FBLK < l->cd ? i1 * FG_FBLK : l->cd);
+    for (int c = (int)(i0 * FG_FBLK); c < end; c++) {
+        const float *w = l->conv_w + (size_t)c * K;
+        float acc = w[K - 1] * l->qkv[c];
+        for (int k = 0; k < Kc; k++) acc += w[k] * l->st[k][c];
+        l->conv[c] = silu_f(acc);
     }
 }
 
@@ -6859,12 +7007,13 @@ static void q4_gdn_loop(void *ctx, int64_t i0, int64_t i1) {
         const float *q = Q->conv + (size_t)(h % nk) * S, *k = Q->conv + kd + (size_t)(h % nk) * S;
         const float *v = Q->conv + 2 * kd + (size_t)h * S;
         float *M = QL->ssm_st + (size_t)h * S * S, *o = core + (size_t)h * S;
-        for (int j = 0; j < S; j++) {   // decay, read with k, write back the correction, read with q
-            float *row = M + (size_t)j * S;
-            for (int i = 0; i < S; i++) row[i] *= eg;
-            float delta = (v[j] - dot_f32v(row, k, S)) * b;
-            for (int i = 0; i < S; i++) row[i] += delta * k[i];
-            o[j] = dot_f32v(row, q, S) * scale;
+        float kq = dot_f32v(k, q, S);
+        for (int j = 0; j < S; j++) {
+            float *row = M + (size_t)j * S, rk, rq;
+            dot2_f32v(row, k, q, S, &rk, &rq);
+            float delta = (v[j] - eg * rk) * b;
+            o[j] = (eg * rq + delta * kq) * scale;
+            for (int i = 0; i < S; i++) row[i] = row[i] * eg + delta * k[i];
         }
         // gated RMSNorm: norm(o) · w · sigmoid(z)
         rmsnorm_w(o, QL->ssm_norm, S, m->norm_eps);
@@ -6881,11 +7030,11 @@ static void q4_gdn_step(model_t *m, q4layer_t *QL, const float *qkv, const float
     int S = Q->hk, nk = Q->n_kh, nv = Q->n_vh, kd = Q->key_dim, cd = Q->conv_dim, K = Q->d_conv;
     // causal depthwise convolution over the last K inputs, then SiLU
     int Kc = K - 1;
-    for (int c = 0; c < cd; c++) {
-        const float *w = QL->conv_w + (size_t)c * K;
-        float acc = w[K - 1] * qkv[c];
-        for (int k = 0; k < Kc; k++) acc += w[k] * QL->conv_st[(size_t)((pos + k) % Kc) * cd + c];
-        Q->conv[c] = silu_f(acc);
+    const float *st[Q4_MAX_CONV];
+    for (int k = 0; k < Kc; k++) st[k] = QL->conv_st + (size_t)((pos + k) % Kc) * cd;
+    {
+        q4_conv_loop_t lc = { QL->conv_w, st, qkv, K, cd, Q->conv };
+        FG_PAR_FOR(FG_NFBLK(cd), 4, (static), q4_conv_loop, &lc);
     }
     if (Kc > 0)
         for (int c = 0; c < cd; c++) QL->conv_st[(size_t)(pos % Kc) * cd + c] = qkv[c];
@@ -6893,7 +7042,10 @@ static void q4_gdn_step(model_t *m, q4layer_t *QL, const float *qkv, const float
         l2norm_eps(Q->conv + (size_t)h * S, S, m->norm_eps);
         l2norm_eps(Q->conv + kd + (size_t)h * S, S, m->norm_eps);
     }
-    // the delta rule, one value head per iteration (key heads repeat: head h reads key head h % nk)
+    // the delta rule, one value head per iteration (key heads repeat: head h reads key head h % nk).
+    // Per state row: decay by eg, read with k, add the correction delta·k, read with q. Both reads
+    // come from one pass over the old row: (eg·row)·k = eg·(row·k), and
+    // (eg·row + delta·k)·q = eg·(row·q) + delta·(k·q); a second pass writes the new row
     float scale = 1.0f / sqrtf((float)S);
     {
         q4_gdn_loop_t lc = { m, Q, QL, nk, kd, S, scale, beta, alpha, z, core };
@@ -7648,7 +7800,7 @@ static int q4_load(model_t *m, gguf_t *g, const char *arch, int n_ctx) {
     Q->n_kh   = (int)kv_num(g, QK("ssm.group_count"), 0);
     Q->hc     = (int)kv_num(g, QK("hyper_connection.count"), 0);
     Q->lr     = (int)kv_num(g, QK("hyper_connection.low_rank"), 0);
-    if (Q->d_conv <= 0 || Q->hk <= 0 || Q->n_vh <= 0 || Q->n_kh <= 0 || Q->n_vh % Q->n_kh || Q->hc < 2 || Q->lr <= 0) {
+    if (Q->d_conv <= 0 || Q->d_conv > Q4_MAX_CONV + 1 || Q->hk <= 0 || Q->n_vh <= 0 || Q->n_kh <= 0 || Q->n_vh % Q->n_kh || Q->hc < 2 || Q->lr <= 0) {
         fprintf(stderr, "bad qwen4 config: conv=%d state=%d v_heads=%d k_heads=%d hc=%d low_rank=%d\n",
                 Q->d_conv, Q->hk, Q->n_vh, Q->n_kh, Q->hc, Q->lr);
         return -1;
@@ -9255,6 +9407,41 @@ static int test_tokenizer(void) {
         free(ids);
     }
     printf("tokenizer Gemma 4 reply start %s\n", ok ? "OK" : "FAIL");
+    fails += !ok;
+
+    // Qwen 4: the effort turn and an empty <think></think> in every reply, old ones included; other ChatML as before
+    static char *qt[] = { "<|im_start|>", "<|im_end|>", "<think>", "</think>", "system", "user", "assistant", "\n",
+                          "Reasoning\xE2\x96\x81" "effort\xE2\x96\x81is\xE2\x96\x81set\xE2\x96\x81to\xE2\x96\x81off.", "hi", "yo" };   // the space of SentencePiece vocabs
+    static int qy[] = { TOKEN_TYPE_CONTROL, TOKEN_TYPE_CONTROL, TOKEN_TYPE_CONTROL, TOKEN_TYPE_CONTROL, 1, 1, 1, 1, 1, 1, 1 };
+    static const int q_new[] = { 0, 4, 7, 8, 1, 7,  0, 5, 7, 9, 1, 7,  0, 6, 7, 2, 3, 10, 1, 7,  0, 5, 7, 9, 1, 7,  0, 6, 7, 2, 3 };
+    static const int q_old[] = { 0, 5, 7, 9, 1, 7,  0, 6, 7, 10, 1, 7,  0, 5, 7, 9, 1, 7,  0, 6, 7 };
+    static const int q_next[] = { 1, 7, 0, 5, 7, 9, 1, 7, 0, 6, 7, 2, 3 };   // console mode, a later turn
+    static const char *qpl[] = { "{{- '<|im_start|>assistant\n' -}}{{- '<think>\n\n</think>\n\n' -}}",
+                                 "{{- 'Reasoning effort is set to ' + effort + '.' -}}{{- '<think>' -}}{{- '</think>' -}}" };
+    memset(gmap, 0, sizeof(gmap));
+    memset(&t, 0, sizeof(t));
+    t.tokens = qt; t.n_tokens = t.ttype_n = sizeof(qt) / sizeof(qt[0]); t.ttype = qy; t.map = gmap; t.map_cap = 32;
+    for (int i = 0; i < t.n_tokens; i++) tok_map_put(&t, i);
+    for (int b = 0; b < 256; b++) t.byte_tok[b] = -1;
+    t.bos_id = -1;
+    t.tmpl = TMPL_CHATML;
+    msg_t conv[3];
+    for (int i = 0; i < 3; i++) {
+        snprintf(conv[i].role, sizeof(conv[i].role), "%s", i == 1 ? "assistant" : "user");
+        conv[i].content = i == 1 ? "yo" : "hi";
+    }
+    ok = 1;
+    for (int k = 0; k < 2; k++) {
+        t.tmpl_nothink = tmpl_qwen4(qpl[k]);
+        int n = 0, *ids = encode_chat(&t, conv, 3, 0, 0, &n);
+        const int *w = k ? q_new : q_old;
+        if (n != (int)(k ? sizeof(q_new) : sizeof(q_old)) / (int)sizeof(int) || memcmp(ids, w, (size_t)n * sizeof(int)) != 0) ok = 0;
+        free(ids);
+    }
+    int qn = 0, *qi = encode_turn(&t, "hi", 5, &qn);
+    if (qn != (int)(sizeof(q_next) / sizeof(int)) || memcmp(qi, q_next, sizeof(q_next)) != 0) ok = 0;
+    free(qi);
+    printf("tokenizer Qwen 4 reply start %s\n", ok ? "OK" : "FAIL");
     fails += !ok;
     return fails;
 }
