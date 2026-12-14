@@ -4351,7 +4351,8 @@ typedef struct {
     int tmpl;            // TMPL_*
     int tmpl_nl;         // TMPL_PHI3: newline after each role tag and <|end|> (Phi-3/3.5), not in Phi-4-mini
     int tmpl_nothink;    // TMPL_GEMMA4: the reply starts with an empty thought channel (what the template writes
-                         // when thinking is off); without it the model writes one itself, starting with "thought"
+                         // when thinking is off); without it the model writes one itself, starting with "thought".
+                         // TMPL_CHATML: Qwen 4's form of the same, see tmpl_qwen4
     const int *ttype;    // tokenizer.ggml.token_type (may be NULL)
     size_t ttype_n;
     uint16_t byte_cp[256];   // BPE: byte → codepoint (GPT-2 map)
@@ -4572,6 +4573,13 @@ static int tmpl_empty_thought(const char *tmpl) {
     return tmpl && (strstr(tmpl, "<|channel>thought\\n<channel|>") || strstr(tmpl, "<|channel>thought\n<channel|>"));
 }
 
+// Qwen 4's ChatML: a system turn that sets the reasoning effort comes first, and every reply opens with <think>.
+// With the effort off the template closes it right away, which is what we write: </think> is a control token, so
+// the thoughts would otherwise run into the answer. Qwen 3 and 3.5 templates have no effort line and stay as they are
+static int tmpl_qwen4(const char *tmpl) {
+    return tmpl && strstr(tmpl, "Reasoning effort is set to ") && strstr(tmpl, "</think>");
+}
+
 static int tok_load(tok_t *t, gguf_t *g) {
     memset(t, 0, sizeof(*t));
     kv_t *kv = kv_find(g, "tokenizer.ggml.tokens");
@@ -4704,6 +4712,7 @@ static int tok_load(tok_t *t, gguf_t *g) {
     }
     if (t->tmpl == TMPL_PHI4) add_stop_any(t, tok_lookup(t, "<|im_end|>", 10));
     if (t->tmpl == TMPL_GEMMA4) t->tmpl_nothink = tmpl_empty_thought(cts);
+    if (t->tmpl == TMPL_CHATML) t->tmpl_nothink = tmpl_qwen4(cts);
 
     char how[64];
     if (t->mode == TOK_BPE)            snprintf(how, sizeof(how), "BPE merges, pre=%s", t->pre_name);
@@ -5594,16 +5603,31 @@ static int *encode_chat(tok_t *t, msg_t *msgs, int n_msgs, int add_bos, int clos
     switch (t->tmpl) {
     case TMPL_CHATML:
         if (close_prev) { ids_push_special(t, &b, "<|im_end|>"); ids_push_text(t, &b, "\n", NULL); }
+        else if (t->tmpl_nothink) {
+            ids_push_special(t, &b, "<|im_start|>");
+            ids_push_text(t, &b, "system\n", "Reasoning effort is set to off.");
+            ids_push_special(t, &b, "<|im_end|>");
+            ids_push_text(t, &b, "\n", NULL);
+        }
         for (int i = 0; i < n_msgs; i++) {
             char hdr[24];
             snprintf(hdr, sizeof(hdr), "%.15s\n", msgs[i].role);
             ids_push_special(t, &b, "<|im_start|>");
-            ids_push_text(t, &b, hdr, msgs[i].content);
+            if (t->tmpl_nothink && strcmp(msgs[i].role, "assistant") == 0) {
+                ids_push_text(t, &b, hdr, NULL);
+                ids_push_special(t, &b, "<think>");
+                ids_push_special(t, &b, "</think>");
+                ids_push_text(t, &b, msgs[i].content, NULL);
+            } else ids_push_text(t, &b, hdr, msgs[i].content);
             ids_push_special(t, &b, "<|im_end|>");
             ids_push_text(t, &b, "\n", NULL);
         }
         ids_push_special(t, &b, "<|im_start|>");
         ids_push_text(t, &b, "assistant\n", NULL);
+        if (t->tmpl_nothink) {
+            ids_push_special(t, &b, "<think>");
+            ids_push_special(t, &b, "</think>");
+        }
         break;
     case TMPL_LLAMA3:
         if (close_prev) ids_push_special(t, &b, "<|eot_id|>");
@@ -9383,6 +9407,41 @@ static int test_tokenizer(void) {
         free(ids);
     }
     printf("tokenizer Gemma 4 reply start %s\n", ok ? "OK" : "FAIL");
+    fails += !ok;
+
+    // Qwen 4: the effort turn and an empty <think></think> in every reply, old ones included; other ChatML as before
+    static char *qt[] = { "<|im_start|>", "<|im_end|>", "<think>", "</think>", "system", "user", "assistant", "\n",
+                          "Reasoning\xE2\x96\x81" "effort\xE2\x96\x81is\xE2\x96\x81set\xE2\x96\x81to\xE2\x96\x81off.", "hi", "yo" };   // the space of SentencePiece vocabs
+    static int qy[] = { TOKEN_TYPE_CONTROL, TOKEN_TYPE_CONTROL, TOKEN_TYPE_CONTROL, TOKEN_TYPE_CONTROL, 1, 1, 1, 1, 1, 1, 1 };
+    static const int q_new[] = { 0, 4, 7, 8, 1, 7,  0, 5, 7, 9, 1, 7,  0, 6, 7, 2, 3, 10, 1, 7,  0, 5, 7, 9, 1, 7,  0, 6, 7, 2, 3 };
+    static const int q_old[] = { 0, 5, 7, 9, 1, 7,  0, 6, 7, 10, 1, 7,  0, 5, 7, 9, 1, 7,  0, 6, 7 };
+    static const int q_next[] = { 1, 7, 0, 5, 7, 9, 1, 7, 0, 6, 7, 2, 3 };   // console mode, a later turn
+    static const char *qpl[] = { "{{- '<|im_start|>assistant\n' -}}{{- '<think>\n\n</think>\n\n' -}}",
+                                 "{{- 'Reasoning effort is set to ' + effort + '.' -}}{{- '<think>' -}}{{- '</think>' -}}" };
+    memset(gmap, 0, sizeof(gmap));
+    memset(&t, 0, sizeof(t));
+    t.tokens = qt; t.n_tokens = t.ttype_n = sizeof(qt) / sizeof(qt[0]); t.ttype = qy; t.map = gmap; t.map_cap = 32;
+    for (int i = 0; i < t.n_tokens; i++) tok_map_put(&t, i);
+    for (int b = 0; b < 256; b++) t.byte_tok[b] = -1;
+    t.bos_id = -1;
+    t.tmpl = TMPL_CHATML;
+    msg_t conv[3];
+    for (int i = 0; i < 3; i++) {
+        snprintf(conv[i].role, sizeof(conv[i].role), "%s", i == 1 ? "assistant" : "user");
+        conv[i].content = i == 1 ? "yo" : "hi";
+    }
+    ok = 1;
+    for (int k = 0; k < 2; k++) {
+        t.tmpl_nothink = tmpl_qwen4(qpl[k]);
+        int n = 0, *ids = encode_chat(&t, conv, 3, 0, 0, &n);
+        const int *w = k ? q_new : q_old;
+        if (n != (int)(k ? sizeof(q_new) : sizeof(q_old)) / (int)sizeof(int) || memcmp(ids, w, (size_t)n * sizeof(int)) != 0) ok = 0;
+        free(ids);
+    }
+    int qn = 0, *qi = encode_turn(&t, "hi", 5, &qn);
+    if (qn != (int)(sizeof(q_next) / sizeof(int)) || memcmp(qi, q_next, sizeof(q_next)) != 0) ok = 0;
+    free(qi);
+    printf("tokenizer Qwen 4 reply start %s\n", ok ? "OK" : "FAIL");
     fails += !ok;
     return fails;
 }
