@@ -4290,6 +4290,8 @@ typedef struct {
     int add_bos;
     int tmpl;            // TMPL_*
     int tmpl_nl;         // TMPL_PHI3: newline after each role tag and <|end|> (Phi-3/3.5), not in Phi-4-mini
+    int tmpl_nothink;    // TMPL_GEMMA4: the reply starts with an empty thought channel (what the template writes
+                         // when thinking is off); without it the model writes one itself, starting with "thought"
     const int *ttype;    // tokenizer.ggml.token_type (may be NULL)
     size_t ttype_n;
     uint16_t byte_cp[256];   // BPE: byte → codepoint (GPT-2 map)
@@ -4503,6 +4505,13 @@ static int pre_from_name(const char *n, int *whole) {
     return -1;
 }
 
+// Does this Gemma 4 chat template open the reply with an empty thought channel? The larger models' templates do
+// when thinking is off; a template that never writes it is for a model that answers directly.
+// The newline is normally written as an escape (a backslash and an n) inside a template string
+static int tmpl_empty_thought(const char *tmpl) {
+    return tmpl && (strstr(tmpl, "<|channel>thought\\n<channel|>") || strstr(tmpl, "<|channel>thought\n<channel|>"));
+}
+
 static int tok_load(tok_t *t, gguf_t *g) {
     memset(t, 0, sizeof(*t));
     kv_t *kv = kv_find(g, "tokenizer.ggml.tokens");
@@ -4634,6 +4643,7 @@ static int tok_load(tok_t *t, gguf_t *g) {
         add_stop_any(t, tok_lookup(t, "<|end|>", 7));
     }
     if (t->tmpl == TMPL_PHI4) add_stop_any(t, tok_lookup(t, "<|im_end|>", 10));
+    if (t->tmpl == TMPL_GEMMA4) t->tmpl_nothink = tmpl_empty_thought(cts);
 
     char how[64];
     if (t->mode == TOK_BPE)            snprintf(how, sizeof(how), "BPE merges, pre=%s", t->pre_name);
@@ -5611,6 +5621,11 @@ static int *encode_chat(tok_t *t, msg_t *msgs, int n_msgs, int add_bos, int clos
         }
         ids_push_special(t, &b, "<|turn>");
         ids_push_text(t, &b, "model\n", NULL);
+        if (t->tmpl_nothink) {
+            ids_push_special(t, &b, "<|channel>");
+            ids_push_text(t, &b, "thought\n", NULL);
+            ids_push_special(t, &b, "<channel|>");
+        }
         break;
     default: // TMPL_GEMMA — no separate system role: treat it as a user turn
         if (close_prev) { ids_push_special(t, &b, "<end_of_turn>"); ids_push_text(t, &b, "\n", NULL); }
@@ -9219,6 +9234,28 @@ static int test_tokenizer(void) {
         free(ids);
         free(t.merges);
     }
+
+    // Gemma 4: the reply opens with an empty thought channel only when the file's template writes one
+    static char *gt[] = { "<|turn>", "<turn|>", "<|channel>", "<channel|>", "model", "user", "thought", "\n", "hi" };
+    static int gy[] = { TOKEN_TYPE_CONTROL, TOKEN_TYPE_CONTROL, TOKEN_TYPE_CONTROL, TOKEN_TYPE_CONTROL, 1, 1, 1, 1, 1 };
+    static const int want[] = { 0, 5, 7, 8, 1, 7, 0, 4, 7, 2, 6, 7, 3 };
+    uint32_t gmap[32] = { 0 };
+    memset(&t, 0, sizeof(t));
+    t.tokens = gt; t.n_tokens = t.ttype_n = sizeof(gt) / sizeof(gt[0]); t.ttype = gy; t.map = gmap; t.map_cap = 32;
+    for (int i = 0; i < t.n_tokens; i++) tok_map_put(&t, i);
+    for (int b = 0; b < 256; b++) t.byte_tok[b] = -1;
+    t.bos_id = -1;
+    t.tmpl = TMPL_GEMMA4;
+    static const char *tpl[] = { "{{- '<|turn>model\\n' -}}", "{{- '<|turn>model\\n' -}}{{- '<|channel>thought\\n<channel|>' -}}" };
+    ok = 1;
+    for (int k = 0; k < 2; k++) {
+        t.tmpl_nothink = tmpl_empty_thought(tpl[k]);
+        int n = 0, *ids = encode_turn(&t, "hi", 0, &n);
+        if (n != (k ? 13 : 9) || memcmp(ids, want, (size_t)n * sizeof(int)) != 0) ok = 0;
+        free(ids);
+    }
+    printf("tokenizer Gemma 4 reply start %s\n", ok ? "OK" : "FAIL");
+    fails += !ok;
     return fails;
 }
 
