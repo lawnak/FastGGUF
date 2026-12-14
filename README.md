@@ -123,9 +123,12 @@ fastgguf chat     model.gguf [ctx] [--temp 1.0] [--top-k 64] [--top-p 0.95]
 fastgguf serve    model.gguf [model2.gguf ... up to 4] [port 8080] [ctx 4096]
 fastgguf inspect  model.gguf      # architecture, weight types, MoE size
 fastgguf dump     model.gguf      # every metadata key
-fastgguf gpu                      # list GPUs and check OpenCL
+fastgguf gpu                      # list the CPU and the GPUs, check OpenCL
 fastgguf selftest                 # check the math kernels
 ```
+
+`chat` and `serve` also take **`--device`**, which chooses where the model runs (see [GPUs](#gpus)):
+`auto` (default), `cpu`, `gpu`, a GPU number, or `ask` for a menu at start-up.
 
 `ctx` is the context length in tokens (chat default 2048, server default 4096). Chat
 defaults follow Google's Gemma recommendation (temp 1.0, top-k 64, top-p 0.95);
@@ -221,13 +224,30 @@ ROCm SDK needed. Run `fastgguf gpu` to see what it finds.
 
 | GPU | Status |
 |---|---|
-| **NVIDIA** GeForce / RTX / Quadro (any card with a current driver) | supported, used automatically |
-| **AMD** Radeon RX (Adrenalin driver on Windows, ROCm or Mesa rusticl on Linux) | supported, used automatically |
-| **Intel** Arc (discrete) | supported, used automatically |
-| Intel / AMD **integrated** graphics (Iris Xe, UHD, Radeon 680M/780M) | supported, but only with `FASTGGUF_GPU=on` (by default integrated GPUs are skipped, since they share RAM with the CPU) |
+| **NVIDIA** GeForce / RTX / Quadro (any card with a current driver) | supported, used automatically when faster than the CPU |
+| **AMD** Radeon RX (Adrenalin driver on Windows, ROCm or Mesa rusticl on Linux) | supported, used automatically when faster than the CPU |
+| **Intel** Arc (discrete) | supported, used automatically when faster than the CPU |
+| Intel / AMD **integrated** graphics (Iris Xe, UHD, Radeon 680M/780M) | supported, but only with `--device gpu` (by default integrated GPUs are skipped, since they share RAM with the CPU) |
 | Apple GPUs (Metal) | not supported — runs on the CPU |
 
-The best discrete GPU (most VRAM) is picked automatically. Before use, the GPU runs a
+**Choosing between CPU and GPU.** `chat.bat` and `server.bat` ask at start-up; on the command line
+use `--device`:
+
+```
+fastgguf chat model.gguf --device cpu     # CPU only
+fastgguf chat model.gguf --device gpu     # the best GPU, integrated ones included
+fastgguf chat model.gguf --device 1       # GPU number 1 from "fastgguf gpu"
+fastgguf chat model.gguf --device ask     # show a menu and choose
+```
+
+Without `--device` (or with `auto`), fastgguf takes the best discrete GPU (most VRAM), times a few tokens
+on it and on the CPU while loading, and keeps the faster one: a small laptop GPU can be slower than the
+CPU. The result is printed at start-up. The test is skipped, and the GPU used, when the part of the model
+on the GPU is larger than 60 % of the RAM or `FASTGGUF_GPU_LAYERS` is set. `--device` replaces
+`FASTGGUF_GPU` and `FASTGGUF_GPU_DEVICE`. On Windows, a card whose driver does not answer is named at
+start-up instead of being skipped without a word.
+
+Before use, the GPU runs a
 self-check against the CPU; if anything fails, fastgguf silently stays on the CPU.
 
 ![Automatic GPU / CPU split](docs/images/gpu-split.svg)
@@ -394,7 +414,7 @@ themselves, which would flatter prompt lookup, so `tools/bench.py` turns specula
 
 ### Tips for more speed
 
-1. Use a discrete GPU if you have one (it is used automatically).
+1. Use a discrete GPU if you have one (it is used automatically when it is faster than the CPU).
 2. **Q4_K_M** is a good default; **Q4_0** is a bit faster for small models (lower quality).
 3. The release download already picks the best kernels for your CPU; `make` on your own machine
    (`-march=native`) can be a little faster still.
@@ -462,7 +482,7 @@ system message and the latest message are always kept).
 
 | Variable | Values | Effect |
 |---|---|---|
-| `FASTGGUF_GPU` | `auto` (default), `on`, `off` | `auto` uses a discrete GPU only; `on` also uses integrated GPUs; `off` = CPU only |
+| `FASTGGUF_GPU` | `auto` (default), `on`, `off` | `auto` uses a discrete GPU if it is faster than the CPU (timed at load); `on` always uses the GPU, integrated ones too; `off` = CPU only |
 | `FASTGGUF_GPU_DEVICE` | number | pick a GPU from the `fastgguf gpu` list |
 | `FASTGGUF_GPU_MEM` | GB, e.g. `6` | cap how much VRAM is used for weights (default 87.5 % of VRAM) |
 | `FASTGGUF_GPU_LAYERS` | number | put exactly this many layers on the GPU (more than the layer count = also the output head) |
