@@ -15,6 +15,7 @@
 //   fastgguf dump    model.gguf
 //   fastgguf gpu
 //   fastgguf selftest
+// chat and serve also take --device auto|cpu|gpu|<n>|ask (where the model runs; ask = menu at start-up)
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -33,6 +34,9 @@ static int omp_get_max_threads(void) { return 1; }
 
 #if defined(__AVX2__)
 #include <immintrin.h>
+#endif
+#if defined(__x86_64__) || defined(__i386__)
+#include <cpuid.h>
 #endif
 
 // which instruction set this build's kernels use (shown at start-up)
@@ -2007,7 +2011,9 @@ static float dot_f16_row(const uint8_t *row, const float *x, int n) {
 // GPU (OpenCL) — the same code runs on NVIDIA, AMD and Intel
 // loaded dynamically from OpenCL.dll (ships with every GPU driver) — no SDK and no build-time
 // dependency; without a GPU or driver everything simply keeps running on the CPU.
-// Control: FASTGGUF_GPU = auto (default: discrete GPU only) | on (integrated too) | off
+// Control: --device auto|cpu|gpu|<n>|ask on the command line (see device_arg), otherwise
+//          FASTGGUF_GPU = auto (default: a discrete GPU, kept only if it generates faster than the
+//          CPU — see gpu_auto_pick) | on (always, integrated too) | off
 //          FASTGGUF_GPU_DEVICE = device index from the [gpu] list
 // =========================================================================
 
@@ -2021,6 +2027,7 @@ typedef void *cl_platform_id, *cl_device_id, *cl_context, *cl_command_queue,
 #define CL_SUCCESS                    0
 #define CL_DEVICE_TYPE_GPU            (1ULL << 2)
 #define CL_DEVICE_NAME                0x102B
+#define CL_DEVICE_VENDOR_ID           0x1001
 #define CL_DEVICE_GLOBAL_MEM_SIZE     0x101F
 #define CL_DEVICE_MAX_MEM_ALLOC_SIZE  0x1010
 #define CL_DEVICE_HOST_UNIFIED_MEMORY 0x1035
@@ -2200,10 +2207,15 @@ static struct {
     cl_ulong vram, max_alloc, budget;
     uint64_t used;
     int n_offloaded, n_skip_type, n_skip_mem;
+    int forced;             // the GPU was asked for (--device gpu/<n>, FASTGGUF_GPU=on, _DEVICE): no speed test
+    int paused;             // 1 while the auto speed test times the CPU
     char name[100];
 } g_gpu;
 
-typedef struct { cl_device_id dev; char name[100]; cl_ulong mem; int unified; } gpudev_t;
+typedef struct { cl_device_id dev; char name[100]; cl_ulong mem; int unified; cl_uint vendor; } gpudev_t;
+
+// --device: "auto", "cpu", "gpu" or a device index. NULL = not given, the FASTGGUF_GPU* variables decide
+static const char *g_device;
 
 static int gpu_list_devices(gpudev_t *out, int cap) {
     cl_platform_id plats[8];
@@ -2223,10 +2235,82 @@ static int gpu_list_devices(gpudev_t *out, int cap) {
             cl_uint uni = 0;
             cl.GetDeviceInfo(devs[d], CL_DEVICE_HOST_UNIFIED_MEMORY, sizeof(uni), &uni, NULL);
             g->unified = (int)uni;
+            g->vendor = 0;   // PCI vendor id
+            cl.GetDeviceInfo(devs[d], CL_DEVICE_VENDOR_ID, sizeof(g->vendor), &g->vendor, NULL);
             n++;
         }
     }
     return n;
+}
+
+// the discrete GPU with the most memory; an integrated one only if there is no other and
+// allow_integrated is set. -1 = none
+static int gpu_best(const gpudev_t *devs, int n, int allow_integrated) {
+    int pick = -1;
+    for (int i = 0; i < n; i++)
+        if (!devs[i].unified && (pick < 0 || devs[i].mem > devs[pick].mem)) pick = i;
+    if (pick < 0 && allow_integrated)
+        for (int i = 0; i < n; i++)
+            if (pick < 0 || devs[i].mem > devs[pick].mem) pick = i;
+    return pick;
+}
+
+// names the graphics cards Windows knows about whose driver offers no OpenCL device (driver crashed,
+// missing or too old). Without this a broken driver looks as if the PC had no such card
+static void gpu_report_missing(const gpudev_t *devs, int n) {
+#ifdef _WIN32
+    static const struct { const char *pci; cl_uint id; } vendors[] = {
+        { "PCI\\VEN_10DE", 0x10DE }, { "PCI\\VEN_1002", 0x1002 }, { "PCI\\VEN_8086", 0x8086 } };
+    // the configuration manager, loaded at runtime like OpenCL so the build needs no extra library
+    HMODULE h = LoadLibraryExA("cfgmgr32.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!h) return;
+    DWORD (WINAPI *list_size)(ULONG *, const char *, ULONG);
+    DWORD (WINAPI *list)(const char *, char *, ULONG, ULONG);
+    DWORD (WINAPI *locate)(DWORD *, char *, ULONG);
+    DWORD (WINAPI *prop)(DWORD, ULONG, ULONG *, void *, ULONG *, ULONG);
+    *(void **)&list_size = (void *)GetProcAddress(h, "CM_Get_Device_ID_List_SizeA");
+    *(void **)&list = (void *)GetProcAddress(h, "CM_Get_Device_ID_ListA");
+    *(void **)&locate = (void *)GetProcAddress(h, "CM_Locate_DevNodeA");
+    *(void **)&prop = (void *)GetProcAddress(h, "CM_Get_DevNode_Registry_PropertyA");
+    const char *display = "{4d36e968-e325-11ce-bfc1-08002be10318}";   // the "Display adapters" class
+    const ULONG flags = 0x100 | 0x200;                                // present devices, filter = class
+    ULONG len = 0;
+    char *ids = NULL;
+    if (list_size && list && locate && prop && list_size(&len, display, flags) == 0 && len > 1 &&
+        (ids = (char *)calloc(1, (size_t)len + 2)) != NULL && list(display, ids, len, flags) == 0) {
+        for (char *id = ids; *id; id += strlen(id) + 1) {
+            for (int v = 0; v < 3; v++) {
+                if (strncmp(id, vendors[v].pci, strlen(vendors[v].pci)) != 0) continue;
+                int seen = 0;
+                for (int i = 0; i < n; i++) seen |= devs[i].vendor == vendors[v].id;
+                DWORD node = 0;
+                char name[200] = {0};
+                ULONG nlen = sizeof(name) - 1;
+                if (seen || locate(&node, id, 0) != 0 || prop(node, 1, NULL, name, &nlen, 0) != 0) continue;
+                printf("[gpu] %s is installed but its driver does not answer (no OpenCL) - "
+                       "restart the PC or reinstall the graphics driver\n", name);
+            }
+        }
+    }
+    free(ids);
+    FreeLibrary(h);
+#else
+    (void)devs; (void)n;
+#endif
+}
+
+static void gpu_print_device(const char *prefix, int i, const gpudev_t *d) {
+    printf("%s%d: %s (%s, %llu MB)\n", prefix, i, d->name, d->unified ? "integrated" : "discrete",
+           (unsigned long long)(d->mem >> 20));
+}
+
+static int is_index(const char *s) { return *s && strspn(s, "0123456789") == strlen(s) && strlen(s) < 4; }
+
+// was the GPU asked for by hand? (for models that only run on the CPU)
+static int gpu_requested(void) {
+    if (g_device) return strcmp(g_device, "gpu") == 0 || is_index(g_device);
+    const char *e = getenv("FASTGGUF_GPU");
+    return e && (!strcmp(e, "on") || !strcmp(e, "1") || !strcmp(e, "force") || !strcmp(e, "gpu"));
 }
 
 // float → fp16 (self-check only)
@@ -2312,12 +2396,18 @@ static int gpu_selfcheck(void) {
     return fail ? -1 : 0;
 }
 
-// mode 0: normal (respects FASTGGUF_GPU) — mode 1: probe (ignores off and accepts integrated)
+// mode 0: normal (respects --device / FASTGGUF_GPU) — mode 1: probe (ignores off and accepts integrated)
 static void fg_gpu_init_ex(int mode) {
     if (g_gpu.state != 0) return;
     g_gpu.state = -1;
 
     const char *env = getenv("FASTGGUF_GPU");
+    const char *devenv = getenv("FASTGGUF_GPU_DEVICE");
+    if (g_device) {     // the command line replaces both variables
+        int idx = is_index(g_device);
+        devenv = idx ? g_device : NULL;
+        env = idx ? NULL : g_device;
+    }
     int force_on = mode == 1;
     if (mode == 0 && env) {
         if (!strcmp(env, "off") || !strcmp(env, "0") || !strcmp(env, "cpu") || !strcmp(env, "none"))
@@ -2325,37 +2415,30 @@ static void fg_gpu_init_ex(int mode) {
         if (!strcmp(env, "on") || !strcmp(env, "1") || !strcmp(env, "force") || !strcmp(env, "gpu"))
             force_on = 1;
     }
-    const char *devenv = getenv("FASTGGUF_GPU_DEVICE");
     int want_idx = devenv ? atoi(devenv) : -1;
     if (want_idx >= 0) force_on = 1;
+    g_gpu.forced = force_on;   // asked for explicitly: model_load keeps the GPU without timing it
 
     if (cl_load_runtime() != 0) {
         if (force_on) fprintf(stderr, "[gpu] OpenCL runtime not found - staying on CPU\n");
+        if (force_on) gpu_report_missing(NULL, 0);
         return;
     }
     gpudev_t devs[16];
     int n = gpu_list_devices(devs, 16);
     if (n == 0) {
         if (force_on) fprintf(stderr, "[gpu] no OpenCL GPU found - staying on CPU\n");
+        if (force_on) gpu_report_missing(NULL, 0);
         return;
     }
-    for (int i = 0; i < n; i++)
-        printf("[gpu] device %d: %s (%s, %llu MB)\n", i, devs[i].name,
-               devs[i].unified ? "integrated" : "discrete",
-               (unsigned long long)(devs[i].mem >> 20));
+    for (int i = 0; i < n; i++) gpu_print_device("[gpu] device ", i, &devs[i]);
+    gpu_report_missing(devs, n);
 
-    int pick = -1;
-    if (want_idx >= 0 && want_idx < n) pick = want_idx;
-    else {
-        for (int i = 0; i < n; i++)     // preference: discrete GPU with the most memory
-            if (!devs[i].unified && (pick < 0 || devs[i].mem > devs[pick].mem)) pick = i;
-        if (pick < 0 && force_on)       // no discrete GPU — integrated only when explicitly requested
-            for (int i = 0; i < n; i++)
-                if (pick < 0 || devs[i].mem > devs[pick].mem) pick = i;
-        if (pick < 0) {
-            printf("[gpu] only integrated GPU found - staying on CPU (set FASTGGUF_GPU=on to use it)\n");
-            return;
-        }
+    // without a discrete GPU an integrated one is used only when explicitly requested
+    int pick = want_idx >= 0 && want_idx < n ? want_idx : gpu_best(devs, n, force_on);
+    if (pick < 0) {
+        printf("[gpu] only integrated GPU found - staying on CPU (--device gpu uses it)\n");
+        return;
     }
 
     cl_int err = 0;
@@ -2467,8 +2550,28 @@ static int fg_gpu_matvec(tensor_t *t, const float *x, float *out) {
                              x, out, cols, rows);
 }
 
+// "Intel(R) Core(TM) i5-1135G7 @ 2.40GHz (8 threads)"
+static void print_cpu(const char *prefix) {
+    char name[49] = "CPU";
+#if defined(__x86_64__) || defined(__i386__)
+    unsigned r[12];
+    if (__get_cpuid_max(0x80000000u, NULL) >= 0x80000004u) {
+        for (unsigned i = 0; i < 3; i++)
+            __get_cpuid(0x80000002u + i, &r[i * 4], &r[i * 4 + 1], &r[i * 4 + 2], &r[i * 4 + 3]);
+        memcpy(name, r, 48);
+        name[48] = 0;
+    }
+#endif
+    const char *p = name;
+    while (*p == ' ') p++;
+    size_t len = strlen(p);
+    while (len && p[len - 1] == ' ') len--;
+    printf("%s%.*s (%d threads)\n", prefix, (int)len, p, omp_get_max_threads());
+}
+
 // console probe: fastgguf-console gpu — returns 0 if the GPU is actually ready
 static int cmd_gpuinfo(void) {
+    print_cpu("[cpu] ");
     fg_gpu_init_ex(1);
     if (g_gpu.state == 1) { printf("[gpu] READY: %s\n", g_gpu.name); return 0; }
     printf("[gpu] no usable GPU - CPU only\n");
@@ -2829,10 +2932,24 @@ static void *alloc_weights(size_t n) {
 #endif
 }
 
+static void free_weights(const void *p) {
+#ifdef _WIN32
+    _aligned_free((void *)p);
+#else
+    free((void *)p);
+#endif
+}
+
+// is this tensor multiplied on the GPU right now? (not while the auto speed test times the CPU)
+static inline int on_gpu(const tensor_t *t) {
+    return t->gpu && g_gpu.state == 1 && !g_gpu.paused;
+}
+
 // repack one tensor if it qualifies (Q4_K or Q4_0 matrix on the CPU, rows a multiple of 8); returns
-// the bytes used
-static uint64_t repack_tensor(tensor_t *t) {
-    if (!t || t->rp || t->gpu || t->n_dims != 2 || t->ne[1] % 8) return 0;
+// the bytes used. A tensor on the GPU is not multiplied on the CPU, except while the auto speed test
+// times the CPU (include_gpu): then it needs the CPU layout too, and the loser's copy is freed
+static uint64_t repack_tensor(tensor_t *t, int include_gpu) {
+    if (!t || t->rp || (t->gpu && !include_gpu) || t->n_dims != 2 || t->ne[1] % 8) return 0;
     int q4k = t->type == T_Q4_K && t->ne[0] % 256 == 0, q40 = t->type == T_Q4_0 && t->ne[0] % 32 == 0;
     if (!q4k && !q40) return 0;
     int nb = (int)(t->ne[0] / (q4k ? 256 : 32));
@@ -2913,7 +3030,8 @@ static int matvec_multi(int n, tensor_t *const *t, const float *x, float *const 
     int nf = 0;
     for (int i = 0; i < n; i++) {
         if (!t[i]) continue;
-        if (n <= 4 && t[i]->rp && (nf == 0 || (t[i]->ne[0] == f[0]->ne[0] && t[i]->type == f[0]->type))) {
+        if (n <= 4 && t[i]->rp && !on_gpu(t[i]) &&
+            (nf == 0 || (t[i]->ne[0] == f[0]->ne[0] && t[i]->type == f[0]->type))) {
             f[nf] = t[i]; fo[nf++] = out[i];
         } else if (matvec(t[i], x, out[i]) != 0) return -1;
     }
@@ -3160,7 +3278,7 @@ static void mv_q40_loop(void *ctx, int64_t p0, int64_t p1) {
 
 static int matvec(tensor_t *t, const float *x, float *out) {
     // weights uploaded to the GPU are multiplied there — any failure disables the GPU and continues on the CPU
-    if (t->gpu && g_gpu.state == 1) {
+    if (on_gpu(t)) {
         if (fg_gpu_matvec(t, x, out) == 0) return 0;
         fprintf(stderr, "[gpu] matvec failed on %s - falling back to CPU\n", t->name);
         g_gpu.state = -1;
@@ -3782,7 +3900,7 @@ static void tile_loop(void *ctx, int64_t i0, int64_t i1) {
 // and multiplied with all nb inputs while it is still in cache (prompt processing)
 static int matmul(tensor_t *t, const float *X, int ldx, float *Y, int ldy, int nb) {
     if (nb == 1) return matvec(t, X, Y);
-    if (t->gpu && g_gpu.state == 1) {
+    if (on_gpu(t)) {
         for (int b = 0; b < nb; b++)
             if (matvec(t, X + (size_t)b * ldx, Y + (size_t)b * ldy) != 0) return -1;
         return 0;
@@ -3857,7 +3975,7 @@ static int matmul_multi(int n, tensor_t *const *t, const float *X, int ldx, floa
                         const int *ldy, int nb) {
     int fuse = n <= 4 && nb > 1 && nb <= RP_SMALL;
     for (int i = 0; i < n && fuse; i++)
-        fuse = t[i] && t[i]->rp && !(t[i]->gpu && g_gpu.state == 1) &&
+        fuse = t[i] && t[i]->rp && !on_gpu(t[i]) &&
                t[i]->type == t[0]->type && t[i]->ne[0] == t[0]->ne[0];
     if (fuse) { matmul_rp_small(n, t, X, ldx, Y, ldy, nb); return 0; }
     for (int i = 0; i < n; i++)
@@ -5993,6 +6111,8 @@ typedef struct {
     int kq_stride[MAX_LAYERS], vq_stride[MAX_LAYERS]; // bytes per position (all heads)
     float *dbg_q, *dbg_o, *dbg_scores; // debug mode only
 
+    int n_gpu;     // weight matrices of this model in VRAM
+
     // track the tokens resident in the cache (to reuse the prefix between requests)
     int *seq_ids;  // tokens at positions 0..seq_len-1
     int seq_len;
@@ -6068,6 +6188,8 @@ static int exps_shape_ok(const tensor_t *t, int cols, int rows, int n) {
 }
 
 static double now_sec(void);
+static void gpu_auto_pick(model_t *m);
+static int gpu_fits_ram(uint64_t gpu_bytes);
 static int q4_load(model_t *m, gguf_t *g, const char *arch, int n_ctx);
 static float *q4_forward(model_t *m, int token, int pos);
 
@@ -6567,6 +6689,7 @@ static int model_load(model_t *m, gguf_t *g, int n_ctx) {
     // the first layers that fit go on the GPU and the rest stay on the CPU.
     // FASTGGUF_GPU_LAYERS=N sets the layer count manually (N > layer count = include the output head)
     fg_gpu_init();
+    int gpu_auto = 0;   // time the GPU against the CPU below and keep the faster
     if (g_gpu.state == 1) {
         uint64_t used0 = g_gpu.used;
         int n0 = g_gpu.n_offloaded, st0 = g_gpu.n_skip_type, sm0 = g_gpu.n_skip_mem;
@@ -6604,9 +6727,17 @@ static int model_load(model_t *m, gguf_t *g, int n_ctx) {
         if (st + sm > 0)
             printf("[gpu] %d tensors stay on CPU (%d unsupported type, %d vram full)\n",
                    st + sm, st, sm);
+        m->n_gpu = g_gpu.n_offloaded - n0;
+        // a GPU asked for explicitly (--device gpu/<n>, FASTGGUF_GPU=on, _DEVICE, _LAYERS) is used as it is
+        gpu_auto = m->n_gpu > 0 && !g_gpu.forced && !lenv;
+        if (gpu_auto && !gpu_fits_ram(g_gpu.used - used0)) {
+            printf("[gpu] auto: the model is too large for this PC's RAM - using the GPU without a speed test\n");
+            gpu_auto = 0;
+        }
     }
 
     // CPU weights: Q4_K and Q4_0 matrices re-arranged 8 rows side by side for the generation kernels
+    // (also those on the GPU while it is being timed, so the CPU is measured as it will really run)
     const char *rpenv = getenv("FASTGGUF_REPACK");
     if (!rpenv || strcmp(rpenv, "0") != 0) {
         double t0 = now_sec();
@@ -6615,13 +6746,14 @@ static int model_load(model_t *m, gguf_t *g, int n_ctx) {
         for (int i = 0; i < m->n_layer; i++) {
             layer_t *L = &m->layers[i];
             tensor_t *ts[7] = { L->wq, L->wk, L->wv, L->wo, L->ffn_gate, L->ffn_up, L->ffn_down };
-            for (int j = 0; j < 7; j++) { uint64_t b = repack_tensor(ts[j]); rbytes += b; nrp += b > 0; }
+            for (int j = 0; j < 7; j++) { uint64_t b = repack_tensor(ts[j], gpu_auto); rbytes += b; nrp += b > 0; }
         }
-        uint64_t b = repack_tensor(m->output); rbytes += b; nrp += b > 0;
+        uint64_t b = repack_tensor(m->output, gpu_auto); rbytes += b; nrp += b > 0;
         if (nrp)
             printf("[repack] %d Q4_K / Q4_0 tensors (%.0f MB) arranged for the 8-row kernel in %.1fs\n",
                    nrp, rbytes / 1048576.0, now_sec() - t0);
     }
+    if (gpu_auto) gpu_auto_pick(m);
 
     int nswa = 0;
     for (int i = 0; i < m->n_layer; i++) nswa += m->is_swa[i];
@@ -7765,6 +7897,7 @@ static tensor_t *mat_n(gguf_t *g, const char *name, int cols, int64_t rows, int 
 }
 
 static int q4_load(model_t *m, gguf_t *g, const char *arch, int n_ctx) {
+    if (gpu_requested()) printf("[gpu] %s models run on the CPU only - the GPU is not used\n", arch);
     char key[160], nm[160];
 #define QK(fmt) (snprintf(key, sizeof(key), "%s." fmt, arch), key)
     q4_t *Q = (q4_t *)calloc(1, sizeof(q4_t));
@@ -8102,9 +8235,9 @@ static int q4_load(model_t *m, gguf_t *g, const char *arch, int n_ctx) {
                                  QL->qkvz, QL->qkv, QL->z, QL->ssm_out, QL->idx_q, QL->idx_k,
                                  QL->hc_dinj[0], QL->hc_dinj[1], QL->hc_up[0], QL->hc_up[1],
                                  QL->hc_down[0], QL->hc_down[1], QL->ple_value };
-            for (int j = 0; j < 20; j++) { uint64_t b = repack_tensor(ts[j]); rbytes += b; nrp += b > 0; }
+            for (int j = 0; j < 20; j++) { uint64_t b = repack_tensor(ts[j], 0); rbytes += b; nrp += b > 0; }
         }
-        uint64_t b = repack_tensor(m->output); rbytes += b; nrp += b > 0;
+        uint64_t b = repack_tensor(m->output, 0); rbytes += b; nrp += b > 0;
         if (nrp)
             printf("[repack] %d Q4_K / Q4_0 tensors (%.0f MB) arranged for the 8-row kernel in %.1fs\n",
                    nrp, rbytes / 1048576.0, now_sec() - t0);
@@ -8844,7 +8977,7 @@ static int spec_limit(model_t *m) {
     if (k <= 0 || (be && (strcmp(be, "0") == 0 || strcmp(be, "off") == 0))) return 0;
     // the batched path is needed, and it only pays off where small batches are cheap: not on the GPU
     // (one token at a time there) and not for MoE (each token reads its own experts)
-    if (m->n_ple > 0 || m->kvq == 2 || m->n_expert > 0 || m->q4 || (g_gpu.state == 1 && g_gpu.n_offloaded > 0)) return 0;
+    if (m->n_ple > 0 || m->kvq == 2 || m->n_expert > 0 || m->q4 || (g_gpu.state == 1 && m->n_gpu > 0)) return 0;
     if (batch_alloc(m) != 0) return 0;
     return k;
 }
@@ -8981,6 +9114,82 @@ static int gen_finish(gen_t *g) {
     g->hist[pos] = p;
     *g->pos = pos + 1;
     return 0;
+}
+
+// =========================================================================
+// --device auto (the default): GPU or CPU, whichever generates faster on this machine.
+// The GPU path sends every matrix product to the card and waits for it (~170 round trips per token
+// for a 24-layer model), and prompts go through it token by token, so a small GPU or a small model
+// can be far slower than the CPU — an MX450 was 3x slower than a 4-core laptop CPU at generation and
+// 8x slower on prompts. model_load uploads the weights, then times a few tokens both ways and keeps
+// the faster; the GPU has to win by a margin (FG_GPU_AUTO_RATIO), because prompts and speculative
+// decoding run better on the CPU. --device gpu skips the test and always uses the GPU.
+// =========================================================================
+
+#ifndef FG_GPU_AUTO_RATIO
+#define FG_GPU_AUTO_RATIO 0.9   // keep the GPU only if a token takes < 90% of the CPU's time
+#endif
+
+// the speed test also needs the GPU's weights in RAM. On a PC with much more VRAM than RAM that would
+// swap for minutes, and the CPU would lose anyway: test only if they fit in 60% of the RAM
+static int gpu_fits_ram(uint64_t gpu_bytes) {
+    uint64_t ram = 0;
+#ifdef _WIN32
+    MEMORYSTATUSEX ms;
+    ms.dwLength = sizeof(ms);
+    if (GlobalMemoryStatusEx(&ms)) ram = ms.ullTotalPhys;
+#elif defined(_SC_PHYS_PAGES)
+    long pages = sysconf(_SC_PHYS_PAGES), psize = sysconf(_SC_PAGESIZE);
+    if (pages > 0 && psize > 0) ram = (uint64_t)pages * (uint64_t)psize;
+#endif
+    return ram == 0 || gpu_bytes < ram / 10 * 6;
+}
+
+// seconds per generated token: a warm-up token (first use of the kernels and caches), then a few
+// timed ones at the next positions — fewer for a large model so the test stays short. -1 on failure
+static double time_forward(model_t *m) {
+    double t0 = now_sec();
+    if (!forward(m, 0, 0)) return -1.0;
+    double w = now_sec() - t0;
+    int n = w < 0.25 ? 4 : w < 1.0 ? 2 : 1;
+    t0 = now_sec();
+    for (int i = 1; i <= n; i++)
+        if (!forward(m, 0, i)) return -1.0;
+    return (now_sec() - t0) / n;
+}
+
+// frees the copy of one matrix that the loser of the speed test would have used
+static void gpu_auto_free(model_t *m, tensor_t *t, int use_gpu) {
+    if (!t || !t->gpu) return;
+    if (use_gpu) {
+        if (t->rp) { free_weights(t->rp); t->rp = NULL; }
+    } else {
+        cl.ReleaseMemObject((cl_mem)t->gpu);
+        t->gpu = NULL;
+        g_gpu.used -= t->nbytes;
+        g_gpu.n_offloaded--;
+        m->n_gpu--;                 // 0 at the end: speculative decoding is possible again (spec_limit)
+    }
+}
+
+static void gpu_auto_pick(model_t *m) {
+    double tg = time_forward(m);
+    g_gpu.paused = 1;               // the same tokens with every matrix on the CPU
+    double tc = time_forward(m);
+    g_gpu.paused = 0;               // (the test tokens are no conversation: seq_len stayed 0)
+    int use_gpu = g_gpu.state == 1 && tg > 0 && (tc <= 0 || tg < FG_GPU_AUTO_RATIO * tc);
+    printf("[gpu] auto: %.1f ms/token on %s, %.1f ms/token on the CPU -> using the %s\n",
+           tg * 1e3, g_gpu.name, tc * 1e3, use_gpu ? "GPU" : "CPU (--device gpu forces the GPU)");
+    // the matrices model_load uploaded. Not g->tensors: the Q/K/V and gate/up parts of Phi-3's fused
+    // tensors are views of their own (tensor_view_rows) that the file's list does not contain
+    for (int i = 0; i < m->n_layer; i++) {
+        layer_t *L = &m->layers[i];
+        tensor_t *ts[9] = { L->wq, L->wk, L->wv, L->wo, L->ffn_gate, L->ffn_up,
+                            L->ffn_down, L->ple_inp_gate, L->ple_proj };
+        for (int j = 0; j < 9; j++) gpu_auto_free(m, ts[j], use_gpu);
+    }
+    gpu_auto_free(m, m->ple_model_proj, use_gpu);
+    gpu_auto_free(m, m->output, use_gpu);
 }
 
 // =========================================================================
@@ -11245,6 +11454,92 @@ static void common_init(int *argc, char ***argv) {
     fp16_init();
 }
 
+// is someone there to answer a question? (not when started by a script, a service or a pipe)
+static int is_interactive(void) {
+#ifdef _WIN32
+    DWORD mode;
+    return GetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), &mode) && GetConsoleMode(GetStdHandle(STD_OUTPUT_HANDLE), &mode);
+#else
+    return isatty(0) && isatty(1);
+#endif
+}
+
+// --device ask: list the CPU and the GPUs and let the user pick
+static const char *device_menu(const gpudev_t *devs, int n) {
+    static char choice[8];
+    int best = gpu_best(devs, n, 0);
+    printf("\nWhere should the model run?\n");
+    print_cpu("  c: ");
+    for (int i = 0; i < n; i++) gpu_print_device("  ", i, &devs[i]);
+    gpu_report_missing(devs, n);
+    for (;;) {
+        printf("Type c or a number, or just press Enter for automatic (%s%s): ",
+               best >= 0 ? "the faster of the CPU and " : "CPU", best >= 0 ? devs[best].name : "");
+        fflush(stdout);
+        char *line = read_line();
+        if (!line) { printf("\n"); return "auto"; }
+        char *p = line;
+        while (*p == ' ') p++;
+        size_t len = strlen(p);
+        while (len && p[len - 1] == ' ') p[--len] = 0;
+        const char *r = NULL;
+        if (len == 0 || strcmp(p, "auto") == 0) r = "auto";
+        else if (strcmp(p, "c") == 0 || strcmp(p, "C") == 0 || strcmp(p, "cpu") == 0) r = "cpu";
+        else if (strcmp(p, "gpu") == 0) r = "gpu";
+        else if (is_index(p) && atoi(p) < n) { snprintf(choice, sizeof(choice), "%d", atoi(p)); r = choice; }
+        free(line);
+        if (r) return r;
+    }
+}
+
+// takes "--device <value>" out of the arguments (so the rest is parsed as before) and sets g_device.
+// Returns 1 for a value that cannot be used: running somewhere else than asked would go unnoticed
+static int device_arg(int *argc, char **argv) {
+    const char *v = NULL;
+    for (int i = 1; i < *argc; ) {
+        if (strcmp(argv[i], "--device") != 0) { i++; continue; }
+        if (i + 1 >= *argc) { printf("missing value for --device (auto, cpu, gpu, a GPU number or ask)\n"); return 1; }
+        v = argv[i + 1];
+        *argc -= 2;
+        for (int j = i; j < *argc; j++) argv[j] = argv[j + 2];
+        argv[*argc] = NULL;
+    }
+    if (!v) return 0;
+    int ask = strcmp(v, "ask") == 0;
+    if (strcmp(v, "auto") == 0 || strcmp(v, "cpu") == 0) { g_device = v; return 0; }
+    if (!ask && strcmp(v, "gpu") != 0 && !is_index(v)) {
+        printf("unknown --device %s (auto, cpu, gpu, a GPU number from \"fastgguf gpu\", or ask)\n", v);
+        return 1;
+    }
+    // the variables already answer the question; without a terminal nobody can
+    if (ask && (getenv("FASTGGUF_GPU") || getenv("FASTGGUF_GPU_DEVICE") || !is_interactive())) return 0;
+
+    gpudev_t devs[16];
+    int n = cl_load_runtime() == 0 ? gpu_list_devices(devs, 16) : 0;
+    if (ask) {
+        if (n > 0) g_device = device_menu(devs, n);
+        else {
+            gpu_report_missing(NULL, 0);
+            print_cpu("No usable GPU found - running on the CPU: ");
+            g_device = "cpu";
+        }
+        return 0;
+    }
+    if (n == 0 || (is_index(v) && atoi(v) >= n)) {
+        printf(n == 0 ? "--device %s: no usable GPU found (--device cpu runs on the CPU)\n"
+                      : "--device %s: there is no such GPU. Available:\n", v);
+        for (int i = 0; i < n; i++) gpu_print_device("  ", i, &devs[i]);
+        gpu_report_missing(devs, n);
+        return 1;
+    }
+    g_device = v;
+    return 0;
+}
+
+#define DEVICE_HELP \
+    "  device: --device auto (default: a discrete GPU if it is faster than the CPU, timed at load)\n" \
+    "          --device cpu | gpu | <n> (GPU number from the \"gpu\" command) | ask (menu at start-up)\n"
+
 // chat options after the path: positional [ctx] then --temp/--top-k/... — returns 0, or 1 on error
 MAYBE_UNUSED static int parse_chat_args(char **argv, int from, int argc, int *ctx, int *max_tokens, sampler_t *smp) {
     for (int i = from; i < argc; i++) {
@@ -11295,6 +11590,7 @@ static int parse_serve_args(char **argv, int from, int argc,
 // server-only build: fastgguf-server.exe <model.gguf> [model2.gguf ...] [port] [ctx]
 int FG_MAIN_SERVER(int argc, char **argv) {
     common_init(&argc, &argv);
+    if (device_arg(&argc, argv) != 0) return 1;
     char *paths[MAX_MODELS];
     int port = 8080, ctx = 4096;
     if (argc == 2 && strcmp(argv[1], "gpu") == 0) return cmd_gpuinfo();
@@ -11303,7 +11599,8 @@ int FG_MAIN_SERVER(int argc, char **argv) {
         printf("Usage: fastgguf-server <model.gguf> [model2.gguf ... up to %d] [port] [ctx]\n"
                "       fastgguf-server gpu            list GPUs / check OpenCL support\n"
                "  defaults: port 8080, ctx 4096\n"
-               "  GPU: uses a discrete NVIDIA/AMD GPU automatically when present (OpenCL).\n"
+               DEVICE_HELP
+               "  GPU: uses a discrete NVIDIA/AMD GPU (OpenCL) when it generates faster than the CPU.\n"
                "       models bigger than VRAM are split: first layers on GPU, rest on CPU.\n"
                "       FASTGGUF_GPU=on|off|auto  FASTGGUF_GPU_DEVICE=<n>\n"
                "       FASTGGUF_GPU_MEM=<GB>     cap GPU weight memory (e.g. 14)\n"
@@ -11327,13 +11624,15 @@ int FG_MAIN_SERVER(int argc, char **argv) {
 // console build: fastgguf-console.exe <model.gguf> [ctx]  (or inspect/dump/selftest)
 int FG_MAIN_CONSOLE(int argc, char **argv) {
     common_init(&argc, &argv);
+    if (device_arg(&argc, argv) != 0) return 1;
     if (argc < 2) {
         printf("Usage: fastgguf-console <model.gguf> [ctx] [options]   terminal chat\n"
                "       fastgguf-console inspect <model.gguf>\n"
                "       fastgguf-console dump    <model.gguf>\n"
                "       fastgguf-console selftest\n"
                "       fastgguf-console gpu                    list GPUs / check OpenCL support\n"
-               "  GPU: uses a discrete NVIDIA/AMD GPU automatically when present (OpenCL).\n"
+               DEVICE_HELP
+               "  GPU: uses a discrete NVIDIA/AMD GPU (OpenCL) when it generates faster than the CPU.\n"
                "       models bigger than VRAM are split: first layers on GPU, rest on CPU.\n"
                "       FASTGGUF_GPU=on|off|auto  FASTGGUF_GPU_DEVICE=<n>\n"
                "       FASTGGUF_GPU_MEM=<GB>     cap GPU weight memory (e.g. 14)\n"
@@ -11358,12 +11657,14 @@ int FG_MAIN_CONSOLE(int argc, char **argv) {
 
 int FG_MAIN_FULL(int argc, char **argv) {
     common_init(&argc, &argv);
+    if (device_arg(&argc, argv) != 0) return 1;
 
     if (argc < 2) {
         printf("Usage: fastgguf <chat|serve|inspect|dump|gpu|selftest> <model.gguf> [...]\n"
                "  chat:  fastgguf chat model.gguf [ctx] [options]\n"
                "  serve: fastgguf serve model1.gguf [model2.gguf ...] [port 8080] [ctx 4096]\n"
                CHAT_OPTIONS_HELP
+               DEVICE_HELP
                "  GPU: FASTGGUF_GPU=on|off|auto  FASTGGUF_GPU_DEVICE=<n>  FASTGGUF_GPU_MEM=<GB>\n"
                "       FASTGGUF_GPU_LAYERS=<n>\n"
                "  KV:  FASTGGUF_KV=turbo|turbo8|turbo4|turbo2   TurboQuant KV cache\n");
