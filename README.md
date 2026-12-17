@@ -120,7 +120,8 @@ On Windows, **drag one or more `.gguf` files onto `server.bat`** — the browser
 ```
 fastgguf chat     model.gguf [ctx] [--temp 1.0] [--top-k 64] [--top-p 0.95]
                   [--repeat-penalty 1.0] [--repeat-last-n 64] [--max-tokens 512] [--seed N]
-fastgguf serve    model.gguf [model2.gguf ... up to 4] [port 8080] [ctx 4096]
+                  [--think off|low|high|xhigh]
+fastgguf serve    model.gguf [model2.gguf ... up to 4] [port 8080] [ctx 4096] [--think off]
 fastgguf inspect  model.gguf      # architecture, weight types, MoE size
 fastgguf dump     model.gguf      # every metadata key
 fastgguf gpu                      # list the CPU and the GPUs, check OpenCL
@@ -129,6 +130,13 @@ fastgguf selftest                 # check the math kernels
 
 `chat` and `serve` also take **`--device`**, which chooses where the model runs (see [GPUs](#gpus)):
 `auto` (default), `cpu`, `gpu`, a GPU number, or `ask` for a menu at start-up.
+
+**`--think off|low|high|xhigh`** sets the reasoning effort of models that have one (Qwen 4; other
+models ignore it). `off` (the default) answers directly; with the others the model first writes its
+thoughts, then the answer. In the terminal chat the thoughts come under `[thinking]` and the answer
+under `[answer]`, and `/think high` (or another effort) changes it and starts a new conversation.
+Thinking needs many more tokens: raise `--max-tokens` (or `--max-tokens 0`), or the reply may stop
+before the answer.
 
 `ctx` is the context length in tokens (chat default 2048, server default 4096). Chat
 defaults follow Google's Gemma recommendation (temp 1.0, top-k 64, top-p 0.95);
@@ -162,8 +170,9 @@ Qwen2 MoE (shared experts), GPT-OSS, vision/multimodal projectors, embedding mod
 
 **Qwen 4 notes.** The math follows llama.cpp's `qwen4exp` implementation; on small random-weight
 test models (`tools/synth_qwen4.py`) fastgguf's logits match llama.cpp's to about 1e-5. The
-real Qwen4-35B-A3B (Q2_K, single file) loads and answers sensibly in English and Arabic. It answers
-directly, without the thinking phase (the template's "reasoning effort off"). Images and the MTP
+real Qwen4-35B-A3B (Q2_K, single file) loads and answers sensibly in English and Arabic. By default it
+answers directly, without the thinking phase (the template's "reasoning effort off"); `--think`, `/think`
+or the API's `reasoning_effort` turn thinking on. Images and the MTP
 (multi-token prediction) head are ignored. Prompts are read in batches of up to 256 tokens; on a test model with the same
 per-token work as Qwen 4 35B-A3B (random weights, 48 layers, 64 instead of 256 experts so it fits
 in 15 GB) and 4 CPU cores, fastgguf read a 512-token prompt at 50–53 tok/s and llama.cpp at
@@ -472,6 +481,12 @@ for chunk in stream:
 | `top_k`, `top_p` | 40, 0.95 | sampling filters |
 | `repeat_penalty`, `repeat_last_n` | 1.1, 64 | discourage repetition |
 | `seed` | random | fixed seed = same reply |
+| `reasoning_effort` | `--think` (`off`) | `off`, `low`, `high` or `xhigh`, for models that have one (Qwen 4) |
+
+With a reasoning effort, the model's thoughts come apart from the answer, as `reasoning_content`
+(in `message` or in each stream chunk's `delta`), the field llama.cpp and DeepSeek use. Send it back
+with earlier `assistant` messages to keep them in the conversation, as Qwen 4's template does; the web
+page does this and shows the thoughts in a grey box above the answer, with a menu to choose the effort.
 
 When the conversation is longer than the context, the oldest turns are dropped (the first
 system message and the latest message are always kept).
