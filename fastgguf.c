@@ -4469,8 +4469,10 @@ typedef struct {
     int tmpl;            // TMPL_*
     int tmpl_nl;         // TMPL_PHI3: newline after each role tag and <|end|> (Phi-3/3.5), not in Phi-4-mini
     int tmpl_nothink;    // TMPL_GEMMA4: the reply starts with an empty thought channel (what the template writes
-                         // when thinking is off); without it the model writes one itself, starting with "thought".
-                         // TMPL_CHATML: Qwen 4's form of the same, see tmpl_qwen4
+                         // when thinking is off); without it the model writes one itself, starting with "thought"
+    int tmpl_effort;     // TMPL_CHATML: Qwen 4's template, with a reasoning effort turn, see tmpl_qwen4
+    const char *effort;  // with tmpl_effort: "off" (answers directly), "low", "high" or "xhigh" (thinks first)
+    int think_end;       // id of </think> (or -1): where the thoughts end and the answer starts
     const int *ttype;    // tokenizer.ggml.token_type (may be NULL)
     size_t ttype_n;
     uint16_t byte_cp[256];   // BPE: byte → codepoint (GPT-2 map)
@@ -4698,6 +4700,23 @@ static int tmpl_qwen4(const char *tmpl) {
     return tmpl && strstr(tmpl, "Reasoning effort is set to ") && strstr(tmpl, "</think>");
 }
 
+// --think: the reasoning effort for templates that have one (Qwen 4). "off" answers directly, as before;
+// the others are the template's own values. Other models ignore it
+static const char *g_think = "off";
+static const char *think_names[] = { "off", "low", "high", "xhigh" };
+
+// the stored name for a valid effort, or NULL
+static const char *think_value(const char *v) {
+    for (int i = 0; i < 4; i++)
+        if (v && strcmp(v, think_names[i]) == 0) return think_names[i];
+    return NULL;
+}
+
+// does this tokenizer think before it answers? (only a template with an effort turn, and not "off")
+static int tok_thinks(const tok_t *t) {
+    return t->tmpl_effort && t->effort && strcmp(t->effort, "off") != 0 && t->think_end >= 0;
+}
+
 static int tok_load(tok_t *t, gguf_t *g) {
     memset(t, 0, sizeof(*t));
     kv_t *kv = kv_find(g, "tokenizer.ggml.tokens");
@@ -4830,7 +4849,9 @@ static int tok_load(tok_t *t, gguf_t *g) {
     }
     if (t->tmpl == TMPL_PHI4) add_stop_any(t, tok_lookup(t, "<|im_end|>", 10));
     if (t->tmpl == TMPL_GEMMA4) t->tmpl_nothink = tmpl_empty_thought(cts);
-    if (t->tmpl == TMPL_CHATML) t->tmpl_nothink = tmpl_qwen4(cts);
+    if (t->tmpl == TMPL_CHATML) t->tmpl_effort = tmpl_qwen4(cts);
+    t->effort = g_think;
+    t->think_end = t->tmpl_effort ? tok_lookup(t, "</think>", 8) : -1;
 
     char how[64];
     if (t->mode == TOK_BPE)            snprintf(how, sizeof(how), "BPE merges, pre=%s", t->pre_name);
@@ -4850,7 +4871,8 @@ static int tok_is_stop(tok_t *t, int id) {
     return 0;
 }
 
-typedef struct { char role[16]; char *content; } msg_t;
+// reasoning: an earlier reply's thoughts (Qwen 4, "reasoning_content" in the API), or NULL
+typedef struct { char role[16]; char *content; char *reasoning; } msg_t;
 
 // Greedy encoder (the fallback when the file has neither BPE merges nor SentencePiece scores, or with
 // FASTGGUF_TOKENIZER=greedy) — SPM: replace space with U+2581 | BPE: GPT-2 byte→codepoint map,
@@ -5721,9 +5743,11 @@ static int *encode_chat(tok_t *t, msg_t *msgs, int n_msgs, int add_bos, int clos
     switch (t->tmpl) {
     case TMPL_CHATML:
         if (close_prev) { ids_push_special(t, &b, "<|im_end|>"); ids_push_text(t, &b, "\n", NULL); }
-        else if (t->tmpl_nothink) {
+        else if (t->tmpl_effort) {
+            char eff[64];
+            snprintf(eff, sizeof(eff), "Reasoning effort is set to %s.", t->effort ? t->effort : "off");
             ids_push_special(t, &b, "<|im_start|>");
-            ids_push_text(t, &b, "system\n", "Reasoning effort is set to off.");
+            ids_push_text(t, &b, "system\n", eff);
             ids_push_special(t, &b, "<|im_end|>");
             ids_push_text(t, &b, "\n", NULL);
         }
@@ -5731,9 +5755,11 @@ static int *encode_chat(tok_t *t, msg_t *msgs, int n_msgs, int add_bos, int clos
             char hdr[24];
             snprintf(hdr, sizeof(hdr), "%.15s\n", msgs[i].role);
             ids_push_special(t, &b, "<|im_start|>");
-            if (t->tmpl_nothink && strcmp(msgs[i].role, "assistant") == 0) {
+            if (t->tmpl_effort && strcmp(msgs[i].role, "assistant") == 0) {
+                // earlier replies keep their thoughts, as the template does (preserve_thinking is on by default)
                 ids_push_text(t, &b, hdr, NULL);
                 ids_push_special(t, &b, "<think>");
+                if (msgs[i].reasoning && msgs[i].reasoning[0]) ids_push_text(t, &b, msgs[i].reasoning, NULL);
                 ids_push_special(t, &b, "</think>");
                 ids_push_text(t, &b, msgs[i].content, NULL);
             } else ids_push_text(t, &b, hdr, msgs[i].content);
@@ -5742,9 +5768,9 @@ static int *encode_chat(tok_t *t, msg_t *msgs, int n_msgs, int add_bos, int clos
         }
         ids_push_special(t, &b, "<|im_start|>");
         ids_push_text(t, &b, "assistant\n", NULL);
-        if (t->tmpl_nothink) {
-            ids_push_special(t, &b, "<think>");
-            ids_push_special(t, &b, "</think>");
+        if (t->tmpl_effort) {
+            ids_push_special(t, &b, "<think>");                      // the model writes its thoughts here,
+            if (!tok_thinks(t)) ids_push_special(t, &b, "</think>");  // or, with the effort off, none
         }
         break;
     case TMPL_LLAMA3:
@@ -5853,6 +5879,7 @@ static int *encode_turn(tok_t *t, const char *msg, int pos, int *out_n) {
     msg_t one;
     snprintf(one.role, sizeof(one.role), "user");
     one.content = (char *)msg;
+    one.reasoning = NULL;
     return encode_chat(t, &one, 1, pos == 0 && t->add_bos, pos > 0, out_n);
 }
 
@@ -9288,6 +9315,8 @@ static int cmd_chat(const char *path, int n_ctx, int max_tokens, sampler_t *smp)
         printf("[Sampler] temp=%.2f top_k=%d top_p=%.2f", smp->temp, smp->top_k, smp->top_p);
     printf(" repeat_penalty=%.2f (last %d) max_tokens=%d seed=%llu\n", smp->repeat_penalty,
            smp->repeat_last_n, max_tokens, (unsigned long long)smp->rng);
+    if (tk.tmpl_effort)
+        printf("[Thinking] reasoning effort %s - /think off|low|high|xhigh changes it\n", tk.effort);
     printf("Type your message, /reset for a new conversation, or /exit to quit\n");
 
     int pos = 0; // conversation length in the KV cache — persists between messages until /reset
@@ -9303,6 +9332,21 @@ static int cmd_chat(const char *path, int n_ctx, int max_tokens, sampler_t *smp)
             free(line);
             pos = 0;
             printf("[new conversation]\n");
+            continue;
+        }
+        if (strncmp(line, "/think", 6) == 0 && (line[6] == 0 || line[6] == ' ')) {
+            const char *v = line + 6;
+            while (*v == ' ') v++;
+            const char *e = think_value(v);
+            if (!tk.tmpl_effort) printf("[this model has no reasoning effort setting]\n");
+            else if (!e) printf("[reasoning effort is %s - /think off, low, high or xhigh]\n", tk.effort);
+            else {
+                // the effort is set in the conversation's first turn, so a new one starts
+                tk.effort = e;
+                pos = 0;
+                printf("[reasoning effort %s - new conversation]\n", e);
+            }
+            free(line);
             continue;
         }
 
@@ -9341,6 +9385,10 @@ static int cmd_chat(const char *path, int n_ctx, int max_tokens, sampler_t *smp)
 
         double t1 = now_sec();
         int n_gen = 0, err = 0;
+        // the reply starts inside <think>: the thoughts come first, then </think> (a control token that prints
+        // nothing) and the answer. Mark both, and leave out the blank lines at the start of each
+        int thinking = tok_thinks(&tk), lead = thinking;
+        if (thinking) printf("[thinking]\n");
         gen_t gen;
         gen_init(&gen, m, smp, &tk, hist, &pos, logits, max_tokens);
         for (;;) {
@@ -9349,9 +9397,20 @@ static int cmd_chat(const char *path, int n_ctx, int max_tokens, sampler_t *smp)
             if (next == -2) { out_flush_pending(); printf("\n[context full]"); break; }
             if (next < 0) { err = 1; break; }
             if (tok_is_stop(&tk, next)) break;
-            tok_print(&tk, next);
-            fflush(stdout);
             n_gen++;
+            if (thinking && next == tk.think_end) {
+                out_flush_pending();
+                printf("\n[answer]\n");
+                thinking = 0;
+                lead = 1;
+            } else if (lead) {
+                char tb[512];
+                int tn = tok_text(&tk, next, tb, sizeof(tb)), k = 0;
+                while (k < tn && (tb[k] == ' ' || tb[k] == '\n' || tb[k] == '\r' || tb[k] == '\t')) k++;
+                for (int j = k; j < tn; j++) out_byte((uint8_t)tb[j]);
+                if (k < tn) lead = 0;
+            } else tok_print(&tk, next);
+            fflush(stdout);
         }
         if (!err && gen_finish(&gen) != 0) err = 1;
         if (err) {
@@ -9618,10 +9677,14 @@ static int test_tokenizer(void) {
     printf("tokenizer Gemma 4 reply start %s\n", ok ? "OK" : "FAIL");
     fails += !ok;
 
-    // Qwen 4: the effort turn and an empty <think></think> in every reply, old ones included; other ChatML as before
+    // Qwen 4: the effort turn and an empty <think></think> in every reply, old ones included; other ChatML as before.
+    // With an effort other than off: that effort, earlier thoughts kept, and the reply left open after <think>
     static char *qt[] = { "<|im_start|>", "<|im_end|>", "<think>", "</think>", "system", "user", "assistant", "\n",
-                          "Reasoning\xE2\x96\x81" "effort\xE2\x96\x81is\xE2\x96\x81set\xE2\x96\x81to\xE2\x96\x81off.", "hi", "yo" };   // the space of SentencePiece vocabs
-    static int qy[] = { TOKEN_TYPE_CONTROL, TOKEN_TYPE_CONTROL, TOKEN_TYPE_CONTROL, TOKEN_TYPE_CONTROL, 1, 1, 1, 1, 1, 1, 1 };
+                          "Reasoning\xE2\x96\x81" "effort\xE2\x96\x81is\xE2\x96\x81set\xE2\x96\x81to\xE2\x96\x81off.", "hi", "yo",   // the space of SentencePiece vocabs
+                          "Reasoning\xE2\x96\x81" "effort\xE2\x96\x81is\xE2\x96\x81set\xE2\x96\x81to\xE2\x96\x81high.", "hmm" };
+    static int qy[] = { TOKEN_TYPE_CONTROL, TOKEN_TYPE_CONTROL, TOKEN_TYPE_CONTROL, TOKEN_TYPE_CONTROL, 1, 1, 1, 1, 1, 1, 1, 1, 1 };
+    static const int q_high[] = { 0, 4, 7, 11, 1, 7,  0, 5, 7, 9, 1, 7,  0, 6, 7, 2, 12, 3, 10, 1, 7,  0, 5, 7, 9, 1, 7,  0, 6, 7, 2 };
+    static const int q_high_next[] = { 1, 7, 0, 5, 7, 9, 1, 7, 0, 6, 7, 2 };
     static const int q_new[] = { 0, 4, 7, 8, 1, 7,  0, 5, 7, 9, 1, 7,  0, 6, 7, 2, 3, 10, 1, 7,  0, 5, 7, 9, 1, 7,  0, 6, 7, 2, 3 };
     static const int q_old[] = { 0, 5, 7, 9, 1, 7,  0, 6, 7, 10, 1, 7,  0, 5, 7, 9, 1, 7,  0, 6, 7 };
     static const int q_next[] = { 1, 7, 0, 5, 7, 9, 1, 7, 0, 6, 7, 2, 3 };   // console mode, a later turn
@@ -9638,10 +9701,13 @@ static int test_tokenizer(void) {
     for (int i = 0; i < 3; i++) {
         snprintf(conv[i].role, sizeof(conv[i].role), "%s", i == 1 ? "assistant" : "user");
         conv[i].content = i == 1 ? "yo" : "hi";
+        conv[i].reasoning = NULL;
     }
     ok = 1;
+    t.effort = "off";
+    t.think_end = 3;
     for (int k = 0; k < 2; k++) {
-        t.tmpl_nothink = tmpl_qwen4(qpl[k]);
+        t.tmpl_effort = tmpl_qwen4(qpl[k]);
         int n = 0, *ids = encode_chat(&t, conv, 3, 0, 0, &n);
         const int *w = k ? q_new : q_old;
         if (n != (int)(k ? sizeof(q_new) : sizeof(q_old)) / (int)sizeof(int) || memcmp(ids, w, (size_t)n * sizeof(int)) != 0) ok = 0;
@@ -9649,6 +9715,14 @@ static int test_tokenizer(void) {
     }
     int qn = 0, *qi = encode_turn(&t, "hi", 5, &qn);
     if (qn != (int)(sizeof(q_next) / sizeof(int)) || memcmp(qi, q_next, sizeof(q_next)) != 0) ok = 0;
+    free(qi);
+    t.effort = "high";
+    conv[1].reasoning = "hmm";
+    qi = encode_chat(&t, conv, 3, 0, 0, &qn);
+    if (qn != (int)(sizeof(q_high) / sizeof(int)) || memcmp(qi, q_high, sizeof(q_high)) != 0) ok = 0;
+    free(qi);
+    qi = encode_turn(&t, "hi", 5, &qn);
+    if (qn != (int)(sizeof(q_high_next) / sizeof(int)) || memcmp(qi, q_high_next, sizeof(q_high_next)) != 0) ok = 0;
     free(qi);
     printf("tokenizer Qwen 4 reply start %s\n", ok ? "OK" : "FAIL");
     fails += !ok;
@@ -10565,25 +10639,33 @@ static int parse_messages(const char *body, msg_t *msgs, int max_msgs) {
         p = json_skip_ws(p);
         if (*p == ']') break;
         if (*p != '{') {   // malformed: the messages parsed so far are not handed back, so free them
-            for (int i = 0; i < n; i++) free(msgs[i].content);
+            for (int i = 0; i < n; i++) { free(msgs[i].content); free(msgs[i].reasoning); }
             return -1;
         }
         const char *obj_end = json_value_end(p);
         // copy the object to isolate it
         size_t olen = (size_t)(obj_end - p);
         char *obj = (char *)malloc(olen + 1);
-        if (!obj) { for (int i = 0; i < n; i++) free(msgs[i].content); return -1; }
+        if (!obj) { for (int i = 0; i < n; i++) { free(msgs[i].content); free(msgs[i].reasoning); } return -1; }
         memcpy(obj, p, olen);
         obj[olen] = 0;
 
         const char *rv = json_field(obj, "role");
         const char *cv = json_field(obj, "content");
+        const char *tv = json_field(obj, "reasoning_content");   // an earlier reply's thoughts (Qwen 4)
+        if (!tv) tv = json_field(obj, "reasoning");
         if (rv && cv) {
             json_string(rv, msgs[n].role, sizeof(msgs[n].role));
             size_t clen = strlen(obj);
             msgs[n].content = (char *)malloc(clen + 1);
             if (!json_string(cv, msgs[n].content, (int)clen + 1))
                 msgs[n].content[0] = 0;
+            msgs[n].reasoning = NULL;
+            if (tv && *tv == '"') {
+                msgs[n].reasoning = (char *)malloc(clen + 1);
+                if (msgs[n].reasoning && !json_string(tv, msgs[n].reasoning, (int)clen + 1))
+                    msgs[n].reasoning[0] = 0;
+            }
             n++;
         }
         free(obj);
@@ -10771,6 +10853,9 @@ static const char INDEX_HTML[] =
 "word-break:break-word;line-height:1.55;unicode-bidi:plaintext}"
 ".u{align-self:flex-end;background:#2b5cd9;border-bottom-right-radius:4px}"
 ".a{align-self:flex-start;background:#1c212e;border-bottom-left-radius:4px}"
+".t{align-self:flex-start;max-width:78%;color:#7a8399;font-size:13px;white-space:pre-wrap;"
+"word-break:break-word;line-height:1.5;border-left:2px solid #2c3242;padding:2px 0 2px 10px;"
+"unicode-bidi:plaintext}"
 "footer{padding:14px 20px;background:#161a24;border-top:1px solid #262b38;display:flex;gap:10px}"
 "#in{flex:1;background:#0f1117;border:1px solid #2c3242;border-radius:10px;color:#e2e4ea;"
 "padding:11px 14px;font-size:15px;outline:none}#in:focus{border-color:#2b5cd9}"
@@ -10784,6 +10869,10 @@ static const char INDEX_HTML[] =
 "<input id=rn type=number value=2 min=1 max=8 title=rounds "
 "style='width:52px;display:none;background:#0f1117;color:#e2e4ea;"
 "border:1px solid #2c3242;border-radius:8px;padding:5px 8px;font-size:13px'>"
+"<select id=th title='reasoning effort (models that have one, such as Qwen 4)'>"
+"<option value=''>think: default</option><option value=off>think: off</option>"
+"<option value=low>think: low</option><option value=high>think: high</option>"
+"<option value=xhigh>think: xhigh</option></select>"
 "<select id=mo></select><span id=st>ready</span></div></header>"
 "<div id=log></div>"
 "<footer><input id=in placeholder='اكتب رسالتك... / Type a message' autofocus>"
@@ -10801,17 +10890,22 @@ static const char INDEX_HTML[] =
 "d.textContent=txt;log.appendChild(d);log.scrollTop=log.scrollHeight;return d}"
 "async function go(){const q=inp.value.trim();if(!q)return;inp.value='';btn.disabled=true;"
 "add('u',q);hist.push({role:'user',content:q});const el=add('a','');st.textContent='thinking...';"
+"let tb=null,rs='';const th=document.getElementById('th').value;"
 "try{const r=await fetch('/v1/chat/completions',{method:'POST',"
 "headers:{'Content-Type':'application/json'},"
-"body:JSON.stringify({messages:hist,stream:true,max_tokens:1024,"
-"model:mo.value,mode:md.value,rounds:+document.getElementById('rn').value||2})});"
+"body:JSON.stringify(Object.assign({messages:hist,stream:true,max_tokens:th&&th!=='off'?8192:1024,"
+"model:mo.value,mode:md.value,rounds:+document.getElementById('rn').value||2},"
+"th?{reasoning_effort:th}:{}))});"
 "const rd=r.body.getReader(),dec=new TextDecoder();let buf='',out='';"
 "for(;;){const{done,value}=await rd.read();if(done)break;buf+=dec.decode(value,{stream:true});"
 "let i;while((i=buf.indexOf('\\n\\n'))>=0){const ln=buf.slice(0,i).trim();buf=buf.slice(i+2);"
 "if(!ln.startsWith('data:'))continue;const d=ln.slice(5).trim();if(d==='[DONE]')continue;"
-"try{const j=JSON.parse(d);const c=j.choices[0].delta.content;"
+"try{const j=JSON.parse(d),dl=j.choices[0].delta,c=dl.content,rc=dl.reasoning_content;"
+"if(rc){if(!tb){tb=document.createElement('div');tb.className='t';el.before(tb)}"
+"rs+=rc;tb.textContent=rs;log.scrollTop=log.scrollHeight}"
 "if(c){out+=c;el.textContent=out;log.scrollTop=log.scrollHeight}}catch(e){}}}"
-"hist.push({role:'assistant',content:out});st.textContent='ready'}"
+"hist.push(rs?{role:'assistant',content:out,reasoning_content:rs}:{role:'assistant',content:out});"
+"st.textContent='ready'}"
 "catch(e){el.textContent='[error] '+e;st.textContent='error'}btn.disabled=false;inp.focus()}"
 "btn.onclick=go;inp.onkeydown=e=>{if(e.key==='Enter')go()};"
 "</script></body></html>";
@@ -10864,11 +10958,15 @@ static int engine_load(engine_t *e, const char *path, int n_ctx) {
 // generates, and returns the text (malloc — the caller frees it). Does not free msgs.
 // valid stream_sock: streams SSE chunks; non-NULL label: streams a section header before the tokens.
 // status: 0 success | 1 context does not fit | 2 forward failed | 3 client disconnected
+// effort: the reasoning effort (models that have one). The thoughts are streamed as "reasoning_content",
+// not in the answer; out_reasoning (may be NULL) receives them (malloc, or NULL if there were none)
 static char *run_engine(engine_t *e, msg_t *msgs, int n_msgs, int max_tokens,
-                        sock_t stream_sock, const char *label, sampler_t *sp,
-                        int *status, int *out_prompt_toks, int *out_gen_toks) {
+                        sock_t stream_sock, const char *label, sampler_t *sp, const char *effort,
+                        int *status, int *out_prompt_toks, int *out_gen_toks, char **out_reasoning) {
     model_t *m = e->m;
     tok_t *tk = &e->tk;
+    if (out_reasoning) *out_reasoning = NULL;
+    tk->effort = effort;
     int stream = (stream_sock != SOCK_INVALID);
     *status = 0; *out_prompt_toks = 0; *out_gen_toks = 0;
     if (max_tokens < 1) max_tokens = 1;
@@ -10926,8 +11024,9 @@ static char *run_engine(engine_t *e, msg_t *msgs, int n_msgs, int max_tokens,
         }
     }
 
-    printf("[%s] %d msgs, %d prompt tokens (%d cached), max_gen=%d, stream=%d\n",
-           e->name, n_msgs, n_ids, keep, max_tokens, stream);
+    printf("[%s] %d msgs, %d prompt tokens (%d cached), max_gen=%d, stream=%d%s%s\n",
+           e->name, n_msgs, n_ids, keep, max_tokens, stream,
+           tk->tmpl_effort ? ", reasoning effort " : "", tk->tmpl_effort ? tk->effort : "");
 
     char tbuf[512], ebuf[1200], chunk[2400];   // chunk: ~150 fixed + jname (< 768) + ebuf (< 1200)
 
@@ -10962,29 +11061,47 @@ static char *run_engine(engine_t *e, msg_t *msgs, int n_msgs, int max_tokens,
 
     // m->seq_len follows the cache through the generator; the last token handed out is not in the
     // cache (the next request re-reads it as part of its prompt — no need to compute it now)
+    // with a reasoning effort the reply starts inside <think>: thoughts until </think>, then the answer;
+    // the blank lines at the start of each are left out
+    int thinking = tok_thinks(tk), lead = thinking;
+    size_t r_cap = 4096, r_n = 0;
+    char *r_txt = thinking ? (char *)malloc(r_cap) : NULL;
     gen_t gen;
     gen_init(&gen, m, sp, tk, m->seq_ids, &m->seq_len, logits, max_tokens);
     for (int i = 0; i < max_tokens; i++) {
         int next = gen_next(&gen);
         if (next < 0 || tok_is_stop(tk, next)) break;
+        n_gen++;
+        if (thinking && next == tk->think_end) { thinking = 0; lead = 1; continue; }
         int tn = tok_text(tk, next, tbuf, sizeof(tbuf));
+        const char *tp = tbuf;
+        if (lead) {
+            while (tn > 0 && (*tp == ' ' || *tp == '\n' || *tp == '\r' || *tp == '\t')) { tp++; tn--; }
+            if (tn > 0) lead = 0;
+        }
         if (tn > 0) {
-            if (out_n + tn + 1 > out_cap) { out_cap *= 2; out_txt = (char *)realloc(out_txt, out_cap); }
-            memcpy(out_txt + out_n, tbuf, tn);
-            out_n += tn;
+            char **dst = thinking ? &r_txt : &out_txt;
+            size_t *dn = thinking ? &r_n : &out_n, *dc = thinking ? &r_cap : &out_cap;
+            if (*dst && *dn + tn + 1 > *dc) {
+                char *nb = (char *)realloc(*dst, *dc * 2);
+                if (nb) { *dst = nb; *dc *= 2; }
+            }
+            if (*dst && *dn + tn + 1 <= *dc) {
+                memcpy(*dst + *dn, tp, tn);
+                *dn += tn;
+            }
             if (stream) {
-                json_escape(tbuf, tn, ebuf, sizeof(ebuf));
+                json_escape(tp, tn, ebuf, sizeof(ebuf));
                 int cn = snprintf(chunk, sizeof(chunk),
                     "data: {\"id\":\"chatcmpl-fg\",\"object\":\"chat.completion.chunk\",\"model\":\"%s\","
-                    "\"choices\":[{\"index\":0,\"delta\":{\"content\":\"%s\"},"
-                    "\"finish_reason\":null}]}\n\n", e->jname, ebuf);
+                    "\"choices\":[{\"index\":0,\"delta\":{\"%s\":\"%s\"},"
+                    "\"finish_reason\":null}]}\n\n", e->jname, thinking ? "reasoning_content" : "content", ebuf);
                 if (cn >= (int)sizeof(chunk)) cn = (int)sizeof(chunk) - 1;
                 if (send_all(stream_sock, chunk, cn) != 0) { // client disconnected
-                    free(out_txt); *status = 3; return NULL;
+                    free(out_txt); free(r_txt); *status = 3; return NULL;
                 }
             }
         }
-        n_gen++;
     }
     gen.pending = -1;                  // see above: not put into the cache
     if (gen.qi < gen.qn) gen_finish(&gen);
@@ -10996,6 +11113,13 @@ static char *run_engine(engine_t *e, msg_t *msgs, int n_msgs, int max_tokens,
     printf("\n");
 
     out_txt[out_n] = 0;
+    if (r_txt) {
+        while (r_n > 0 && (r_txt[r_n - 1] == ' ' || r_txt[r_n - 1] == '\n' || r_txt[r_n - 1] == '\r' ||
+                           r_txt[r_n - 1] == '\t')) r_n--;
+        r_txt[r_n] = 0;
+        if (out_reasoning && r_n > 0) *out_reasoning = r_txt;
+        else free(r_txt);
+    }
     *out_prompt_toks = n_ids;
     *out_gen_toks = n_gen;
     return out_txt;
@@ -11018,6 +11142,23 @@ static void handle_chat_multi(sock_t s, engine_t *engs, int n_eng, const char *b
     }
     int max_tokens = json_int(body, "max_tokens", 1024, 1, 1 << 24);   // run_engine caps it at the context
     int stream = json_bool(body, "stream", 0);
+
+    // reasoning effort (OpenAI's field): for models that have one (Qwen 4); without it, the --think setting
+    const char *effort = g_think;
+    {
+        char ev[32] = {0};
+        const char *f = json_field(body, "reasoning_effort");
+        if (f && *f != 'n') {   // null = not set
+            if (*f == '"') json_string(f, ev, sizeof(ev));
+            effort = think_value(ev);
+            if (!effort) {
+                static const char err[] = "{\"error\":\"reasoning_effort must be off, low, high or xhigh\"}";
+                http_reply(s, 400, "application/json", err, (int)sizeof(err) - 1);
+                for (int i = 0; i < n_msgs; i++) { free(msgs[i].content); free(msgs[i].reasoning); }
+                return;
+            }
+        }
+    }
 
     // sampling: temperature<=0 (the default) means greedy — any request that does not pass temperature
     // gets exactly the same deterministic behaviour as before
@@ -11076,6 +11217,7 @@ static void handle_chat_multi(sock_t s, engine_t *engs, int n_eng, const char *b
     int n_texts = 0, sum_p = 0, sum_g = 0;
     int status = 0, pt = 0, gt = 0;
     const char *resp_model = "fastgguf";
+    char *reasoning = NULL;   // single mode: the reply's thoughts, returned as "reasoning_content"
     sock_t ss = SOCK_INVALID;
 
     if (stream) {
@@ -11091,8 +11233,8 @@ static void handle_chat_multi(sock_t s, engine_t *engs, int n_eng, const char *b
         // every model answers the same question — run sequentially (the CPU is fully busy for each model)
         resp_model = "parallel";
         for (int i = 0; i < n_eng; i++) {
-            char *t = run_engine(&engs[i], msgs, n_msgs, max_tokens, ss, engs[i].name, &smp,
-                                 &status, &pt, &gt);
+            char *t = run_engine(&engs[i], msgs, n_msgs, max_tokens, ss, engs[i].name, &smp, effort,
+                                 &status, &pt, &gt, NULL);
             if (!t) {
                 if (status == 3) goto done_free;
                 t = dupstr("[error: prompt too long or generation failed]");
@@ -11115,13 +11257,13 @@ static void handle_chat_multi(sock_t s, engine_t *engs, int n_eng, const char *b
             int cn = n_msgs;
             memcpy(cm, msgs, (size_t)n_msgs * sizeof(msg_t));
             if (draft) {
-                strcpy(cm[cn].role, "assistant"); cm[cn].content = draft; cn++;
-                strcpy(cm[cn].role, "user");      cm[cn].content = (char *)CHAIN_REFINE_MSG; cn++;
+                strcpy(cm[cn].role, "assistant"); cm[cn].content = draft; cm[cn].reasoning = NULL; cn++;
+                strcpy(cm[cn].role, "user");      cm[cn].content = (char *)CHAIN_REFINE_MSG; cm[cn].reasoning = NULL; cn++;
             }
             char label[192];
             snprintf(label, sizeof(label), "%s%s", e->name,
                      i == n_stages - 1 ? " (final)" : (i ? " (refine)" : " (draft)"));
-            char *t = run_engine(e, cm, cn, max_tokens, ss, label, &smp, &status, &pt, &gt);
+            char *t = run_engine(e, cm, cn, max_tokens, ss, label, &smp, effort, &status, &pt, &gt, NULL);
             if (!t) {
                 if (status == 3) goto done_free;
                 break; // keep the last successful draft
@@ -11144,7 +11286,7 @@ static void handle_chat_multi(sock_t s, engine_t *engs, int n_eng, const char *b
         }
     } else {
         char *t = run_engine(sel, msgs, n_msgs, max_tokens, ss,
-                             NULL, &smp, &status, &pt, &gt);
+                             NULL, &smp, effort, &status, &pt, &gt, &reasoning);
         if (!t) {
             if (!stream) {
                 if (status == 1)
@@ -11179,6 +11321,7 @@ static void handle_chat_multi(sock_t s, engine_t *engs, int n_eng, const char *b
             if (L > maxlen) maxlen = L;
         }
         if (m_chn || m_loop) rcap += maxlen * 6 + 512;
+        if (reasoning) rcap += strlen(reasoning) * 6 + 64;
         char *resp = (char *)malloc(rcap);
         char *esc  = (char *)malloc(rcap);
         if (!resp || !esc) {
@@ -11227,10 +11370,16 @@ static void handle_chat_multi(sock_t s, engine_t *engs, int n_eng, const char *b
             json_escape(texts[0], (int)strlen(texts[0]), esc, (int)rcap);
             buf_printf(resp, rcap, &rn,
                 "{\"id\":\"chatcmpl-fg\",\"object\":\"chat.completion\",\"model\":\"%s\","
-                "\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"%s\"},"
-                "\"finish_reason\":\"stop\"}],"
+                "\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"%s\"",
+                resp_model, esc);
+            if (reasoning) {
+                json_escape(reasoning, (int)strlen(reasoning), esc, (int)rcap);
+                buf_printf(resp, rcap, &rn, ",\"reasoning_content\":\"%s\"", esc);
+            }
+            buf_printf(resp, rcap, &rn,
+                "},\"finish_reason\":\"stop\"}],"
                 "\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d}}",
-                resp_model, esc, sum_p, sum_g, sum_p + sum_g);
+                sum_p, sum_g, sum_p + sum_g);
         }
         http_reply(s, 200, "application/json", resp, rn);
         free(resp);
@@ -11238,8 +11387,9 @@ static void handle_chat_multi(sock_t s, engine_t *engs, int n_eng, const char *b
     }
 
 done_free:
+    free(reasoning);
     for (int i = 0; i < n_texts; i++) free(texts[i]);
-    for (int i = 0; i < n_msgs; i++) free(msgs[i].content);
+    for (int i = 0; i < n_msgs; i++) { free(msgs[i].content); free(msgs[i].reasoning); }
 }
 
 // --- server loop (multiple models) ---
@@ -11536,6 +11686,27 @@ static int device_arg(int *argc, char **argv) {
     return 0;
 }
 
+// takes "--think <effort>" out of the arguments, like --device, and sets g_think. Returns 1 for an unknown value
+static int think_arg(int *argc, char **argv) {
+    for (int i = 1; i < *argc; ) {
+        if (strcmp(argv[i], "--think") != 0) { i++; continue; }
+        const char *v = i + 1 < *argc ? think_value(argv[i + 1]) : NULL;
+        if (!v) {
+            printf("--think needs off, low, high or xhigh\n");
+            return 1;
+        }
+        g_think = v;
+        *argc -= 2;
+        for (int j = i; j < *argc; j++) argv[j] = argv[j + 2];
+        argv[*argc] = NULL;
+    }
+    return 0;
+}
+
+#define THINK_HELP \
+    "  think:  --think off (default) | low | high | xhigh   reasoning effort of models that have one (Qwen 4):\n" \
+    "          with an effort the model thinks before it answers. Chat: /think <effort>; API: \"reasoning_effort\"\n"
+
 #define DEVICE_HELP \
     "  device: --device auto (default: a discrete GPU if it is faster than the CPU, timed at load)\n" \
     "          --device cpu | gpu | <n> (GPU number from the \"gpu\" command) | ask (menu at start-up)\n"
@@ -11590,7 +11761,7 @@ static int parse_serve_args(char **argv, int from, int argc,
 // server-only build: fastgguf-server.exe <model.gguf> [model2.gguf ...] [port] [ctx]
 int FG_MAIN_SERVER(int argc, char **argv) {
     common_init(&argc, &argv);
-    if (device_arg(&argc, argv) != 0) return 1;
+    if (device_arg(&argc, argv) != 0 || think_arg(&argc, argv) != 0) return 1;
     char *paths[MAX_MODELS];
     int port = 8080, ctx = 4096;
     if (argc == 2 && strcmp(argv[1], "gpu") == 0) return cmd_gpuinfo();
@@ -11600,6 +11771,7 @@ int FG_MAIN_SERVER(int argc, char **argv) {
                "       fastgguf-server gpu            list GPUs / check OpenCL support\n"
                "  defaults: port 8080, ctx 4096\n"
                DEVICE_HELP
+               THINK_HELP
                "  GPU: uses a discrete NVIDIA/AMD GPU (OpenCL) when it generates faster than the CPU.\n"
                "       models bigger than VRAM are split: first layers on GPU, rest on CPU.\n"
                "       FASTGGUF_GPU=on|off|auto  FASTGGUF_GPU_DEVICE=<n>\n"
@@ -11624,7 +11796,7 @@ int FG_MAIN_SERVER(int argc, char **argv) {
 // console build: fastgguf-console.exe <model.gguf> [ctx]  (or inspect/dump/selftest)
 int FG_MAIN_CONSOLE(int argc, char **argv) {
     common_init(&argc, &argv);
-    if (device_arg(&argc, argv) != 0) return 1;
+    if (device_arg(&argc, argv) != 0 || think_arg(&argc, argv) != 0) return 1;
     if (argc < 2) {
         printf("Usage: fastgguf-console <model.gguf> [ctx] [options]   terminal chat\n"
                "       fastgguf-console inspect <model.gguf>\n"
@@ -11632,6 +11804,7 @@ int FG_MAIN_CONSOLE(int argc, char **argv) {
                "       fastgguf-console selftest\n"
                "       fastgguf-console gpu                    list GPUs / check OpenCL support\n"
                DEVICE_HELP
+               THINK_HELP
                "  GPU: uses a discrete NVIDIA/AMD GPU (OpenCL) when it generates faster than the CPU.\n"
                "       models bigger than VRAM are split: first layers on GPU, rest on CPU.\n"
                "       FASTGGUF_GPU=on|off|auto  FASTGGUF_GPU_DEVICE=<n>\n"
@@ -11657,7 +11830,7 @@ int FG_MAIN_CONSOLE(int argc, char **argv) {
 
 int FG_MAIN_FULL(int argc, char **argv) {
     common_init(&argc, &argv);
-    if (device_arg(&argc, argv) != 0) return 1;
+    if (device_arg(&argc, argv) != 0 || think_arg(&argc, argv) != 0) return 1;
 
     if (argc < 2) {
         printf("Usage: fastgguf <chat|serve|inspect|dump|gpu|selftest> <model.gguf> [...]\n"
@@ -11665,6 +11838,7 @@ int FG_MAIN_FULL(int argc, char **argv) {
                "  serve: fastgguf serve model1.gguf [model2.gguf ...] [port 8080] [ctx 4096]\n"
                CHAT_OPTIONS_HELP
                DEVICE_HELP
+               THINK_HELP
                "  GPU: FASTGGUF_GPU=on|off|auto  FASTGGUF_GPU_DEVICE=<n>  FASTGGUF_GPU_MEM=<GB>\n"
                "       FASTGGUF_GPU_LAYERS=<n>\n"
                "  KV:  FASTGGUF_KV=turbo|turbo8|turbo4|turbo2   TurboQuant KV cache\n");
