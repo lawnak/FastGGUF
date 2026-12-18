@@ -576,4 +576,9 @@ tools/synth_qwen4.py    tiny random Qwen 4 model for tests
 tools/bench.py          speed benchmark
 tools/spec_bench.py     speculative decoding benchmark (real models)
 docs/images/            pictures used in this README
+LICENSE                 MIT license
 ```
+
+## License
+
+FastGGUF is released under the [MIT License](LICENSE).
