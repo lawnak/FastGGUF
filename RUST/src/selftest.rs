@@ -1,6 +1,6 @@
 // `fastgguf selftest`: every kernel against an independent float reference, the AVX2
 // kernels against the portable ones, the repacked layout, the few-token kernels (bit for bit),
-// the sampler, RoPE and TurboQuant.
+// the Q8_0 copy of a float head (FASTGGUF_HEAD=q8), the sampler, RoPE and TurboQuant.
 
 use crate::gguf::Tensor;
 use crate::matvec::{act_kind, dot_row, matvec, Act, QAct};
@@ -376,6 +376,84 @@ fn test_i2s(rng: &mut Rng, fails: &mut i32) {
     );
 }
 
+/// FASTGGUF_HEAD=q8: a float output head copied as Q8_0 (repack::q8_0_copy, as Model::load does)
+/// against the file's F16 / BF16 / F32 matvec. Each weight is within ~d/2 of the float one
+/// (d = block amax / 127), the logits within a small relative error, and the few-token / prompt
+/// paths read the copy like matvec does
+fn test_head_q8(rng: &mut Rng, fails: &mut i32) {
+    let (cols, rows) = (640, 37);
+    for typ in [T_F16, T_BF16, T_F32] {
+        // like an embedding table: small values, now and then a larger one that sets a block's scale
+        let vals: Vec<f32> = (0..cols * rows).map(|i| rng.x() * if i % 97 == 0 { 0.2 } else { 0.05 }).collect();
+        let data = leak(match typ {
+            T_F32 => vals.iter().flat_map(|v| v.to_le_bytes()).collect(),
+            T_F16 => vals.iter().flat_map(|v| f32_to_fp16(*v).to_le_bytes()).collect(),
+            _ => vals.iter().flat_map(|v| ((v.to_bits() >> 16) as u16).to_le_bytes()).collect(),
+        });
+        let t = Tensor {
+            name: "selftest".into(),
+            typ,
+            n_dims: 2,
+            ne: [cols as u64, rows as u64, 1, 1],
+            data,
+            nbytes: data.len() as u64,
+            rp: None,
+            gpu: None,
+        };
+        let Some(q) = repack::q8_0_copy(&t) else {
+            report(&format!("{} head as Q8_0", type_name(typ)), false, "no copy made".into(), fails);
+            continue;
+        };
+        let ok_shape = q.typ == T_Q8_0 && q.cols() == cols && q.rows() == rows && q.nbytes == tensor_nbytes(T_Q8_0, (cols * rows) as u64);
+        // every weight: |float − Q8_0| ≤ 0.6·d (rounding to the step, plus the fp16 scale)
+        let (mut wf, mut wq) = (vec![0.0f32; cols * rows], vec![0.0f32; cols * rows]);
+        let deq = dequantize_row(typ, t.data, &mut wf) && dequantize_row(T_Q8_0, q.data, &mut wq);
+        let mut wworst = 0.0f32;
+        for (bf, bq) in wf.chunks(32).zip(wq.chunks(32)) {
+            let d = bf.iter().fold(0.0f32, |m, v| m.max(v.abs())) / 127.0;
+            for (a, b) in bf.iter().zip(bq) {
+                wworst = wworst.max((a - b).abs() / (d + 1e-12));
+            }
+        }
+        let (mut worst, mut diff, mut bworst) = (0.0f64, 0, 0.0f32);
+        for l in levels() {
+            simd::set_level(l);
+            let x: Vec<f32> = (0..cols).map(|_| rng.x()).collect();
+            let (mut yf, mut yq) = (vec![0.0f32; rows], vec![0.0f32; rows]);
+            matvec(&t, &x, &mut yf).unwrap();
+            matvec(&q, &x, &mut yq).unwrap();
+            let e: f64 = yf.iter().zip(&yq).map(|(a, b)| ((a - b) as f64).powi(2)).sum();
+            let n: f64 = yf.iter().map(|a| (*a as f64).powi(2)).sum();
+            worst = worst.max((e / (n + 1e-12)).sqrt());
+            // nb = 5: speculative decoding (same bits as matvec), 13: the prompt tiles / GEMM
+            for nb in [5usize, 13] {
+                let (ldx, ldy) = (cols + 3, rows + 2);
+                let xs: Vec<f32> = (0..nb * ldx).map(|_| rng.x()).collect();
+                let mut y = vec![0.0f32; nb * ldy];
+                crate::batch::matmul(&q, &xs, ldx, &mut y, ldy, nb).unwrap();
+                for b in 0..nb {
+                    let mut r1 = vec![0.0f32; rows];
+                    matvec(&q, &xs[b * ldx..b * ldx + cols], &mut r1).unwrap();
+                    let scale = r1.iter().fold(0.0f32, |m, v| m.max(v.abs())) + 1e-6;
+                    for r in 0..rows {
+                        if nb <= crate::batch::FEW {
+                            diff += (y[b * ldy + r].to_bits() != r1[r].to_bits()) as usize;
+                        } else {
+                            bworst = bworst.max((y[b * ldy + r] - r1[r]).abs() / scale);
+                        }
+                    }
+                }
+            }
+        }
+        report(
+            &format!("{} head as Q8_0", type_name(typ)),
+            ok_shape && deq && wworst <= 0.6 && worst < 2e-2 && diff == 0 && bworst < 1e-4,
+            format!("weights {wworst:.2}·d, logits rel err={worst:.1e} vs {}, batch {diff} / {bworst:.0e}", type_name(typ)),
+            fails,
+        );
+    }
+}
+
 /// speculative decoding: the guesses copied from the conversation
 fn test_draft(fails: &mut i32) {
     use crate::spec::find_draft;
@@ -666,6 +744,7 @@ pub fn cmd_selftest(models: &[std::ffi::OsString]) -> i32 {
     test_few(&mut rng, &mut fails);
     test_matmul(&mut rng, &mut fails);
     test_i2s(&mut rng, &mut fails);
+    test_head_q8(&mut rng, &mut fails);
     test_draft(&mut fails);
     test_sampler(&mut fails);
     test_rope(&mut rng, &mut fails);

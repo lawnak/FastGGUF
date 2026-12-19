@@ -1,6 +1,7 @@
 // Q4_K / Q6_K / Q4_0 weights re-arranged for single-token generation: 8 rows side by side, so one
 // 32-byte load holds 4 weights of each of the 8 rows and each vector lane is one row from
 // start to finish. Done at load time (FASTGGUF_REPACK=0 turns it off).
+// Also the opt-in Q8_0 copy of a float output head (FASTGGUF_HEAD=q8, q8_0_copy).
 
 use crate::quant::*;
 use rayon::prelude::*;
@@ -136,6 +137,45 @@ pub fn repack(typ: u32, data: &[u8], cols: usize, rows: usize) -> Option<Repacke
         return Some(Repacked::Q6K(v));
     }
     None
+}
+
+/// a float matrix (F32 / F16 / BF16, [cols, rows]) as Q8_0 rows; None for other types or a row
+/// length that is not a multiple of 32
+pub fn to_q8_0(typ: u32, data: &[u8], cols: usize, rows: usize) -> Option<Vec<u8>> {
+    if !matches!(typ, T_F32 | T_F16 | T_BF16) || cols % 32 != 0 || cols == 0 {
+        return None;
+    }
+    let (src, dst) = (row_stride(typ, cols as u64) as usize, cols / 32 * 34);
+    let mut out = vec![0u8; rows * dst];
+    out.par_chunks_mut(dst).enumerate().for_each_init(
+        || vec![0.0f32; cols],
+        |x, (r, o)| {
+            dequantize_row(typ, &data[r * src..(r + 1) * src], x);
+            quantize_row_q8_0(x, o);
+        },
+    );
+    Some(out)
+}
+
+/// FASTGGUF_HEAD=q8: a float output head (often the tied token_embd) as a Q8_0 tensor of its own,
+/// so generation reads ~8.5 bits per weight instead of 16 (F16) and matvec / batch::matmul use the
+/// Q8_0 kernels. The embedding lookup keeps the file's tensor. The bytes stay for the life of the
+/// program, like the file's mmap (gguf.rs)
+pub fn q8_0_copy(t: &crate::gguf::Tensor) -> Option<crate::gguf::Tensor> {
+    if t.n_dims != 2 {
+        return None;
+    }
+    let data: &'static [u8] = Box::leak(to_q8_0(t.typ, t.data, t.cols(), t.rows())?.into_boxed_slice());
+    Some(crate::gguf::Tensor {
+        name: format!("{} (Q8_0 copy)", t.name),
+        typ: T_Q8_0,
+        n_dims: 2,
+        ne: t.ne,
+        data,
+        nbytes: data.len() as u64,
+        rp: None,
+        gpu: None,
+    })
 }
 
 impl Repacked {

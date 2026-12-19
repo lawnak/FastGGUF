@@ -437,6 +437,7 @@ Build from PowerShell or cmd, not Git Bash: Git Bash's `link` command hides the 
 | `FASTGGUF_CPU=generic` / `avx2` / `avxvnni` / `avx512` | force a CPU kernel set |
 | `FASTGGUF_REPACK=0` | do not re-arrange Q4_K / Q6_K / Q4_0 weights (the re-arranged copy takes about as much RAM as those weights in the file) |
 | `FASTGGUF_BATCH=0` | read prompts token by token (same results, slower) |
+| `FASTGGUF_HEAD=q8` | copy an F16 / BF16 / F32 output head (often the tied token embedding) as Q8_0 at load, so every generated token reads about half the bytes for it (BitNet 2B-4T: 626 → 333 MB, ~20 % faster generation, see [Benchmark](#benchmark)). Takes that much extra RAM and ~1 s at load. The logits move slightly (selftest: ~1 % relative), so it is off by default and the head is used as the file stores it. Heads that are already quantized (Q6_K, Q8_0, …) are kept as they are |
 | `FASTGGUF_SPEC=<n>` / `0` | most tokens guessed per step (default 7 on the CPU, off on the GPU) / token by token |
 | `FASTGGUF_SPEC_DEBUG=1` | print step times and how often guesses were right |
 | `FASTGGUF_API_KEY=<key>` | the server requires `Authorization: Bearer <key>` |

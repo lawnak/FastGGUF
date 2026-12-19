@@ -571,6 +571,20 @@ pub fn quantize_q8(x: &[f32], out: &mut [Q8Blk]) {
     }
 }
 
+/// float weights → Q8_0 blocks in the file format (llama.cpp quantize_row_q8_0_ref): fp16 scale
+/// amax/127, then 32 int8 values. out holds x.len()/32 blocks of 34 bytes
+pub fn quantize_row_q8_0(x: &[f32], out: &mut [u8]) {
+    for (xb, o) in x.chunks_exact(32).zip(out.chunks_exact_mut(34)) {
+        let amax = xb.iter().fold(0.0f32, |a, v| a.max(v.abs()));
+        let d = amax / 127.0;
+        let id = if d > 0.0 { 1.0 / d } else { 0.0 };
+        o[..2].copy_from_slice(&f32_to_fp16(d).to_le_bytes());
+        for (q, v) in o[2..].iter_mut().zip(xb) {
+            *q = (v * id).round() as i8 as u8;
+        }
+    }
+}
+
 pub fn quantize_q8k(x: &[f32], out: &mut [Q8KBlk]) {
     for (b, o) in out.iter_mut().enumerate().take(x.len() / 256) {
         let xb = &x[b * 256..b * 256 + 256];
