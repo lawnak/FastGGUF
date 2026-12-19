@@ -543,6 +543,33 @@ impl Model {
             g,
         };
 
+        // FASTGGUF_HEAD=q8 (opt-in): a float output head is copied as Q8_0, which halves the bytes
+        // the last matvec of every token reads (BitNet 2B-4T: 657 → 349 MB). The logits move
+        // slightly, so the default keeps the file's head (bitnet.cpp keeps it in F16 as well)
+        if let Ok(v) = std::env::var("FASTGGUF_HEAD") {
+            let v = v.trim().to_ascii_lowercase();
+            if v == "q8" || v == "q8_0" {
+                let t0 = Instant::now();
+                let src = &m.g.tensors[m.output];
+                let (name, typ, mb) = (src.name.clone(), src.typ, src.nbytes as f64 / 1048576.0);
+                match repack::q8_0_copy(src) {
+                    Some(t) => {
+                        println!(
+                            "[head] {name} {} -> Q8_0 copy ({mb:.0} -> {:.0} MB per token) in {:.1}s (FASTGGUF_HEAD=q8)",
+                            type_name(typ),
+                            t.nbytes as f64 / 1048576.0,
+                            t0.elapsed().as_secs_f64()
+                        );
+                        m.g.tensors.push(t);
+                        m.output = m.g.tensors.len() - 1;
+                    }
+                    None => println!("[head] FASTGGUF_HEAD=q8: {name} is {}, not F16/BF16/F32 - kept as is", type_name(typ)),
+                }
+            } else if !v.is_empty() && v != "off" && v != "0" && v != "file" {
+                println!("[head] FASTGGUF_HEAD={v} not understood (q8 or off) - head kept as is");
+            }
+        }
+
         // GPU: upload the large matrices (everything that goes through matvec) to VRAM. A model
         // larger than VRAM is split: the first layers that fit go to the GPU, the rest stay on the
         // CPU. FASTGGUF_GPU_LAYERS=N sets the layer count (N > layer count = include the output head)

@@ -110,6 +110,7 @@ fn usage() {
   KV:  FASTGGUF_KV=turbo|turbo8|turbo4|turbo2   TurboQuant KV cache
   CPU: FASTGGUF_CPU=generic|avx2|avxvnni|avx512   FASTGGUF_REPACK=0   FASTGGUF_BATCH=0
        RAYON_NUM_THREADS=<n>
+  HEAD: FASTGGUF_HEAD=q8   F16/BF16/F32 output head copied as Q8_0 at load (faster, logits change slightly)
   API: FASTGGUF_API_KEY=<key>   require 'Authorization: Bearer <key>'
 "
     );
