@@ -98,7 +98,7 @@ impl Sampler {
         let mx = c[0].v;
         let mut sum = 0.0f32;
         for e in c[..n].iter_mut() {
-            e.v = ((e.v - mx) / self.temp).exp();
+            e.v = crate::ops::exp((e.v - mx) / self.temp);
             sum += e.v;
         }
         // top-p: the smallest set of the most likely tokens whose sum reaches top_p — at least one

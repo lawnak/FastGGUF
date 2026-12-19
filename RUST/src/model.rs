@@ -1,10 +1,11 @@
 // The model: config + weights + KV cache + buffers, and the forward pass.
-// Architectures: gemma* (Gemma 2/3/3n/4) / qwen2 / qwen3 / qwen3moe / llama (includes Mistral).
+// Architectures: gemma* (Gemma 2/3/3n/4) / qwen2 / qwen3 / qwen3moe / llama (includes Mistral) /
+// bitnet-b1.58 (BitNet b1.58 2B-4T, ternary I2_S weights).
 
 use crate::batch;
 use crate::gguf::{Gguf, KvVal, Tensor};
 use crate::gpu;
-use crate::matvec::{act_kind, axpy, dot_f32, dot_row, matvec, QAct};
+use crate::matvec::{act_kind, axpy, dot_f32, dot_row, matvec, matvec_multi, QAct};
 use crate::ops::{self, kvq};
 use crate::quant::*;
 use crate::repack;
@@ -29,6 +30,8 @@ pub struct Layer {
     q_norm: Option<Vec<f32>>, // per-head norms (Gemma/Qwen3)
     k_norm: Option<Vec<f32>>,
     attn_post_norm: Option<Vec<f32>>, // Gemma
+    attn_sub_norm: Option<Vec<f32>>,  // BitNet: on the attention output, before attn_output
+    ffn_sub_norm: Option<Vec<f32>>,   // BitNet: on relu²(gate)·up, before ffn_down
     ffn_norm: Vec<f32>,
     ffn_gate: Option<usize>,
     ffn_up: Option<usize>,
@@ -59,6 +62,7 @@ pub struct Model {
     attn_scale: f32, // 0 = 1/sqrt(head_dim)
     rope_scale: f64, // freq_scale for global layers only
     act_gelu: bool,
+    act_relu2: bool, // BitNet b1.58: relu(gate)²·up
     rope_neox: bool,
     embd_scale: f32,
     pub n_layer: usize,
@@ -102,6 +106,9 @@ pub struct Model {
 
     // tokens resident in the cache (prefix reuse between requests)
     pub seq_ids: Vec<i32>,
+    // 1 + the highest position written since the cache was last started from position 0: speculative
+    // drafts write past seq_ids, and in a sliding-window ring buffer those writes replace old entries
+    kv_end: usize,
 
     // buffers allocated once
     x: Vec<f32>,
@@ -119,6 +126,8 @@ pub struct Model {
     ple_t: Vec<f32>,
     ple_t2: Vec<f32>,
     pub logits: Vec<f32>,
+    /// forward_verify: logits of every token of the batch, n_vocab each
+    pub vlogits: Vec<f32>,
     moe_probs: Vec<f32>,
     moe_h: Vec<f32>,
     bb: Option<Box<BatchBufs>>,
@@ -138,7 +147,10 @@ impl Model {
         let key = |s: &str| format!("{arch}.{s}");
 
         let is_gemma = arch.starts_with("gemma");
-        if !is_gemma && !arch.starts_with("qwen") && arch != "llama" && arch != "mistral" {
+        // BitNet b1.58 (bitnet.cpp's llama.cpp fork, build_bitnet_158): Llama with an RMSNorm
+        // before attn_output and one before ffn_down, relu² instead of SiLU, NEOX RoPE, tied output
+        let is_bitnet = arch == "bitnet-b1.58" || arch == "bitnet-25";
+        if !is_gemma && !is_bitnet && !arch.starts_with("qwen") && arch != "llama" && arch != "mistral" {
             eprintln!("[warn] arch '{arch}' is untested - continuing with the standard llama path");
         }
         // Gemma 3: the differences as llama.cpp implements them; the Gemma 4 path is unchanged
@@ -335,6 +347,17 @@ impl Model {
                 ff_dim = rows(gt);
             }
             let ffn_post_norm = gemma_needs(g.load_f32(&blk("post_ffw_norm.weight")), "post_ffw_norm.weight")?;
+            let (mut attn_sub_norm, mut ffn_sub_norm) = (None, None);
+            if is_bitnet {
+                attn_sub_norm = Some(must_f(&blk("attn_sub_norm.weight"))?);
+                ffn_sub_norm = Some(must_f(&blk("ffn_sub_norm.weight"))?);
+                // other converters store a float per matrix that the fork multiplies the output by
+                for s in ["attn_q", "attn_k", "attn_v", "attn_output", "ffn_gate", "ffn_up", "ffn_down"] {
+                    if g.tensor_index(&blk(&format!("{s}.scale"))).is_some() {
+                        return Err(format!("L{i}: {s}.scale tensors are not supported"));
+                    }
+                }
+            }
 
             let (mut ple_inp_gate, mut ple_proj, mut ple_post_norm) = (None, None, None);
             if n_ple > 0 {
@@ -359,6 +382,8 @@ impl Model {
                 q_norm,
                 k_norm,
                 attn_post_norm,
+                attn_sub_norm,
+                ffn_sub_norm,
                 ffn_norm,
                 ffn_gate,
                 ffn_up,
@@ -457,6 +482,7 @@ impl Model {
             attn_scale,
             rope_scale,
             act_gelu: is_gemma,
+            act_relu2: is_bitnet,
             rope_neox: !(arch == "llama" || arch == "mistral"),
             embd_scale: if is_gemma { (n_embd as f32).sqrt() } else { 1.0 },
             n_layer,
@@ -493,6 +519,7 @@ impl Model {
             cache_kq,
             cache_vq,
             seq_ids: Vec::with_capacity(n_ctx),
+            kv_end: 0,
             x: vec![0.0; n_embd],
             cur: vec![0.0; n_embd],
             q: vec![0.0; max_q.max(1)],
@@ -508,6 +535,7 @@ impl Model {
             ple_t: vec![0.0; n_ple],
             ple_t2: vec![0.0; if n_ple > 0 { n_embd } else { 0 }],
             logits: vec![0.0; n_vocab],
+            vlogits: Vec::new(),
             moe_probs: vec![0.0; n_expert],
             moe_h: vec![0.0; n_expert_used * ff_exp],
             bb: None,
@@ -576,7 +604,7 @@ impl Model {
             }
         }
 
-        // Q4_K and Q4_0 matrices on the CPU re-arranged 8 rows side by side for the generation kernels
+        // Q4_K, Q6_K and Q4_0 matrices on the CPU re-arranged 8 rows side by side for the generation kernels
         if !env_is("FASTGGUF_REPACK", "0") {
             let t0 = Instant::now();
             let mut ids: Vec<usize> = Vec::new();
@@ -600,7 +628,7 @@ impl Model {
             }
             if n > 0 {
                 println!(
-                    "[repack] {n} Q4_K / Q4_0 tensors ({:.0} MB) arranged for the 8-row kernel in {:.1}s",
+                    "[repack] {n} Q4_K / Q6_K / Q4_0 tensors ({:.0} MB) arranged for the 8-row kernel in {:.1}s",
                     bytes as f64 / 1048576.0,
                     t0.elapsed().as_secs_f64()
                 );
@@ -638,6 +666,7 @@ impl Model {
 
     /// one token at position pos through the whole model; the result is in self.logits
     pub fn forward(&mut self, token: i32, pos: usize) -> Result<(), String> {
+        self.note_write(pos, 1);
         let (n_embd, n_ple, eps) = (self.n_embd, self.n_ple, self.norm_eps);
         let tensors = &self.g.tensors;
 
@@ -678,9 +707,22 @@ impl Model {
             self.cur.copy_from_slice(&self.x);
             ops::rmsnorm_w(&mut self.cur, &l.attn_norm, eps);
 
+            // Q, K and V together when this layer owns its cache entries (one parallel loop)
+            let own_kv = il < self.n_kv_from_start;
+            {
+                let kv_dim = l.kv_dim;
+                let mut mats: Vec<(&Tensor, &mut [f32])> = vec![(&tensors[l.wq], &mut self.q[..q_dim])];
+                if own_kv {
+                    mats.push((&tensors[l.wk.unwrap()], &mut self.k[..kv_dim]));
+                    if let Some(wv) = l.wv {
+                        mats.push((&tensors[wv], &mut self.v[..kv_dim]));
+                    }
+                }
+                matvec_multi(&self.cur, &mut mats)?;
+            }
+
             // Q → bias → per-head norm → RoPE
             let q = &mut self.q[..q_dim];
-            matvec(&tensors[l.wq], &self.cur, q)?;
             if let Some(b) = &l.bq {
                 q.iter_mut().zip(b).for_each(|(v, b)| *v += b);
             }
@@ -690,17 +732,15 @@ impl Model {
             ops::apply_rope(q, pos, hd, n_rot, base, fscale, ff, self.rope_neox);
 
             // K/V for layers that own their cache entries
-            if il < self.n_kv_from_start {
+            if own_kv {
                 let kv_dim = l.kv_dim;
                 let k = &mut self.k[..kv_dim];
                 let v = &mut self.v[..kv_dim];
-                matvec(&tensors[l.wk.unwrap()], &self.cur, k)?;
                 if let Some(b) = &l.bk {
                     k.iter_mut().zip(b).for_each(|(x, b)| *x += b);
                 }
                 match l.wv {
-                    Some(wv) => {
-                        matvec(&tensors[wv], &self.cur, v)?;
+                    Some(_) => {
                         if let Some(b) = &l.bv {
                             v.iter_mut().zip(b).for_each(|(x, b)| *x += b);
                         }
@@ -767,13 +807,18 @@ impl Model {
             let out = &mut self.attn_out[..q_dim];
             let job = |h: usize, oh: &mut [f32]| at.head(h, &q[h * hd..(h + 1) * hd], oh, start, pos);
             if np * n_head >= 2048 {
-                out.par_chunks_mut(hd).enumerate().for_each(|(h, oh)| job(h, oh));
+                let op = crate::pool::SyncPtr::new(out);
+                // SAFETY: head h writes only its own hd outputs
+                crate::pool::for_each(n_head, |h| job(h, unsafe { op.part(h * hd, hd) }));
             } else {
                 out.chunks_mut(hd).enumerate().for_each(|(h, oh)| job(h, oh));
             }
             if kvq_on {
                 // the value sum is in rotated space: rotate it back before the output projection
                 out.chunks_exact_mut(hd).for_each(kvq::unrotate);
+            }
+            if let Some(sn) = &l.attn_sub_norm {
+                ops::rmsnorm_w(out, sn, eps);
             }
 
             // output projection + post-attention norm + residual
@@ -801,12 +846,16 @@ impl Model {
             } else {
                 let ffd = l.ff_dim;
                 let (gate, up) = (&mut self.gate[..ffd], &mut self.up[..ffd]);
-                matvec(&tensors[l.ffn_gate.unwrap()], &self.f, gate)?;
-                matvec(&tensors[l.ffn_up.unwrap()], &self.f, up)?;
+                matvec_multi(&self.f, &mut [(&tensors[l.ffn_gate.unwrap()], &mut *gate), (&tensors[l.ffn_up.unwrap()], &mut *up)])?;
                 if self.act_gelu {
-                    gate.iter_mut().zip(up.iter()).for_each(|(g, u)| *g = ops::gelu(*g) * u);
+                    ops::gelu_mul(gate, up);
+                } else if self.act_relu2 {
+                    ops::relu2_mul(gate, up);
                 } else {
-                    gate.iter_mut().zip(up.iter()).for_each(|(g, u)| *g = ops::silu(*g) * u);
+                    ops::silu_mul(gate, up);
+                }
+                if let Some(sn) = &l.ffn_sub_norm {
+                    ops::rmsnorm_w(gate, sn, eps);
                 }
                 matvec(&tensors[l.ffn_down.unwrap()], gate, &mut self.ffn_out)?;
             }
@@ -819,7 +868,7 @@ impl Model {
             if n_ple > 0 {
                 matvec(&tensors[l.ple_inp_gate.unwrap()], &self.ffn_out, &mut self.ple_t)?;
                 let pl = &self.ple_in[il * n_ple..(il + 1) * n_ple];
-                self.ple_t.iter_mut().zip(pl).for_each(|(t, p)| *t = ops::gelu(*t) * p);
+                ops::gelu_mul(&mut self.ple_t, pl);
                 matvec(&tensors[l.ple_proj.unwrap()], &self.ple_t, &mut self.ple_t2)?;
                 ops::rmsnorm_w(&mut self.ple_t2, l.ple_post_norm.as_ref().unwrap(), eps);
                 self.ffn_out.iter_mut().zip(&self.ple_t2).for_each(|(o, p)| *o += p);
@@ -836,7 +885,7 @@ impl Model {
         matvec(&tensors[self.output], &self.x, &mut self.logits)?;
         if self.final_softcap > 0.0 {
             let cp = self.final_softcap;
-            self.logits.iter_mut().for_each(|v| *v = cp * (*v / cp).tanh());
+            ops::softcap(&mut self.logits, cp);
         }
         Ok(())
     }
@@ -856,7 +905,7 @@ impl Model {
         let mut res = Ok(());
         for (ci, chunk) in tokens.chunks(FG_BATCH).enumerate() {
             let last = (ci + 1) * FG_BATCH >= tokens.len();
-            res = self.forward_chunk(&mut bb, chunk, pos0 + ci * FG_BATCH, last);
+            res = self.forward_chunk(&mut bb, chunk, pos0 + ci * FG_BATCH, if last { Logits::Last } else { Logits::None });
             if res.is_err() {
                 break;
             }
@@ -865,9 +914,55 @@ impl Model {
         res
     }
 
-    /// one batch of nb tokens at positions pos0..pos0+nb-1 (logits of the last one if want_logits)
-    fn forward_chunk(&mut self, bb: &mut BatchBufs, toks: &[i32], pos0: usize, want_logits: bool) -> Result<(), String> {
+    /// whether forward_verify reads the weights once for the whole batch (the speed-up of
+    /// speculative decoding); false when it would go token by token or through the GPU
+    pub fn batch_verify_fast(&self) -> bool {
+        let off = std::env::var("FASTGGUF_BATCH").map(|v| v == "0" || v == "off").unwrap_or(false);
+        let on_gpu = crate::gpu::ready() && self.g.tensors.iter().any(|t| t.gpu.is_some());
+        !off && self.n_ple == 0 && self.n_expert == 0 && !on_gpu
+    }
+
+    /// speculative decoding: tokens at positions pos0.. (at most FG_BATCH) in one batch, with the
+    /// logits after every one of them in vlogits (row b = the prediction for position pos0+b+1).
+    /// The cache gets all of them; entries of rejected drafts are simply overwritten later
+    pub fn forward_verify(&mut self, tokens: &[i32], pos0: usize) -> Result<(), String> {
+        let (nb, nv) = (tokens.len(), self.n_vocab);
+        assert!(nb >= 1 && nb <= FG_BATCH);
+        if self.vlogits.len() < nb * nv {
+            self.vlogits.resize(nb * nv, 0.0);
+        }
+        let off = std::env::var("FASTGGUF_BATCH").map(|v| v == "0" || v == "off").unwrap_or(false);
+        if nb == 1 || off || self.n_ple > 0 {
+            for (b, &t) in tokens.iter().enumerate() {
+                self.forward(t, pos0 + b)?;
+                self.vlogits[b * nv..(b + 1) * nv].copy_from_slice(&self.logits);
+            }
+            return Ok(());
+        }
+        let mut bb = self.bb.take().unwrap_or_else(|| Box::new(BatchBufs::new(self)));
+        let res = self.forward_chunk(&mut bb, tokens, pos0, Logits::All);
+        self.bb = Some(bb);
+        res
+    }
+
+    /// cache positions pos..pos+n are about to be written
+    fn note_write(&mut self, pos: usize, n: usize) {
+        if pos == 0 {
+            self.kv_end = 0;
+        }
+        self.kv_end = self.kv_end.max(pos + n);
+    }
+
+    /// one batch of nb tokens at positions pos0..pos0+nb-1. Up to batch::FEW tokens (speculative
+    /// decoding) it all runs on the generation threads, like a single token; bigger batches on
+    /// rayon's threads
+    fn forward_chunk(&mut self, bb: &mut BatchBufs, toks: &[i32], pos0: usize, want: Logits) -> Result<(), String> {
         let nb = toks.len();
+        let few = nb <= batch::FEW;
+        if !few {
+            crate::pool::nap(); // idle generation threads would take CPU time from rayon's
+        }
+        self.note_write(pos0, nb);
         let (e, lq, lkv, lf) = (self.n_embd, bb.lq, bb.lkv, bb.lf);
         let eps = self.norm_eps;
         let tensors = &self.g.tensors;
@@ -889,11 +984,23 @@ impl Model {
             let (q_dim, n_head, neox) = (l.q_dim, l.n_head, self.rope_neox);
 
             bb.cur[..nb * e].copy_from_slice(&bb.x[..nb * e]);
-            bb.cur[..nb * e].par_chunks_mut(e).for_each(|c| ops::rmsnorm_w(c, &l.attn_norm, eps));
+            each_row(&mut bb.cur, e, nb, |_, c| ops::rmsnorm_w(c, &l.attn_norm, eps));
+
+            // Q, and K/V for layers that own their cache entries
+            let own_kv = il < self.n_kv_from_start;
+            {
+                let mut mats: Vec<(&Tensor, &mut [f32], usize)> = vec![(&tensors[l.wq], &mut bb.q[..], lq)];
+                if own_kv {
+                    mats.push((&tensors[l.wk.unwrap()], &mut bb.k[..], lkv));
+                    if let Some(wv) = l.wv {
+                        mats.push((&tensors[wv], &mut bb.v[..], lkv));
+                    }
+                }
+                batch::matmul_multi(&bb.cur, e, nb, &mut mats)?;
+            }
 
             // Q → bias → per-head norm → RoPE
-            batch::matmul(&tensors[l.wq], &bb.cur, e, &mut bb.q, lq, nb)?;
-            bb.q[..nb * lq].par_chunks_mut(lq).enumerate().for_each(|(b, qrow)| {
+            each_row(&mut bb.q, lq, nb, |b, qrow| {
                 let q = &mut qrow[..q_dim];
                 if let Some(bias) = &l.bq {
                     q.iter_mut().zip(bias).for_each(|(v, b)| *v += b);
@@ -904,13 +1011,9 @@ impl Model {
                 ops::apply_rope(q, pos0 + b, hd, n_rot, base, fscale, ff, neox);
             });
 
-            // K/V for owning layers, written into the cache for every token of the batch
-            if il < self.n_kv_from_start {
+            // K/V written into the cache for every token of the batch
+            if own_kv {
                 let kv_dim = l.kv_dim;
-                batch::matmul(&tensors[l.wk.unwrap()], &bb.cur, e, &mut bb.k, lkv, nb)?;
-                if let Some(wv) = l.wv {
-                    batch::matmul(&tensors[wv], &bb.cur, e, &mut bb.v, lkv, nb)?;
-                }
                 let cap = self.cache_cap[il];
                 let (rk, rv) = (kvq::rec(hd, self.kbits), kvq::rec(hd, self.vbits));
                 let (ks, vs) = (l.n_head_kv * rk, l.n_head_kv * rv);
@@ -959,7 +1062,7 @@ impl Model {
             let dl = self.kv_donor[il];
             let (kv_dim, n_head_kv, cap) = (self.layers[dl].kv_dim, self.layers[dl].n_head_kv, self.cache_cap[dl]);
             if self.kvq {
-                bb.q[..nb * lq].par_chunks_mut(lq).for_each(|r| r[..q_dim].chunks_exact_mut(hd).for_each(kvq::rotate));
+                each_row(&mut bb.q, lq, nb, |_, r| r[..q_dim].chunks_exact_mut(hd).for_each(kvq::rotate));
             }
             let at = Attn {
                 kvq: self.kvq,
@@ -977,22 +1080,34 @@ impl Model {
                 cvq: &self.cache_vq[dl],
             };
             let (q_all, n_swa) = (&bb.q, self.n_swa);
-            bb.att[..nb * lq].par_chunks_mut(lq).enumerate().for_each(|(b, arow)| {
+            let head = |b: usize, h: usize, oh: &mut [f32]| {
                 let pos = pos0 + b;
-                let start = window_start(swa, n_swa, pos, cap);
-                let qrow = &q_all[b * lq..b * lq + q_dim];
-                arow[..q_dim].par_chunks_mut(hd).enumerate().for_each(|(h, oh)| {
-                    at.head(h, &qrow[h * hd..(h + 1) * hd], oh, start, pos);
-                    if at.kvq {
-                        kvq::unrotate(oh);
-                    }
+                let qh = &q_all[b * lq + h * hd..b * lq + (h + 1) * hd];
+                at.head(h, qh, oh, window_start(swa, n_swa, pos, cap), pos);
+                if at.kvq {
+                    kvq::unrotate(oh);
+                }
+            };
+            if few {
+                let op = crate::pool::SyncPtr::new(&mut bb.att[..nb * lq]);
+                // SAFETY: (token b, head h) writes only its own hd outputs
+                crate::pool::for_each(nb * n_head, |i| {
+                    let (b, h) = (i / n_head, i % n_head);
+                    head(b, h, unsafe { op.part(b * lq + h * hd, hd) })
                 });
-            });
+            } else {
+                bb.att[..nb * lq].par_chunks_mut(lq).enumerate().for_each(|(b, arow)| {
+                    arow[..q_dim].par_chunks_mut(hd).enumerate().for_each(|(h, oh)| head(b, h, oh));
+                });
+            }
+            if let Some(sn) = &l.attn_sub_norm {
+                each_row(&mut bb.att, lq, nb, |_, a| ops::rmsnorm_w(&mut a[..q_dim], sn, eps));
+            }
 
             // output projection + post-attention norm + residual, then the FFN norm
             batch::matmul(&tensors[l.wo], &bb.att, lq, &mut bb.ao, e, nb)?;
             let x_all = &bb.x;
-            bb.ao[..nb * e].par_chunks_mut(e).zip(bb.f[..nb * e].par_chunks_mut(e)).enumerate().for_each(|(b, (ao, f))| {
+            each_row2(&mut bb.ao, &mut bb.f, e, nb, |b, ao, f| {
                 if let Some(pn) = &l.attn_post_norm {
                     ops::rmsnorm_w(ao, pn, eps);
                 }
@@ -1017,23 +1132,28 @@ impl Model {
                     )?;
                 }
             } else {
-                batch::matmul(&tensors[l.ffn_gate.unwrap()], &bb.f, e, &mut bb.gate, lf, nb)?;
-                batch::matmul(&tensors[l.ffn_up.unwrap()], &bb.f, e, &mut bb.up, lf, nb)?;
-                let (fd, gelu) = (l.ff_dim, self.act_gelu);
+                let (wg, wu) = (&tensors[l.ffn_gate.unwrap()], &tensors[l.ffn_up.unwrap()]);
+                batch::matmul_multi(&bb.f, e, nb, &mut [(wg, &mut bb.gate[..], lf), (wu, &mut bb.up[..], lf)])?;
+                let (fd, gelu, relu2) = (l.ff_dim, self.act_gelu, self.act_relu2);
                 let up = &bb.up;
-                bb.gate[..nb * lf].par_chunks_mut(lf).enumerate().for_each(|(b, g)| {
+                each_row(&mut bb.gate, lf, nb, |b, g| {
                     let u = &up[b * lf..b * lf + fd];
                     if gelu {
-                        g[..fd].iter_mut().zip(u).for_each(|(g, u)| *g = ops::gelu(*g) * u);
+                        ops::gelu_mul(&mut g[..fd], u);
+                    } else if relu2 {
+                        ops::relu2_mul(&mut g[..fd], u);
                     } else {
-                        g[..fd].iter_mut().zip(u).for_each(|(g, u)| *g = ops::silu(*g) * u);
+                        ops::silu_mul(&mut g[..fd], u);
+                    }
+                    if let Some(sn) = &l.ffn_sub_norm {
+                        ops::rmsnorm_w(&mut g[..fd], sn, eps);
                     }
                 });
                 batch::matmul(&tensors[l.ffn_down.unwrap()], &bb.gate, lf, &mut bb.ffn, e, nb)?;
             }
             let ao_all = &bb.ao;
             let out_scale = l.out_scale;
-            bb.ffn[..nb * e].par_chunks_mut(e).zip(bb.x[..nb * e].par_chunks_mut(e)).enumerate().for_each(|(b, (fo, x))| {
+            each_row2(&mut bb.ffn, &mut bb.x, e, nb, |b, fo, x| {
                 if let Some(pn) = &l.ffn_post_norm {
                     ops::rmsnorm_w(fo, pn, eps);
                 }
@@ -1045,8 +1165,21 @@ impl Model {
             });
         }
 
-        if !want_logits {
-            return Ok(());
+        match want {
+            Logits::None => return Ok(()),
+            Logits::Last => {}
+            Logits::All => {
+                // final norm + LM head + soft-capping for every token, the head read once
+                let (nv, cp) = (self.n_vocab, self.final_softcap);
+                bb.cur[..nb * e].copy_from_slice(&bb.x[..nb * e]);
+                let on = &self.output_norm;
+                each_row(&mut bb.cur, e, nb, |_, c| ops::rmsnorm_w(c, on, eps));
+                batch::matmul(&tensors[self.output], &bb.cur, e, &mut self.vlogits, nv, nb)?;
+                if cp > 0.0 {
+                    each_row(&mut self.vlogits, nv, nb, |_, r| ops::softcap(r, cp));
+                }
+                return Ok(());
+            }
         }
         // final norm + LM head + soft-capping — only the last token's logits are needed
         self.x.copy_from_slice(&bb.x[(nb - 1) * e..nb * e]);
@@ -1054,7 +1187,7 @@ impl Model {
         matvec(&tensors[self.output], &self.x, &mut self.logits)?;
         if self.final_softcap > 0.0 {
             let cp = self.final_softcap;
-            self.logits.iter_mut().for_each(|v| *v = cp * (*v / cp).tanh());
+            ops::softcap(&mut self.logits, cp);
         }
         Ok(())
     }
@@ -1072,13 +1205,46 @@ impl Model {
         if keep > 0 && self.n_swa > 0 {
             if let Some(il) = (0..self.n_kv_from_start).find(|&i| self.is_swa[i]) {
                 let oldest_needed = (keep + 1).saturating_sub(self.n_swa);
-                let oldest_resident = self.seq_ids.len().saturating_sub(self.cache_cap[il]);
+                let oldest_resident = self.seq_ids.len().max(self.kv_end).saturating_sub(self.cache_cap[il]);
                 if oldest_needed < oldest_resident {
                     keep = 0;
                 }
             }
         }
         keep
+    }
+}
+
+/// which logits forward_chunk computes
+#[derive(Clone, Copy)]
+enum Logits {
+    None,
+    Last,
+    All,
+}
+
+/// f(b, row b) for the first nb rows of length ld in buf, in parallel: on the generation threads
+/// up to batch::FEW rows (speculative decoding: the matmuls run there too), else with rayon
+fn each_row(buf: &mut [f32], ld: usize, nb: usize, f: impl Fn(usize, &mut [f32]) + Sync + Send) {
+    let buf = &mut buf[..nb * ld];
+    if nb <= batch::FEW {
+        let p = crate::pool::SyncPtr::new(buf);
+        // SAFETY: row b is touched by unit b alone
+        crate::pool::for_each(nb, |b| f(b, unsafe { p.part(b * ld, ld) }));
+    } else {
+        buf.par_chunks_mut(ld).enumerate().for_each(|(b, r)| f(b, r));
+    }
+}
+
+/// each_row over the rows of two buffers at once
+fn each_row2(a: &mut [f32], c: &mut [f32], ld: usize, nb: usize, f: impl Fn(usize, &mut [f32], &mut [f32]) + Sync + Send) {
+    let (a, c) = (&mut a[..nb * ld], &mut c[..nb * ld]);
+    if nb <= batch::FEW {
+        let (pa, pc) = (crate::pool::SyncPtr::new(a), crate::pool::SyncPtr::new(c));
+        // SAFETY: as in each_row
+        crate::pool::for_each(nb, |b| f(b, unsafe { pa.part(b * ld, ld) }, unsafe { pc.part(b * ld, ld) }));
+    } else {
+        a.par_chunks_mut(ld).zip(c.par_chunks_mut(ld)).enumerate().for_each(|(b, (x, y))| f(b, x, y));
     }
 }
 
@@ -1121,6 +1287,28 @@ impl Attn<'_> {
         SCORES.with(|s| {
             let mut s = s.borrow_mut();
             s.resize(np, 0.0);
+            // float cache with AVX: the kernels that prefetch the rows ahead (same results).
+            // The positions are a ring of cap slots: at most two runs of consecutive slots
+            #[cfg(target_arch = "x86_64")]
+            if !self.kvq && crate::simd::avx2() {
+                let s0 = start % cap;
+                let n1 = np.min(cap - s0);
+                let runs = [(s0, 0, n1), (0, n1, np - n1)];
+                let (ck, cv) = (&self.ck[kvh * hd..], &self.cv[kvh * hd..]);
+                for &(slot, o, n) in &runs {
+                    // SAFETY: the CPU has the kernel set's features; the runs stay inside the cache
+                    unsafe {
+                        crate::simd::simd_call!(attn_scores(qh, &ck[slot * kv_dim..], kv_dim, self.qk_scale, &mut s[o..o + n]))
+                    };
+                }
+                ops::softmax(&mut s[..np]);
+                oh.fill(0.0);
+                for &(slot, o, n) in &runs {
+                    // SAFETY: as above
+                    unsafe { crate::simd::simd_call!(attn_values(&s[o..o + n], &cv[slot * kv_dim..], kv_dim, oh)) };
+                }
+                return;
+            }
             for p in start..=pos {
                 let slot = p % cap;
                 let d = if self.kvq {
@@ -1246,7 +1434,10 @@ fn moe_ffn(
     let fail = AtomicBool::new(false);
     let ch = 16;
     // gate/up: the same input for every expert — the rows of all selected experts in one loop
-    h[..k * ff].par_chunks_mut(ch).enumerate().for_each(|(ci, o)| {
+    let hp = crate::pool::SyncPtr::new(&mut h[..k * ff]);
+    crate::pool::for_each((k * ff).div_ceil(ch), |ci| {
+        // SAFETY: chunk ci writes only its own rows of h
+        let o = unsafe { hp.part(ci * ch, ch.min(k * ff - ci * ch)) };
         for (i, v) in o.iter_mut().enumerate() {
             let r = ci * ch + i;
             let row = sel[r / ff] * ff + r % ff;
@@ -1264,7 +1455,10 @@ fn moe_ffn(
     let qd = act_kind(td.typ, ff);
     let h: &[f32] = h;
     let acts: Vec<QAct> = (0..k).map(|j| QAct::new(qd, &h[j * ff..(j + 1) * ff])).collect();
-    out[..n_embd].par_chunks_mut(ch).enumerate().for_each(|(ci, o)| {
+    let op = crate::pool::SyncPtr::new(&mut out[..n_embd]);
+    crate::pool::for_each(n_embd.div_ceil(ch), |ci| {
+        // SAFETY: chunk ci writes only its own outputs
+        let o = unsafe { op.part(ci * ch, ch.min(n_embd - ci * ch)) };
         for (i, v) in o.iter_mut().enumerate() {
             let oi = ci * ch + i;
             let mut s = 0.0f32;

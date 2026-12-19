@@ -48,6 +48,7 @@ NVIDIA, AMD or Intel graphics card through OpenCL when one is present.
 | **TurboQuant KV cache** | Optional compressed attention cache (`FASTGGUF_KV=turbo`): 5–9× less memory for long conversations, with a Hadamard rotation that keeps accuracy. |
 | **Batched prompt reading** | The message is processed in batches of up to 64 tokens with an int8 matrix-multiply (VNNI where available) and tiled attention, 8–9× faster than token by token; results agree with token-by-token up to float rounding. |
 | **Prompt cache reuse** | The server keeps the previous conversation in the KV cache and only processes the new part of each request. |
+| **Several tokens per step** | Speculative decoding without a second model: the next tokens are guessed from text earlier in the conversation and checked in one batch, so code, quotes and edits come out faster. The reply is the same as token by token ([details](#several-tokens-per-step-speculative-decoding)). |
 | **Sampling controls** | temperature, top-k, top-p, repeat penalty, seed (reproducible replies), greedy mode. |
 | **Unicode everywhere** | Arabic, CJK and emoji are printed correctly, including on the Windows console and in file paths. |
 | **Self-test** | `fastgguf selftest` checks every CPU kernel against a reference; the GPU checks itself before it is used. |
@@ -119,11 +120,13 @@ On Windows, **drag one or more `.gguf` files onto `server.bat`** — the browser
 ```
 fastgguf chat     model.gguf [ctx] [--temp 1.0] [--top-k 64] [--top-p 0.95]
                   [--repeat-penalty 1.0] [--repeat-last-n 64] [--max-tokens 512] [--seed N]
+                  [--spec 7]
 fastgguf serve    model.gguf [model2.gguf ... up to 4] [port 8080] [ctx 4096]
 fastgguf inspect  model.gguf      # architecture, weight types, MoE size
 fastgguf dump     model.gguf      # every metadata key
 fastgguf gpu                      # list GPUs and check OpenCL
-fastgguf selftest                 # check the math kernels
+fastgguf tokenize model.gguf [text]   # token ids of a text (without text: stdin)
+fastgguf selftest [model.gguf ...]    # check the math kernels (and the tokenizer of the files given)
 ```
 
 `ctx` is the context length in tokens (chat default 2048, server default 4096). Chat
@@ -313,6 +316,43 @@ common setups — real speed is always lower. **These numbers are calculated, no
 Reading the prompt is batched, so it runs several times faster per token than generation
 (see the prompt table above).
 
+### Several tokens per step (speculative decoding)
+
+Generating one token reads the whole model from memory, but checking several tokens in one batch
+reads it only once. fastgguf uses this to produce more than one token per step, without a second
+"draft" model:
+
+1. **Guess.** The last 2–4 tokens are looked up earlier in the conversation (the prompt and the reply
+   so far). If they occurred before, the tokens that followed them there are the guess — up to 7.
+2. **Check.** The current token and the guesses go through the model in one batch, which gives the
+   model's prediction after each of them.
+3. **Keep.** The sampler draws each next token from those predictions as usual. Guesses are kept while
+   they match what it draws; the first token that does not match ends the step (it is the model's
+   own token, so a step always gives at least one token).
+
+Every token still comes from the model's own predictions, so **the reply is the same as token by
+token** — with `--seed`, the same seed gives the same reply. (The batch kernels add up in a different
+order, so in rare cases a near tie can still go the other way.)
+
+How many tokens to guess is decided at every step from what was measured during the reply: how
+long a step with 1, 2, … guesses takes on your machine and how often guesses were right. When guessing
+does not pay (free-form text with little repetition), it stops guessing by itself, so it is not slower.
+
+Measured with the Rust version on an Intel i5-1135G7 (4 cores, CPU only), Llama 3.2 1B Q4_K_M, greedy,
+300 tokens:
+
+| Request | token by token | with guesses | |
+|---|---|---|---|
+| Write a function, then repeat it renamed | 25.4 tok/s | 34.4 tok/s | +35 % |
+| Fix the spelling in a given paragraph | 24.9 tok/s | 28.9 tok/s | +16 % |
+| Short story (little repetition) | 24.3 tok/s | 23.5 tok/s | about the same |
+
+The gain is largest for code, for editing or summarising a text that is in the prompt, and for lists
+and tables. It is on by default on the CPU; `--spec 0` (chat) or `FASTGGUF_SPEC=0` turns it off, and
+`FASTGGUF_SPEC=3` limits the guesses to 3. It is off by default when the model runs on the GPU, for MoE
+models and for Gemma 3n / 4, where a batch is not cheaper than single tokens yet. Chat and the server
+print how many guesses were kept after every reply.
+
 ### TurboQuant: smaller KV cache for long contexts
 
 The attention cache grows with the context length. With `FASTGGUF_KV=turbo` it is stored
@@ -408,6 +448,8 @@ system message and the latest message are always kept).
 | `FASTGGUF_API_KEY` | any text | server requires `Authorization: Bearer <key>` |
 | `OMP_NUM_THREADS` | number | CPU threads (default: all) |
 | `FASTGGUF_BATCH` | `0` | read prompts token by token instead of in batches (same results up to float rounding, much slower; for troubleshooting) |
+| `FASTGGUF_SPEC` | `0`–`7` | most tokens guessed per step ([speculative decoding](#several-tokens-per-step-speculative-decoding)); default 7 on the CPU, off on the GPU; `0` = token by token |
+| `FASTGGUF_SPEC_DEBUG` | `1` | print the measured step times and how often guesses were right after every reply |
 | `FASTGGUF_CPU` | `avx512`, `avxvnni`, `avx2`, `sse2` | release downloads only: force one of the built-in kernel sets (default: the fastest your CPU supports) |
 | `FASTGGUF_REPACK` | `0` | do not re-arrange Q4_K / Q4_0 weights at load time (less RAM, faster start, slower generation) |
 | `FASTGGUF_THP` | `0` | Linux: do not ask for 2 MB pages when mapping the model file (on by default; ~5 % faster generation on recent kernels) |
@@ -457,8 +499,10 @@ real model's, because speed depends only on the sizes and weight types.
   No ARM NEON kernels yet.
 - The server handles one request at a time.
 - Text only: no images/audio, no tool calling / JSON mode, no embeddings endpoint.
-- GGUF tokenizers are matched greedily (longest token first) instead of applying BPE merges,
-  so prompts can be split into slightly different tokens than the reference tokenizer.
+- SentencePiece tokenizers (Gemma) are matched greedily (longest token first) instead of by
+  piece scores, so their prompts can be split into slightly different tokens than llama.cpp's.
+  BPE tokenizers (Llama 3, Qwen2, BitNet) give llama.cpp's ids
+  ([details](RUST/README.md#tokenizer)).
 
 ## Project layout
 

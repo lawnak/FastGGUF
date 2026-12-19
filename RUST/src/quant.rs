@@ -16,6 +16,11 @@ pub const T_Q6_K: u32 = 14;
 pub const T_IQ4_NL: u32 = 20;
 pub const T_IQ4_XS: u32 = 23;
 pub const T_BF16: u32 = 30;
+/// BitNet b1.58 ternary weights (bitnet.cpp's llama.cpp fork): 2 bits per weight, codes 0/1/2 =
+/// −1/0/+1. Blocks of 128 weights in 32 bytes: byte j holds weights j, j+32, j+64, j+96 in bits
+/// 7-6, 5-4, 3-2, 1-0. One float scale for the whole tensor follows the packed rows (then 28
+/// bytes of padding), so a row alone is ternary and the matvec multiplies by Tensor::scale()
+pub const T_I2_S: u32 = 36;
 
 pub fn type_name(t: u32) -> String {
     match t {
@@ -34,6 +39,7 @@ pub fn type_name(t: u32) -> String {
         T_Q6_K => "Q6_K",
         T_IQ4_NL => "IQ4_NL",
         T_IQ4_XS => "IQ4_XS",
+        T_I2_S => "I2_S",
         _ => return format!("TYPE_{t}"),
     }
     .to_string()
@@ -56,19 +62,36 @@ pub fn block_size(t: u32) -> Option<(u64, u64)> {
         T_Q6_K => (256, 210),
         T_IQ4_NL => (32, 18),
         T_IQ4_XS => (256, 136),
+        T_I2_S => (128, 32),
         _ => return None,
     })
 }
 
 pub fn tensor_nbytes(t: u32, elems: u64) -> u64 {
     match block_size(t) {
+        // I2_S: the packed weights + the tensor's scale in 32 bytes (whole blocks only)
+        Some(_) if t == T_I2_S => {
+            if elems % 128 == 0 {
+                elems / 4 + 32
+            } else {
+                0
+            }
+        }
         Some((be, bb)) => elems.div_ceil(be) * bb,
         None => 0,
     }
 }
 
 pub fn row_stride(t: u32, cols: u64) -> u64 {
+    if t == T_I2_S {
+        return cols.div_ceil(128) * 32; // the scale is per tensor, not per row
+    }
     tensor_nbytes(t, cols)
+}
+
+/// I2_S: the scale of the whole tensor, stored right after its packed rows
+pub fn i2s_scale(data: &[u8], elems: usize) -> f32 {
+    rd_f32(data, elems / 4)
 }
 
 // ---------------------------------------------------------------------------
@@ -459,6 +482,21 @@ pub fn dequantize_row(typ: u32, raw: &[u8], out: &mut [f32]) -> bool {
                 }
             }
         }
+        T_I2_S => {
+            // −1/0/+1 without the tensor's scale (i2s_scale); code 3 is unused (0, as in bitnet.cpp)
+            if n % 128 != 0 {
+                return false;
+            }
+            const V: [f32; 4] = [-1.0, 0.0, 1.0, 0.0];
+            for b in 0..n / 128 {
+                for j in 0..32 {
+                    let c = raw[b * 32 + j];
+                    for g in 0..4 {
+                        out[b * 128 + 32 * g + j] = V[((c >> (6 - 2 * g)) & 3) as usize];
+                    }
+                }
+            }
+        }
         _ => return false,
     }
     true
@@ -550,6 +588,22 @@ pub fn quantize_q8k(x: &[f32], out: &mut [Q8KBlk]) {
             o.bsums[g] = s as i16;
         }
     }
+}
+
+/// BitNet activation (bitnet.cpp quantize_row_i8_s, the scheme the model was trained with): one
+/// scale for the whole vector, s = 127 / max|x| (max at least 1e-5), q = round(x·s). Returns
+/// (s, Σq); Σq takes the +1 offset of the I2_S codes off. Same float steps as bitnet.cpp, so the
+/// same q
+pub fn quantize_i8s(x: &[f32], q: &mut [i8]) -> (f32, i32) {
+    let max = x.iter().fold(1e-5f64, |m, v| m.max(v.abs() as f64));
+    let s = (127.0 / max) as f32;
+    let mut sum = 0i32;
+    for (o, v) in q.iter_mut().zip(x) {
+        let r = rnd(v * s).clamp(-128, 127);
+        sum += r;
+        *o = r as i8;
+    }
+    (s, sum)
 }
 
 // ---------------------------------------------------------------------------
@@ -807,6 +861,27 @@ pub fn dot_iq4_xs(row: &[u8], xq: &[Q8Blk], nb256: usize) -> f32 {
         }
     }
     sum
+}
+
+/// Σ code·q over an I2_S row of nb blocks (codes 0..2 = weight + 1) and its int8 activation
+pub fn dot_i2s_codes(row: &[u8], q: &[i8], nb: usize) -> i32 {
+    let mut s = 0i32;
+    for b in 0..nb {
+        for j in 0..32 {
+            let c = row[b * 32 + j];
+            for g in 0..4 {
+                s += ((c >> (6 - 2 * g)) & 3) as i32 * q[b * 128 + 32 * g + j] as i32;
+            }
+        }
+    }
+    s
+}
+
+/// the dot of a ternary row (−1/0/+1, without the tensor's scale) with x = q / s: the code sum
+/// minus Σq, divided by s — bitnet.cpp's (sumi − act_sum) / act_scale
+#[inline(always)]
+pub fn i2s_finish(codes: i32, s: f32, sum: i32) -> f32 {
+    (codes as f32 - sum as f32) / s
 }
 
 /// float dot product with four independent sums (the compiler vectorizes this)

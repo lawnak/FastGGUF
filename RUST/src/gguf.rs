@@ -39,6 +39,15 @@ impl Tensor {
     pub fn elems(&self) -> usize {
         (0..self.n_dims).map(|i| self.ne[i] as usize).product()
     }
+    /// what every row result is multiplied by: the tensor's one scale for I2_S (its rows are
+    /// −1/0/+1), 1 for the other types
+    pub fn scale(&self) -> f32 {
+        if self.typ == T_I2_S {
+            i2s_scale(self.data, self.elems())
+        } else {
+            1.0
+        }
+    }
 }
 
 pub struct Gguf {
@@ -220,6 +229,13 @@ impl Gguf {
     pub fn load_f32(&self, name: &str) -> Option<Vec<f32>> {
         let t = &self.tensors[self.tensor_index(name)?];
         let mut out = vec![0.0f32; t.elems()];
-        dequantize_row(t.typ, t.data, &mut out).then_some(out)
+        if !dequantize_row(t.typ, t.data, &mut out) {
+            return None;
+        }
+        let s = t.scale();
+        if s != 1.0 {
+            out.iter_mut().for_each(|v| *v *= s);
+        }
+        Some(out)
     }
 }
