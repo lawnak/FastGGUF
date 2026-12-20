@@ -8910,10 +8910,23 @@ static int parse_serve_args(char **argv, int from, int argc,
     return n_models;
 }
 
+// Windows + OpenMP: when a command is done, flush its output and end the process right here
+// instead of returning to the C runtime. While libgomp's worker threads still wait for work, the
+// runtime's exit sometimes fails fast (exit code 0xC0000409 after "ALL TESTS PASSED"): 10 of 15
+// self-tests on GitHub's Windows runners with mingw-w64 crt / winpthreads r777, 0 of 15 with
+// OMP_NUM_THREADS=1 or with this. Nothing here registers atexit handlers, so nothing is skipped
+static int fg_finish(int rc) {
+#if defined(_WIN32) && defined(_OPENMP)
+    fflush(NULL);
+    TerminateProcess(GetCurrentProcess(), (UINT)rc);
+#endif
+    return rc;
+}
+
 #if defined(FG_BUILD_SERVER)
 
 // server-only build: fastgguf-server.exe <model.gguf> [model2.gguf ...] [port] [ctx]
-int FG_MAIN_SERVER(int argc, char **argv) {
+static int fg_body_server(int argc, char **argv) {
     common_init(&argc, &argv);
     char *paths[MAX_MODELS];
     int port = 8080, ctx = 4096;
@@ -8945,7 +8958,7 @@ int FG_MAIN_SERVER(int argc, char **argv) {
 #if defined(FG_BUILD_CONSOLE)
 
 // console build: fastgguf-console.exe <model.gguf> [ctx]  (or inspect/dump/selftest)
-int FG_MAIN_CONSOLE(int argc, char **argv) {
+static int fg_body_console(int argc, char **argv) {
     common_init(&argc, &argv);
     if (argc < 2) {
         printf("Usage: fastgguf-console <model.gguf> [ctx] [options]   terminal chat\n"
@@ -8979,7 +8992,7 @@ int FG_MAIN_CONSOLE(int argc, char **argv) {
 #endif
 #if defined(FG_BUILD_FULL)
 
-int FG_MAIN_FULL(int argc, char **argv) {
+static int fg_body_full(int argc, char **argv) {
     common_init(&argc, &argv);
 
     if (argc < 2) {
@@ -9019,4 +9032,15 @@ int FG_MAIN_FULL(int argc, char **argv) {
     return 1;
 }
 
+#endif
+
+// the entry points (main, or fg_main_*_<variant> in the portable build) end through fg_finish
+#if defined(FG_BUILD_SERVER)
+int FG_MAIN_SERVER(int argc, char **argv) { return fg_finish(fg_body_server(argc, argv)); }
+#endif
+#if defined(FG_BUILD_CONSOLE)
+int FG_MAIN_CONSOLE(int argc, char **argv) { return fg_finish(fg_body_console(argc, argv)); }
+#endif
+#if defined(FG_BUILD_FULL)
+int FG_MAIN_FULL(int argc, char **argv) { return fg_finish(fg_body_full(argc, argv)); }
 #endif
