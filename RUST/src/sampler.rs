@@ -28,17 +28,22 @@ impl Default for Sampler {
 }
 
 fn sort_desc(c: &mut [Cand]) {
-    c.sort_unstable_by(|a, b| b.v.partial_cmp(&a.v).unwrap_or(std::cmp::Ordering::Equal));
+    // NaN last: the sort may panic when the order is not consistent
+    c.sort_unstable_by(|a, b| b.v.partial_cmp(&a.v).unwrap_or_else(|| a.v.is_nan().cmp(&b.v.is_nan())));
 }
 
 /// the k largest values sorted from the top (all of them when k <= 0 or k >= n)
 pub fn top_k_select(logits: &[f32], k: i32, out: &mut Vec<Cand>) -> usize {
     out.clear();
     let n = logits.len();
-    if k <= 0 || k as usize >= n {
+    // a large k: one sort of everything (the insertion below costs n·k)
+    if k <= 0 || k as usize >= n || k > 256 {
         out.extend(logits.iter().enumerate().map(|(i, &v)| Cand { v, id: i as i32 }));
         sort_desc(out);
-        return n;
+        if k > 0 {
+            out.truncate(k as usize);
+        }
+        return out.len();
     }
     let k = k as usize;
     // insertion into a small sorted array: most of the vocabulary is rejected with one comparison
@@ -67,13 +72,14 @@ impl Sampler {
         let n_vocab = logits.len();
         if self.repeat_penalty > 0.0 && self.repeat_penalty != 1.0 && self.repeat_last_n > 0 {
             let start = hist.len().saturating_sub(self.repeat_last_n);
-            for i in start..hist.len() {
-                let id = hist[i];
+            // every distinct token of the window once, found in a sorted copy (comparing each token
+            // with all earlier ones is slow for a long repeat_last_n)
+            let mut ids = hist[start..].to_vec();
+            ids.sort_unstable();
+            ids.dedup();
+            for id in ids {
                 // stop tokens are not penalized, otherwise the model hesitates to end its reply
                 if id < 0 || id as usize >= n_vocab || tk.is_stop(id) {
-                    continue;
-                }
-                if hist[start..i].contains(&id) {
                     continue;
                 }
                 let l = &mut logits[id as usize];
@@ -95,6 +101,11 @@ impl Sampler {
             sort_desc(&mut c);
             c.len()
         };
+        if n == 0 {
+            // every logit is NaN or -inf (a numerical blow-up): no candidate passed the cut
+            self.cand = c;
+            return argmax(logits) as i32;
+        }
         let mx = c[0].v;
         let mut sum = 0.0f32;
         for e in c[..n].iter_mut() {

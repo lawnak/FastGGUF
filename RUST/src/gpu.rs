@@ -49,11 +49,14 @@ mod dl {
     use std::ffi::{c_char, c_void};
     #[link(name = "kernel32")]
     extern "system" {
-        fn LoadLibraryA(name: *const c_char) -> *mut c_void;
+        fn LoadLibraryExA(name: *const c_char, file: *mut c_void, flags: u32) -> *mut c_void;
         fn GetProcAddress(h: *mut c_void, name: *const c_char) -> *mut c_void;
     }
     pub unsafe fn open() -> *mut c_void {
-        LoadLibraryA(c"OpenCL.dll".as_ptr())
+        // from System32 only (the GPU driver installs the OpenCL loader there): a bare LoadLibrary
+        // also searches the program's folder and PATH, where a planted OpenCL.dll would run
+        const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x800;
+        LoadLibraryExA(c"OpenCL.dll".as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32)
     }
     pub unsafe fn sym(h: *mut c_void, name: *const c_char) -> *mut c_void {
         GetProcAddress(h, name)

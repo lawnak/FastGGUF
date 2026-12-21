@@ -106,6 +106,20 @@ impl Rdr<'_> {
             _ => return Err(format!("unknown metadata value type {vt}")),
         })
     }
+    fn left(&self) -> u64 {
+        (self.b.len() - self.pos) as u64
+    }
+}
+
+/// bytes of one GGUF scalar of type vt (0: not a fixed-size scalar — string, array or unknown)
+fn scalar_size(vt: u32) -> u64 {
+    match vt {
+        0 | 1 | 7 => 1,
+        2 | 3 => 2,
+        4..=6 => 4,
+        10..=12 => 8,
+        _ => 0,
+    }
 }
 
 impl Gguf {
@@ -121,10 +135,19 @@ impl Gguf {
         }
         let mut r = Rdr { b: data, pos: 4 };
         let version = r.u32()?;
-        let n_tensors = r.u64()? as usize;
-        let n_kvs = r.u64()? as usize;
+        // v1 stored lengths as u32 and would be misread; later versions are unknown (as in llama.cpp)
+        if !(2..=3).contains(&version) {
+            return Err(format!("unsupported GGUF version {version} (only v2 and v3)"));
+        }
+        let n_tensors = r.u64()?;
+        let n_kvs = r.u64()?;
+        // the counts come from the file: a metadata entry takes at least 12 bytes (key length +
+        // value type), so more entries than the rest of the file can hold means a corrupt header
+        if n_kvs > r.left() / 12 {
+            return Err(format!("corrupt metadata count {n_kvs}"));
+        }
 
-        let mut kvs = Vec::with_capacity(n_kvs.min(1 << 16));
+        let mut kvs = Vec::with_capacity(n_kvs.min(1 << 16) as usize);
         for _ in 0..n_kvs {
             let key = r.string().map_err(|e| format!("metadata parse error: {e}"))?;
             let vt = r.u32()?;
@@ -132,7 +155,13 @@ impl Gguf {
                 8 => KvVal::Str(r.string()?),
                 9 => {
                     let et = r.u32()?;
-                    let n = r.u64()? as usize;
+                    let n = r.u64()?;
+                    // each element takes at least esz bytes (a string its 8-byte length)
+                    let esz = if et == 8 { 8 } else { scalar_size(et) };
+                    if n > 0 && (esz == 0 || n > r.left() / esz) {
+                        return Err(format!("metadata parse error: {key}: bad array (type {et}, {n} elements)"));
+                    }
+                    let n = n as usize;
                     match et {
                         8 => {
                             let mut v = Vec::with_capacity(n.min(1 << 22));
@@ -150,9 +179,7 @@ impl Gguf {
                         }
                         _ => {
                             // array of another type: skip it
-                            for _ in 0..n {
-                                r.scalar(et)?;
-                            }
+                            r.take(n * esz as usize)?;
                             KvVal::Num(n as f64)
                         }
                     }
@@ -162,42 +189,63 @@ impl Gguf {
             kvs.push(Kv { key, val });
         }
 
-        let mut g = Gguf { version, alignment: 32, kvs, tensors: Vec::with_capacity(n_tensors.min(1 << 20)) };
+        let mut g = Gguf { version, alignment: 32, kvs, tensors: Vec::new() };
+        // a power of two, as llama.cpp requires (a fraction such as 0.5 would become 0 and divide by zero below)
         if let Some(KvVal::Num(a)) = g.kv("general.alignment") {
-            if *a > 0.0 {
-                g.alignment = *a as u64;
+            let (a, ua) = (*a, *a as u64);
+            if !(1.0..=1073741824.0).contains(&a) || ua as f64 != a || !ua.is_power_of_two() {
+                return Err(format!("bad general.alignment {a} (must be a power of two)"));
             }
+            g.alignment = ua;
+        }
+        // a tensor entry takes at least 24 bytes (name length, n_dims, type, offset)
+        if n_tensors > r.left() / 24 {
+            return Err(format!("corrupt tensor count {n_tensors}"));
         }
 
-        let mut offsets = Vec::with_capacity(n_tensors.min(1 << 20));
+        let mut offsets = Vec::with_capacity(n_tensors.min(1 << 20) as usize);
         for _ in 0..n_tensors {
             let name = r.string().map_err(|e| format!("tensor header parse error: {e}"))?;
             let n_dims = r.u32()? as usize;
+            if n_dims > 4 {
+                return Err(format!("tensor {name}: {n_dims} dimensions (at most 4 supported)"));
+            }
             let mut ne = [1u64; 4];
             let mut elems = 1u64;
-            for j in 0..n_dims {
-                let v = r.u64()?;
-                if j < 4 {
-                    ne[j] = v;
-                }
-                elems = elems.saturating_mul(v);
+            for d in ne.iter_mut().take(n_dims) {
+                *d = r.u64()?;
+                // the sizes below and the kernels' indexes must not wrap: a wrapped element count
+                // gives a small nbytes, and the end-of-file check would pass for a far larger tensor
+                elems = elems.checked_mul(*d).filter(|&e| *d <= i32::MAX as u64 && e <= 1 << 60).ok_or_else(|| format!("tensor {name}: shape out of range"))?;
             }
             let typ = r.u32()?;
+            // every row starts at a block boundary, so rows must fill whole blocks (as in llama.cpp):
+            // otherwise rows * stride is larger than nbytes
+            if let Some((be, _)) = block_size(typ) {
+                if ne[0] % be != 0 {
+                    return Err(format!(
+                        "tensor {name}: rows of {} values do not fill the {be}-value blocks of type {}",
+                        ne[0],
+                        type_name(typ)
+                    ));
+                }
+            }
             offsets.push(r.u64()?);
             let nbytes = tensor_nbytes(typ, elems);
             if nbytes == 0 {
                 return Err(format!("tensor {name}: unsupported type {}", type_name(typ)));
             }
-            g.tensors.push(Tensor { name, typ, n_dims: n_dims.min(4), ne, data: &[], nbytes, rp: None, gpu: None });
+            g.tensors.push(Tensor { name, typ, n_dims, ne, data: &[], nbytes, rp: None, gpu: None });
         }
 
         let data_start = (r.pos as u64).div_ceil(g.alignment) * g.alignment;
         for (t, off) in g.tensors.iter_mut().zip(offsets) {
-            let s = data_start + off;
-            if s + t.nbytes > data.len() as u64 {
+            // checked: data_start + offset + nbytes can wrap around for an offset from the file
+            let end = data_start.checked_add(off).and_then(|s| s.checked_add(t.nbytes));
+            let Some(end) = end.filter(|&e| e <= data.len() as u64) else {
                 return Err(format!("tensor {} extends past EOF", t.name));
-            }
-            t.data = &data[s as usize..(s + t.nbytes) as usize];
+            };
+            t.data = &data[(end - t.nbytes) as usize..end as usize];
         }
         Ok(g)
     }

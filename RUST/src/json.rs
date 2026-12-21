@@ -40,7 +40,8 @@ impl Json {
         }
     }
     pub fn num(&self, key: &str, def: f64) -> f64 {
-        self.get(key).and_then(Json::as_f64).unwrap_or(def)
+        // 1e999 from a client is infinite: use the default
+        self.get(key).and_then(Json::as_f64).filter(|v| v.is_finite()).unwrap_or(def)
     }
     pub fn bool(&self, key: &str, def: bool) -> bool {
         match self.get(key) {
@@ -157,7 +158,7 @@ impl Parser<'_> {
         Ok(v)
     }
     fn hex4(&mut self) -> Result<u32, String> {
-        let h = self.b.get(self.i..self.i + 4).ok_or("bad \\u escape")?;
+        let h = self.b.get(self.i..self.i + 4).filter(|h| h.iter().all(u8::is_ascii_hexdigit)).ok_or("bad \\u escape")?;
         let v = u32::from_str_radix(std::str::from_utf8(h).map_err(|_| "bad \\u escape")?, 16).map_err(|_| "bad \\u escape")?;
         self.i += 4;
         Ok(v)

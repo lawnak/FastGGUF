@@ -141,6 +141,71 @@ fn env_is(name: &str, val: &str) -> bool {
     std::env::var(name).map(|v| v == val).unwrap_or(false)
 }
 
+/// n zeros, or an error when there is not enough memory (vec! would end the program). The trial
+/// allocation is given back untouched, so the pages still get memory only when they are written
+fn zeros<T: Clone + Default>(n: Option<usize>, n_ctx: usize) -> Result<Vec<T>, String> {
+    match n {
+        Some(n) if Vec::<T>::new().try_reserve_exact(n).is_ok() => Ok(vec![T::default(); n]),
+        _ => Err(format!("out of memory for ctx={n_ctx} - try a smaller ctx or FASTGGUF_KV=turbo")),
+    }
+}
+
+/// The shapes the forward pass assumes, checked once at load. Every buffer is sized from the
+/// metadata, so a tensor that disagrees would stop the program in the middle of a reply, or make a
+/// kernel read past its input
+struct Shapes<'a> {
+    g: &'a Gguf,
+}
+
+impl Shapes<'_> {
+    /// a matrix is [cols, rows]: it reads cols values and writes rows values
+    fn mat(&self, id: Option<usize>, cols: usize, rows: Option<usize>) -> Result<(), String> {
+        let Some(id) = id else { return Ok(()) };
+        let t = &self.g.tensors[id];
+        if t.cols() == cols && rows.is_none_or(|r| t.rows() == r) {
+            return Ok(());
+        }
+        Err(format!("bad shape: {} is [{} x {}], expected [{cols} x {}]", t.name, t.cols(), t.rows(), rows.unwrap_or(t.rows())))
+    }
+    /// a norm weight or bias; an absent one is handled where it is loaded
+    fn vec(&self, name: &str, v: Option<&Vec<f32>>, want: usize) -> Result<(), String> {
+        match v {
+            Some(v) if v.len() != want => Err(format!("bad shape: {name} has {} values, expected {want}", v.len())),
+            _ => Ok(()),
+        }
+    }
+    fn layer(&self, i: usize, l: &Layer, donor: &Layer, own_kv: bool, e: usize, n_ple: usize) -> Result<(), String> {
+        let v = |s: &str, v: Option<&Vec<f32>>, want: usize| self.vec(&format!("blk.{i}.{s}"), v, want);
+        self.mat(Some(l.wq), e, Some(l.q_dim))?;
+        self.mat(Some(l.wo), l.q_dim, Some(e))?;
+        v("attn_norm.weight", Some(&l.attn_norm), e)?;
+        v("attn_q.bias", l.bq.as_ref(), l.q_dim)?;
+        v("post_attention_norm.weight", l.attn_post_norm.as_ref(), e)?;
+        v("attn_sub_norm.weight", l.attn_sub_norm.as_ref(), l.q_dim)?;
+        v("ffn_norm.weight", Some(&l.ffn_norm), e)?;
+        v("ffn_sub_norm.weight", l.ffn_sub_norm.as_ref(), l.ff_dim)?;
+        v("post_ffw_norm.weight", l.ffn_post_norm.as_ref(), e)?;
+        if own_kv {
+            self.mat(l.wk, e, Some(l.kv_dim))?;
+            self.mat(l.wv, e, Some(l.kv_dim))?; // V shares the cache layout of K
+            v("attn_k_norm.weight", l.k_norm.as_ref(), l.head_dim)?;
+            v("attn_k.bias", l.bk.as_ref(), l.kv_dim)?;
+            v("attn_v.bias", l.bv.as_ref(), l.kv_dim)?;
+        }
+        // a layer reading another layer's cache uses its own head_dim as the stride in it
+        if donor.head_dim != l.head_dim || donor.n_head_kv == 0 {
+            return Err(format!("L{i}: head_dim {} does not match its KV donor (head_dim {})", l.head_dim, donor.head_dim));
+        }
+        // absent in MoE layers, whose shapes are checked when the experts are loaded
+        self.mat(l.ffn_gate, e, Some(l.ff_dim))?;
+        self.mat(l.ffn_up, e, Some(l.ff_dim))?;
+        self.mat(l.ffn_down, l.ff_dim, Some(e))?;
+        self.mat(l.ple_inp_gate, e, Some(n_ple))?;
+        self.mat(l.ple_proj, n_ple, Some(e))?;
+        v("post_norm.weight", l.ple_post_norm.as_ref(), e)
+    }
+}
+
 impl Model {
     pub fn load(g: Gguf, n_ctx: usize) -> Result<Model, String> {
         let arch = g.str("general.architecture").ok_or("no architecture")?.to_string();
@@ -179,7 +244,10 @@ impl Model {
         let n_ple = g.num(&key("embedding_length_per_layer_input"), 0.0).max(0.0) as usize;
         let n_swa = g.num(&key("attention.sliding_window"), 0.0).max(0.0) as usize;
         let shared_kv = g.num(&key("attention.shared_kv_layers"), 0.0).max(0.0) as usize;
-        let n_kv_from_start = n_layer.saturating_sub(shared_kv);
+        if shared_kv >= n_layer {
+            return Err(format!("bad config: shared_kv_layers={shared_kv} with {n_layer} layers"));
+        }
+        let n_kv_from_start = n_layer - shared_kv;
         let rope_base = g.num(&key("rope.freq_base"), if is_gemma { 1e6 } else { 10000.0 });
         let rope_base_swa = g.num(&key("rope.freq_base_swa"), 10000.0);
         let n_rot = g.num(&key("rope.dimension_count"), 0.0).max(0.0) as usize;
@@ -202,7 +270,7 @@ impl Model {
                     is_swa[i] = a[i] != 0;
                 }
             }
-            Some(KvVal::Num(p)) if *p > 0.0 => {
+            Some(KvVal::Num(p)) if *p >= 1.0 => {
                 let p = *p as usize;
                 for i in 0..n_layer {
                     is_swa[i] = (i + 1) % p != 0;
@@ -406,6 +474,20 @@ impl Model {
             });
         }
 
+        let sh = Shapes { g: &g };
+        sh.mat(Some(tok_embd), n_embd, None)?;
+        sh.mat(Some(output), n_embd, Some(n_vocab))?; // one logit per token
+        sh.vec("output_norm.weight", Some(&output_norm), n_embd)?;
+        if n_ple > 0 {
+            let tot = n_ple.checked_mul(n_layer).ok_or("bad config: per-layer embedding size")?;
+            sh.mat(ple_tok_embd, tot, None)?;
+            sh.mat(ple_model_proj, n_embd, Some(tot))?;
+            sh.vec("per_layer_proj_norm.weight", Some(&ple_proj_norm), n_ple)?;
+        }
+        for (i, l) in layers.iter().enumerate() {
+            sh.layer(i, l, &layers[kv_donor[i]], i < n_kv_from_start, n_embd, n_ple)?;
+        }
+
         if is_g3 {
             // query_pre_attn_scalar: n_embd/n_head for 27B (62 layers), the head dim for the others
             let l0 = &layers[0];
@@ -449,24 +531,25 @@ impl Model {
                 cache_vq.push(Vec::new());
                 continue;
             }
-            let cap = if is_swa[i] && n_swa > 0 { (n_swa + FG_BATCH).min(n_ctx) } else { n_ctx };
+            let cap = if is_swa[i] && n_swa > 0 { n_swa.saturating_add(FG_BATCH).min(n_ctx) } else { n_ctx };
             cache_cap[i] = cap;
-            kv_f32_bytes += 2 * cap * l.kv_dim * 4;
+            let mul = |n: usize| cap.checked_mul(n);
             if kvq_on {
                 let hd = l.head_dim;
                 let (ks, vs) = (l.n_head_kv * kvq::rec(hd, kbits), l.n_head_kv * kvq::rec(hd, vbits));
-                cache_kq.push(vec![0u8; cap * ks]);
-                cache_vq.push(vec![0u8; cap * vs]);
+                cache_kq.push(zeros(mul(ks), n_ctx)?);
+                cache_vq.push(zeros(mul(vs), n_ctx)?);
                 cache_k.push(Vec::new());
                 cache_v.push(Vec::new());
                 kv_bytes += cap * (ks + vs);
             } else {
-                cache_k.push(vec![0.0f32; cap * l.kv_dim]);
-                cache_v.push(vec![0.0f32; cap * l.kv_dim]);
+                cache_k.push(zeros(mul(l.kv_dim), n_ctx)?);
+                cache_v.push(zeros(mul(l.kv_dim), n_ctx)?);
                 cache_kq.push(Vec::new());
                 cache_vq.push(Vec::new());
                 kv_bytes += 2 * cap * l.kv_dim * 4;
             }
+            kv_f32_bytes += 2 * cap * l.kv_dim * 4;
         }
         if kvq_on {
             println!(
@@ -536,8 +619,8 @@ impl Model {
             ple_t2: vec![0.0; if n_ple > 0 { n_embd } else { 0 }],
             logits: vec![0.0; n_vocab],
             vlogits: Vec::new(),
-            moe_probs: vec![0.0; n_expert],
-            moe_h: vec![0.0; n_expert_used * ff_exp],
+            moe_probs: zeros(Some(n_expert), n_ctx)?,
+            moe_h: zeros(n_expert_used.checked_mul(ff_exp), n_ctx)?,
             bb: None,
             layers,
             g,
