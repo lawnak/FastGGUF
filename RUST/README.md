@@ -440,7 +440,9 @@ Build from PowerShell or cmd, not Git Bash: Git Bash's `link` command hides the 
 | `FASTGGUF_HEAD=q8` | copy an F16 / BF16 / F32 output head (often the tied token embedding) as Q8_0 at load, so every generated token reads about half the bytes for it (BitNet 2B-4T: 626 → 333 MB, ~20 % faster generation, see [Benchmark](#benchmark)). Takes that much extra RAM and ~1 s at load. The logits move slightly (selftest: ~1 % relative), so it is off by default and the head is used as the file stores it. Heads that are already quantized (Q6_K, Q8_0, …) are kept as they are |
 | `FASTGGUF_SPEC=<n>` / `0` | most tokens guessed per step (default 7 on the CPU, off on the GPU) / token by token |
 | `FASTGGUF_SPEC_DEBUG=1` | print step times and how often guesses were right |
-| `FASTGGUF_API_KEY=<key>` | the server requires `Authorization: Bearer <key>` |
+| `FASTGGUF_HOST=<IPv4 address>` | address the server listens on (default `127.0.0.1`, this computer only); `0.0.0.0` opens it to the whole network |
+| `FASTGGUF_API_KEY=<key>` | the API (chat and model list) requires `Authorization: Bearer <key>`. The built-in web page does not send a key, so with a key set only API clients work |
+| `FASTGGUF_CORS=<origin>` / `*` | let web pages from that site call the API (default: off) |
 | `RAYON_NUM_THREADS=<n>` | number of threads |
 | `FASTGGUF_THREADS=<n>` | threads for generating tokens and checking guesses (default: the same as `RAYON_NUM_THREADS`) |
 

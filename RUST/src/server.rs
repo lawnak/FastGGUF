@@ -11,14 +11,28 @@ use crate::model::Model;
 use crate::sampler::Sampler;
 use crate::tokenizer::{Msg, Tokenizer, Utf8Out};
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
 use std::path::PathBuf;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 pub const MAX_MODELS: usize = 4;
 const MAX_STAGES: usize = MAX_MODELS * 8; // limit on chain/loop stages
 const MAX_MSGS: usize = 64;
-const REQ_LIMIT: usize = 1 << 20; // 1 MB
+const REQ_LIMIT: usize = 1 << 20; // 1 MB, headers + body
+// requests are handled one at a time, so a client that sends nothing, sends a byte now and then, or
+// stops reading the reply must not hold the server
+const REQ_RECV: Duration = Duration::from_secs(10); // longest wait for the next piece of a request
+const REQ_DEADLINE: Duration = Duration::from_secs(30); // the whole request must arrive within this
+const REQ_SEND: Duration = Duration::from_secs(60); // longest a send may block
+
+/// CORS headers added to every reply: none by default, so a web page from another site open in the
+/// browser cannot read the API's replies. FASTGGUF_CORS=<origin> (or *) turns them on
+static CORS: OnceLock<String> = OnceLock::new();
+
+fn cors() -> &'static str {
+    CORS.get().map_or("", String::as_str)
+}
 
 /// refinement message between chain stages
 const CHAIN_REFINE_MSG: &str = "The assistant message above is a draft answer to my request. \
@@ -59,9 +73,9 @@ fn http_reply(s: &mut TcpStream, code: u16, ctype: &str, body: &[u8]) {
     };
     let hdr = format!(
         "HTTP/1.1 {code} {st}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\n\
-         Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\n\
-         Connection: close\r\n\r\n",
-        body.len()
+         {}Connection: close\r\n\r\n",
+        body.len(),
+        cors()
     );
     if send(s, hdr.as_bytes()) && !body.is_empty() {
         send(s, body);
@@ -271,8 +285,10 @@ fn handle_chat(s: &mut TcpStream, engs: &mut [Engine], body: &str) {
     };
 
     if stream {
-        let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n\
-                   Access-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n";
+        let hdr = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n{}Connection: close\r\n\r\n",
+            cors()
+        );
         if !send(s, hdr.as_bytes()) {
             return;
         }
@@ -421,8 +437,19 @@ struct Request {
     body: Vec<u8>,
 }
 
-/// reads the headers, then the body by Content-Length
+/// Authorization must be exactly "Bearer <key>"; compared in time that does not depend on where it differs
+fn auth_ok(req: &Request, key: &str) -> bool {
+    let Some((_, v)) = req.headers.iter().find(|(k, _)| k == "authorization") else { return false };
+    let Some((scheme, got)) = v.split_once(' ') else { return false };
+    let (got, key) = (got.trim_start().as_bytes(), key.as_bytes());
+    let diff = key.iter().enumerate().fold(got.len() ^ key.len(), |d, (i, &k)| d | (k ^ got.get(i).copied().unwrap_or(0)) as usize);
+    scheme.eq_ignore_ascii_case("bearer") && diff == 0
+}
+
+/// reads the headers, then the body by Content-Length. Err: the status to answer with, 0 = drop the
+/// connection (nothing or only a part of the request arrived in time)
 fn read_request(s: &mut TcpStream) -> Result<Request, u16> {
+    let t0 = Instant::now();
     let mut buf = Vec::with_capacity(8192);
     let mut tmp = [0u8; 16384];
     let hdr_end = loop {
@@ -431,6 +458,9 @@ fn read_request(s: &mut TcpStream) -> Result<Request, u16> {
         }
         if buf.len() > 64 * 1024 {
             return Err(413);
+        }
+        if t0.elapsed() > REQ_DEADLINE {
+            return Err(0);
         }
         match s.read(&mut tmp) {
             Ok(0) | Err(_) => return Err(0),
@@ -446,14 +476,22 @@ fn read_request(s: &mut TcpStream) -> Result<Request, u16> {
         .filter_map(|l| l.split_once(':'))
         .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string()))
         .collect();
-    let clen: usize = headers.iter().find(|(k, _)| k == "content-length").and_then(|(_, v)| v.parse().ok()).unwrap_or(0);
-    if clen > REQ_LIMIT {
+    // plain digits; a number too large for usize is too large for the limit as well
+    let clen = match headers.iter().find(|(k, _)| k == "content-length") {
+        None => 0,
+        Some((_, v)) if v.is_empty() || !v.bytes().all(|c| c.is_ascii_digit()) => return Err(400),
+        Some((_, v)) => v.parse().unwrap_or(usize::MAX),
+    };
+    if clen > REQ_LIMIT - (hdr_end + 4) {
         return Err(413);
     }
     let mut body = buf[hdr_end + 4..].to_vec();
     while body.len() < clen {
+        if t0.elapsed() > REQ_DEADLINE {
+            return Err(0);
+        }
         match s.read(&mut tmp) {
-            Ok(0) | Err(_) => break,
+            Ok(0) | Err(_) => return Err(0),
             Ok(n) => body.extend_from_slice(&tmp[..n]),
         }
     }
@@ -467,7 +505,34 @@ fn model_name(p: &std::path::Path) -> String {
     n.strip_suffix(".gguf").map(str::to_string).unwrap_or(n)
 }
 
+/// after an early error reply: closing with unread data would reset the connection and the client
+/// might never see the reply, so read what is still arriving for a moment
+fn drain(c: &mut TcpStream) {
+    let _ = c.shutdown(Shutdown::Write);
+    let _ = c.set_read_timeout(Some(Duration::from_secs(1)));
+    let (t0, mut tmp) = (Instant::now(), [0u8; 16384]);
+    while t0.elapsed() < Duration::from_secs(3) && matches!(c.read(&mut tmp), Ok(n) if n > 0) {}
+}
+
 pub fn cmd_serve(paths: &[PathBuf], port: u16, n_ctx: usize) -> Result<(), String> {
+    // this computer only by default: the API has no key unless FASTGGUF_API_KEY is set
+    let env = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
+    let host = env("FASTGGUF_HOST").unwrap_or_else(|| "127.0.0.1".into());
+    let ip: Ipv4Addr =
+        host.parse().map_err(|_| format!("bad FASTGGUF_HOST '{host}' (an IPv4 address such as 127.0.0.1 or 0.0.0.0)"))?;
+    // the origin goes into a header, so no line breaks
+    let origin = env("FASTGGUF_CORS").filter(|o| {
+        let ok = o.len() <= 200 && !o.contains(['\r', '\n']);
+        if !ok {
+            eprintln!("FASTGGUF_CORS ignored (contains a line break or is too long)");
+        }
+        ok
+    });
+    if let Some(o) = &origin {
+        let _ = CORS.set(format!(
+            "Access-Control-Allow-Origin: {o}\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\n"
+        ));
+    }
     let mut engs: Vec<Engine> = Vec::new();
     for (i, p) in paths.iter().take(MAX_MODELS).enumerate() {
         println!("loading model {}/{}: {}", i + 1, paths.len().min(MAX_MODELS), p.display());
@@ -481,19 +546,36 @@ pub fn cmd_serve(paths: &[PathBuf], port: u16, n_ctx: usize) -> Result<(), Strin
         let n_draft = crate::spec::draft_len(&m, None);
         engs.push(Engine { tk, m, name, n_draft });
     }
-    let api_key = std::env::var("FASTGGUF_API_KEY").ok().filter(|k| !k.is_empty());
+    let api_key = env("FASTGGUF_API_KEY");
 
-    let srv = TcpListener::bind(("0.0.0.0", port)).map_err(|e| format!("bind failed on port {port} (already in use?): {e}"))?;
+    let srv = TcpListener::bind((ip, port))
+        .map_err(|e| format!("bind failed on {ip}:{port} (port already in use, or not an address of this computer?): {e}"))?;
     let names: Vec<String> = engs.iter().map(|e| format!("[{}]", e.name)).collect();
     println!("\n=== fastgguf-rs server (multi-model) ===");
     println!("  models : {}", names.join(" "));
     println!("  kernels: {} | {} threads", crate::simd::cpu_name(), rayon::current_num_threads());
-    println!("  web UI : http://localhost:{port}/");
-    println!("  API    : http://<your-ip>:{port}/v1/chat/completions (OpenAI-compatible)");
+    if ip.is_loopback() {
+        println!("  web UI : http://localhost:{port}/");
+        println!(
+            "  API    : http://localhost:{port}/v1/chat/completions (OpenAI-compatible) - this computer only \
+             (FASTGGUF_HOST=0.0.0.0 opens it to the network)"
+        );
+    } else {
+        let (ui, api) = if ip.is_unspecified() { ("localhost", "<your-ip>") } else { (&host[..], &host[..]) };
+        println!("  web UI : http://{ui}:{port}/");
+        println!("  API    : http://{api}:{port}/v1/chat/completions (OpenAI-compatible) - reachable from the network");
+    }
     println!("  modes  : \"model\":\"<name>\" | \"mode\":\"parallel\" | \"mode\":\"chain\" | \"mode\":\"loop\" (+\"rounds\":N)");
     println!(
         "  auth   : {}",
         if api_key.is_some() { "API key required (FASTGGUF_API_KEY)" } else { "open (set FASTGGUF_API_KEY to protect)" }
+    );
+    if !ip.is_loopback() && api_key.is_none() {
+        println!("  WARNING: open to the network without FASTGGUF_API_KEY - anyone who can reach this port can use it");
+    }
+    println!(
+        "  cors   : {}",
+        origin.as_deref().unwrap_or("off (FASTGGUF_CORS=<origin> lets web pages from another site call the API)")
     );
     let spec: Vec<String> = engs.iter().map(|e| format!("[{}] {}", e.name, if e.n_draft > 0 { "on" } else { "off" })).collect();
     println!("  spec   : {} (up to {} tokens guessed per step, FASTGGUF_SPEC=0 = off)", spec.join(" "), crate::spec::MAX_DRAFT);
@@ -508,27 +590,33 @@ pub fn cmd_serve(paths: &[PathBuf], port: u16, n_ctx: usize) -> Result<(), Strin
     for conn in srv.incoming() {
         let Ok(mut c) = conn else { continue };
         let _ = c.set_nodelay(true);
-        let _ = c.set_read_timeout(Some(Duration::from_secs(30)));
+        let _ = c.set_read_timeout(Some(REQ_RECV));
+        let _ = c.set_write_timeout(Some(REQ_SEND));
         let req = match read_request(&mut c) {
             Ok(r) => r,
             Err(413) => {
-                json_err(&mut c, 413, "request too large");
+                json_err(&mut c, 413, "request too large (limit 1 MB)");
+                drain(&mut c);
+                continue;
+            }
+            Err(400) => {
+                json_err(&mut c, 400, "invalid Content-Length");
+                drain(&mut c);
                 continue;
             }
             Err(_) => continue,
         };
+        // the API (the model list too, as with OpenAI) needs the key when one is set
+        let is_api = matches!((req.method.as_str(), req.url.as_str()), ("GET", "/v1/models") | ("POST", "/v1/chat/completions"));
+        if is_api && api_key.as_deref().is_some_and(|k| !auth_ok(&req, k)) {
+            json_err(&mut c, 401, "invalid api key");
+            continue;
+        }
         match (req.method.as_str(), req.url.as_str()) {
             ("OPTIONS", _) => http_reply(&mut c, 200, "text/plain", b""),
             ("GET", "/") | ("GET", "/index.html") => http_reply(&mut c, 200, "text/html; charset=utf-8", INDEX_HTML.as_bytes()),
             ("GET", "/v1/models") => http_reply(&mut c, 200, "application/json", models_json.as_bytes()),
             ("POST", "/v1/chat/completions") => {
-                if let Some(key) = &api_key {
-                    let ok = req.headers.iter().any(|(k, v)| k == "authorization" && *v == format!("Bearer {key}"));
-                    if !ok {
-                        json_err(&mut c, 401, "invalid api key");
-                        continue;
-                    }
-                }
                 handle_chat(&mut c, &mut engs, &String::from_utf8_lossy(&req.body));
             }
             _ => json_err(&mut c, 404, "not found"),

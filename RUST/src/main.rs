@@ -112,6 +112,8 @@ fn usage() {
        RAYON_NUM_THREADS=<n>
   HEAD: FASTGGUF_HEAD=q8   F16/BF16/F32 output head copied as Q8_0 at load (faster, logits change slightly)
   API: FASTGGUF_API_KEY=<key>   require 'Authorization: Bearer <key>'
+       FASTGGUF_HOST=0.0.0.0    listen on the whole network (default: this computer only)
+       FASTGGUF_CORS=<origin>   let web pages from that site call the API (default: off)
 "
     );
 }
