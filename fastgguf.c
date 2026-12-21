@@ -2031,6 +2031,7 @@ typedef void *cl_platform_id, *cl_device_id, *cl_context, *cl_command_queue,
 #define CL_DEVICE_GLOBAL_MEM_SIZE     0x101F
 #define CL_DEVICE_MAX_MEM_ALLOC_SIZE  0x1010
 #define CL_DEVICE_HOST_UNIFIED_MEMORY 0x1035
+#define CL_MEM_READ_WRITE             (1ULL << 0)
 #define CL_MEM_READ_ONLY              (1ULL << 2)
 #define CL_MEM_WRITE_ONLY             (1ULL << 1)
 #define CL_PROGRAM_BUILD_LOG          0x1183
@@ -2088,7 +2089,9 @@ static int cl_load_runtime(void) {
 // one kernel per quant type: out[row] = dot(W[row], x) — one work-group per row
 // Q4_0, Q5_0, Q8_0 (8 lanes per block) and Q4_K, Q6_K (16 lanes per block) split each block
 // between lanes: with one lane per block, a 2048-wide Q4_K row kept only 8 of the 64 lanes busy
-// and the MX450 read its weights at 2.5-11 GB/s (now up to ~45 GB/s, 3-4x faster generation)
+// and an MX450 read its weights at 2.5-11 GB/s (now 30-75 GB/s on the large matrices).
+// Loads are typed (ushort/uint2/float2/float4) and aligned: vload from uchar* was 2x slower there.
+// Q4_K blocks are 144 bytes (8-aligned); the others are only 2-aligned, hence the ushort loads
 #define GPU_WGS 64
 enum { GK_F32, GK_F16, GK_BF16, GK_Q4_0, GK_Q4_1, GK_Q5_0, GK_Q5_1, GK_Q8_0,
        GK_Q4_K, GK_Q5_K, GK_Q6_K, GK_IQ4_NL, GK_COUNT };
@@ -2128,6 +2131,7 @@ static const char *GPU_SRC =
 "  if(j<4){ *sc=q[j]&63; *m=q[j+4]&63; }\n"
 "  else { *sc=(uchar)((q[j+4]&0xF)|((q[j-4]>>6)<<4)); *m=(uchar)((q[j+4]>>4)|((q[j]>>6)<<4)); }\n"
 "}\n"
+"inline uint ld4(__global const ushort *p, int i){ return (uint)p[i]|((uint)p[i+1]<<16); }\n"
 "__constant float IQ4NL[16]={-127.f,-104.f,-83.f,-65.f,-49.f,-35.f,-22.f,-10.f,1.f,13.f,25.f,38.f,53.f,69.f,89.f,113.f};\n"
 "#define ARGS __global const uchar *wv, ulong st, __global const float *x, __global float *y, int n\n"
 "#define HEAD int row=get_group_id(0); int lid=get_local_id(0); __global const uchar *w=wv+(ulong)row*st; float acc=0.f;\n"
@@ -2139,21 +2143,25 @@ static const char *GPU_SRC =
 "__kernel void mv_bf16(ARGS){ HEAD __global const ushort *u=(__global const ushort*)w;\n"
 "  for(int i=lid;i<n;i+=WGS) acc+=as_float((uint)u[i]<<16)*x[i]; TAIL }\n"
 "__kernel void mv_q4_0(ARGS){ HEAD int sub=lid&7, j0=sub*2;\n"
-"  for(int b=lid>>3;b<n;b+=WGS/8){ __global const uchar *p=w+b*18; float d=h2f(p);\n"
-"    int q0=p[2+j0], q1=p[3+j0]; __global const float *xp=x+b*32+j0;\n"
-"    acc+=d*((float)((q0&15)-8)*xp[0]+(float)((q1&15)-8)*xp[1]+(float)((q0>>4)-8)*xp[16]+(float)((q1>>4)-8)*xp[17]); } TAIL }\n"
+"  __global const float2 *x2=(__global const float2*)x;\n"
+"  for(int b=lid>>3;b<n;b+=WGS/8){ __global const ushort *p=(__global const ushort*)(w+b*18); float d=vload_half(0,(__global const half*)p);\n"
+"    uint q=p[1+sub];\n"
+"    float4 v=(float4)((float)((int)(q&15)-8),(float)((int)((q>>8)&15)-8),(float)((int)((q>>4)&15)-8),(float)((int)(q>>12)-8));\n"
+"    float2 xa=x2[(b*32+j0)>>1], xb=x2[(b*32+j0+16)>>1];\n"
+"    acc+=d*dot(v,(float4)(xa,xb)); } TAIL }\n"
 "__kernel void mv_q4_1(ARGS){ HEAD\n"
 "  for(int b=lid;b<n;b+=WGS){ __global const uchar *p=w+b*20; float d=h2f(p), m=h2f(p+2); float s=0.f, sx=0.f;\n"
 "    for(int j=0;j<16;j++){ int q=p[4+j]; float x0=x[b*32+j], x1=x[b*32+j+16];\n"
 "      s+=(float)(q&15)*x0+(float)(q>>4)*x1; sx+=x0+x1; }\n"
 "    acc+=d*s+m*sx; } TAIL }\n"
 "__kernel void mv_q5_0(ARGS){ HEAD int sub=lid&7, j0=sub*2;\n"
-"  for(int b=lid>>3;b<n;b+=WGS/8){ __global const uchar *p=w+b*22; float d=h2f(p);\n"
-"    uint qh=(uint)p[2]|((uint)p[3]<<8)|((uint)p[4]<<16)|((uint)p[5]<<24); float s=0.f;\n"
-"    for(int j=j0;j<j0+2;j++){ int q=p[6+j];\n"
-"      int v0=(int)((q&15)|(((qh>>j)<<4)&16))-16; int v1=(int)((q>>4)|((qh>>(j+12))&16))-16;\n"
-"      s+=(float)v0*x[b*32+j]+(float)v1*x[b*32+j+16]; }\n"
-"    acc+=d*s; } TAIL }\n"
+"  __global const float2 *x2=(__global const float2*)x;\n"
+"  for(int b=lid>>3;b<n;b+=WGS/8){ __global const ushort *p=(__global const ushort*)(w+b*22); float d=vload_half(0,(__global const half*)p);\n"
+"    uint qh=(uint)p[1]|((uint)p[2]<<16), q=p[3+sub];\n"
+"    float4 v=(float4)((float)((int)((q&15)|(((qh>>j0)<<4)&16))-16), (float)((int)(((q>>8)&15)|(((qh>>(j0+1))<<4)&16))-16),\n"
+"                      (float)((int)(((q>>4)&15)|((qh>>(j0+12))&16))-16), (float)((int)((q>>12)|((qh>>(j0+13))&16))-16));\n"
+"    float2 xa=x2[(b*32+j0)>>1], xb=x2[(b*32+j0+16)>>1];\n"
+"    acc+=d*dot(v,(float4)(xa,xb)); } TAIL }\n"
 "__kernel void mv_q5_1(ARGS){ HEAD\n"
 "  for(int b=lid;b<n;b+=WGS){ __global const uchar *p=w+b*24; float d=h2f(p), m=h2f(p+2);\n"
 "    uint qh=(uint)p[4]|((uint)p[5]<<8)|((uint)p[6]<<16)|((uint)p[7]<<24); float s=0.f, sx=0.f;\n"
@@ -2161,18 +2169,25 @@ static const char *GPU_SRC =
 "      s+=(float)((q&15)|(((qh>>j)<<4)&16))*x0+(float)((q>>4)|((qh>>(j+12))&16))*x1; sx+=x0+x1; }\n"
 "    acc+=d*s+m*sx; } TAIL }\n"
 "__kernel void mv_q8_0(ARGS){ HEAD int sub=lid&7;\n"
-"  for(int b=lid>>3;b<n;b+=WGS/8){ __global const uchar *p=w+b*34; float d=h2f(p);\n"
-"    float4 q=convert_float4(vload4(0,(__global const char*)(p+2)+sub*4));\n"
-"    acc+=d*dot(q,vload4(0,x+b*32+sub*4)); } TAIL }\n"
-"__kernel void mv_q4_K(ARGS){ HEAD int sub=lid&15, g=sub>>2, l0=(sub&3)*8;\n"
+"  __global const float4 *x4=(__global const float4*)x;\n"
+"  for(int b=lid>>3;b<n;b+=WGS/8){ __global const ushort *p=(__global const ushort*)(w+b*34); float d=vload_half(0,(__global const half*)p);\n"
+"    uint lo=p[1+sub*2], hi=p[2+sub*2];\n"
+"    float4 q=(float4)((float)as_char((uchar)(lo&255)),(float)as_char((uchar)(lo>>8)),(float)as_char((uchar)(hi&255)),(float)as_char((uchar)(hi>>8)));\n"
+"    acc+=d*dot(q,x4[b*8+sub]); } TAIL }\n"
+"__kernel void mv_q4_K(ARGS){ HEAD int sub=lid&15, g=sub>>2, l0=(sub&3)*8, hi=g>>1, j1=(2*g)&3;\n"
+"  __global const float4 *x4=(__global const float4*)x;\n"
 "  for(int b=lid>>4;b<n;b+=WGS/16){ __global const uchar *p=w+b*144; float d=h2f(p), dmin=h2f(p+2);\n"
-"    uchar s1,m1,s2,m2; sm4(2*g,p+4,&s1,&m1); sm4(2*g+1,p+4,&s2,&m2);\n"
-"    uchar8 q=vload8(0,p+16+32*g+l0); __global const float *xp=x+b*256+64*g+l0;\n"
-"    float8 lo=convert_float8(q&(uchar8)15), hi=convert_float8(q>>(uchar8)4);\n"
-"    float8 x0=vload8(0,xp), x1=vload8(0,xp+32); float4 one=(float4)1.f;\n"
-"    float t1=dot(lo.lo,x0.lo)+dot(lo.hi,x0.hi), u1=dot(x0.lo,one)+dot(x0.hi,one);\n"
-"    float t2=dot(hi.lo,x1.lo)+dot(hi.hi,x1.hi), u2=dot(x1.lo,one)+dot(x1.hi,one);\n"
-"    acc+=d*(float)s1*t1-dmin*(float)m1*u1+d*(float)s2*t2-dmin*(float)m2*u2; } TAIL }\n"
+"    __global const uchar *q=p+4; int a0=q[j1],b0=q[j1+4],c0=q[j1+8],a1=q[j1+1],b1=q[j1+5],c1=q[j1+9];\n"
+"    float s1=(float)(hi?((c0&15)|((a0>>6)<<4)):(a0&63)), m1=(float)(hi?((c0>>4)|((b0>>6)<<4)):(b0&63));\n"
+"    float s2=(float)(hi?((c1&15)|((a1>>6)<<4)):(a1&63)), m2=(float)(hi?((c1>>4)|((b1>>6)<<4)):(b1&63));\n"
+"    uint2 qw=((__global const uint2*)(p+16+32*g+l0))[0];\n"
+"    int xo=(b*256+64*g+l0)>>2; float4 xa=x4[xo], xb=x4[xo+1], xc=x4[xo+8], xd=x4[xo+9];\n"
+"    float4 l0v=(float4)(qw.x&15,(qw.x>>8)&15,(qw.x>>16)&15,(qw.x>>24)&15), l1v=(float4)(qw.y&15,(qw.y>>8)&15,(qw.y>>16)&15,(qw.y>>24)&15);\n"
+"    float4 h0v=(float4)((qw.x>>4)&15,(qw.x>>12)&15,(qw.x>>20)&15,qw.x>>28), h1v=(float4)((qw.y>>4)&15,(qw.y>>12)&15,(qw.y>>20)&15,qw.y>>28);\n"
+"    float4 one=(float4)1.f;\n"
+"    float t1=dot(l0v,xa)+dot(l1v,xb), u1=dot(xa+xb,one);\n"
+"    float t2=dot(h0v,xc)+dot(h1v,xd), u2=dot(xc+xd,one);\n"
+"    acc+=d*(s1*t1+s2*t2)-dmin*(m1*u1+m2*u2); } TAIL }\n"
 "__kernel void mv_q5_K(ARGS){ HEAD\n"
 "  for(int b=lid;b<n;b+=WGS){ __global const uchar *p=w+b*176; float d=h2f(p), dmin=h2f(p+2);\n"
 "    __global const uchar *sc=p+4, *qh=p+16, *ql=p+48; int yb=b*256, is=0, qi=0; int hb1=1, hb2=2;\n"
@@ -2184,25 +2199,47 @@ static const char *GPU_SRC =
 "      acc+=d*(float)s1*t1-dmin*(float)m1*u1+d*(float)s2*t2-dmin*(float)m2*u2;\n"
 "      qi+=32; is+=2; hb1<<=2; hb2<<=2; } } TAIL }\n"
 "__kernel void mv_q6_K(ARGS){ HEAD int sub=lid&15, hf=sub>>3, l0=(sub&7)*4, is=l0>>4;\n"
-"  for(int b=lid>>4;b<n;b+=WGS/16){ __global const uchar *p=w+b*210; float d=h2f(p+208);\n"
-"    __global const char *sc=(__global const char*)(p+192+8*hf+is);\n"
-"    int4 a=convert_int4(vload4(0,p+64*hf+l0)), c=convert_int4(vload4(0,p+64*hf+l0+32)), h=convert_int4(vload4(0,p+128+32*hf+l0));\n"
-"    int4 q1=(a&15)|((h&3)<<4), q2=(c&15)|(((h>>2)&3)<<4), q3=(a>>4)|(((h>>4)&3)<<4), q4=(c>>4)|(((h>>6)&3)<<4);\n"
-"    __global const float *xp=x+b*256+128*hf+l0;\n"
-"    acc+=d*((float)sc[0]*dot(convert_float4(q1-32),vload4(0,xp))+(float)sc[2]*dot(convert_float4(q2-32),vload4(0,xp+32))\n"
-"           +(float)sc[4]*dot(convert_float4(q3-32),vload4(0,xp+64))+(float)sc[6]*dot(convert_float4(q4-32),vload4(0,xp+96))); } TAIL }\n"
+"  __global const float4 *x4=(__global const float4*)x;\n"
+"  for(int b=lid>>4;b<n;b+=WGS/16){ __global const uchar *p=w+b*210; __global const ushort *u=(__global const ushort*)p;\n"
+"    float d=vload_half(104,(__global const half*)p); __global const char *sc=(__global const char*)(p+192+8*hf+is);\n"
+"    uint a=ld4(u,(64*hf+l0)>>1), c=ld4(u,(64*hf+l0+32)>>1), h=ld4(u,(128+32*hf+l0)>>1);\n"
+"    int4 A=convert_int4((uint4)(a&255,(a>>8)&255,(a>>16)&255,a>>24)), C=convert_int4((uint4)(c&255,(c>>8)&255,(c>>16)&255,c>>24));\n"
+"    int4 H=convert_int4((uint4)(h&255,(h>>8)&255,(h>>16)&255,h>>24));\n"
+"    int4 q1=(A&15)|((H&3)<<4), q2=(C&15)|(((H>>2)&3)<<4), q3=(A>>4)|(((H>>4)&3)<<4), q4=(C>>4)|(((H>>6)&3)<<4);\n"
+"    int xo=(b*256+128*hf+l0)>>2;\n"
+"    acc+=d*((float)sc[0]*dot(convert_float4(q1-32),x4[xo])+(float)sc[2]*dot(convert_float4(q2-32),x4[xo+8])\n"
+"           +(float)sc[4]*dot(convert_float4(q3-32),x4[xo+16])+(float)sc[6]*dot(convert_float4(q4-32),x4[xo+24])); } TAIL }\n"
 "__kernel void mv_iq4_nl(ARGS){ HEAD\n"
 "  for(int b=lid;b<n;b+=WGS){ __global const uchar *p=w+b*18; float d=h2f(p); float s=0.f;\n"
 "    for(int j=0;j<16;j++){ int q=p[2+j]; s+=IQ4NL[q&15]*x[b*32+j]+IQ4NL[q>>4]*x[b*32+j+16]; }\n"
-"    acc+=d*s; } TAIL }\n";
+"    acc+=d*s; } TAIL }\n"
+"__kernel void silu_mul(__global float *g, __global const float *u, int n){ int i=get_global_id(0);\n"
+"  if(i<n){ float x=g[i]; g[i]=x/(1.f+exp(-x))*u[i]; } }\n"
+"__kernel void gelu_mul(__global float *g, __global const float *u, int n){ int i=get_global_id(0);\n"
+"  if(i<n){ float x=g[i]; g[i]=0.5f*x*(1.f+tanh(0.7978845608028654f*(x+0.044715f*x*x*x)))*u[i]; } }\n"
+"__kernel void rms_norm(__global const float *in, __global const float *w, __global float *out, int n, float eps){\n"
+"  int lid=get_local_id(0); __local float red[256]; float s=0.f;\n"
+"  for(int i=lid;i<n;i+=256){ float v=in[i]; s+=v*v; } red[lid]=s; barrier(CLK_LOCAL_MEM_FENCE);\n"
+"  for(int k=128;k>0;k>>=1){ if(lid<k) red[lid]+=red[lid+k]; barrier(CLK_LOCAL_MEM_FENCE); }\n"
+"  float inv=1.f/sqrt(red[0]/(float)n+eps); for(int i=lid;i<n;i+=256) out[i]=in[i]*inv*w[i]; }\n"
+"__kernel void add_vec(__global float *out, __global const float *a, __global const float *b, int n){\n"
+"  int i=get_global_id(0); if(i<n) out[i]=a[i]+b[i]; }\n";
 
 static struct {
     int state;              // 0 not initialized yet, 1 ready, -1 disabled/unavailable
     cl_context ctx;
     cl_command_queue q;
     cl_kernel k[GK_COUNT];
+    cl_kernel k_silu, k_gelu;   // gate = act(gate) * up, for the FFN kept on the GPU
     cl_mem xbuf, ybuf;
     size_t xcap, ycap;      // in bytes
+    cl_mem b[4];            // outputs of fg_gpu_matvec_multi / fg_gpu_ffn
+    size_t bcap[4];
+    cl_kernel k_rms, k_add;     // RMSNorm and vector add, for layers kept on the GPU (gpu_layer_tail)
+    cl_mem c[12];               // the activations of gpu_layer_tail (GC_*)
+    size_t ccap[12];
+    struct { const float *p; int n; uint64_t h; cl_mem m; } cw[1024];   // norm weights uploaded once
+    int ncw;
     cl_ulong vram, max_alloc, budget;
     uint64_t used;
     int n_offloaded, n_skip_type, n_skip_mem;
@@ -2463,6 +2500,14 @@ static void fg_gpu_init_ex(int mode) {
             return;
         }
     }
+    g_gpu.k_silu = cl.CreateKernel(prog, "silu_mul", &err);
+    if (err == CL_SUCCESS) g_gpu.k_gelu = cl.CreateKernel(prog, "gelu_mul", &err);
+    if (err == CL_SUCCESS) g_gpu.k_rms = cl.CreateKernel(prog, "rms_norm", &err);
+    if (err == CL_SUCCESS) g_gpu.k_add = cl.CreateKernel(prog, "add_vec", &err);
+    if (!g_gpu.k_silu || !g_gpu.k_gelu || !g_gpu.k_rms || !g_gpu.k_add || err != CL_SUCCESS) {
+        fprintf(stderr, "[gpu] helper kernels failed (%d)\n", err);
+        return;
+    }
     g_gpu.vram = devs[pick].mem;
     g_gpu.max_alloc = 0;
     cl.GetDeviceInfo(devs[pick].dev, CL_DEVICE_MAX_MEM_ALLOC_SIZE, sizeof(g_gpu.max_alloc), &g_gpu.max_alloc, NULL);
@@ -2520,33 +2565,168 @@ static int gpu_grow_buf(cl_mem *buf, size_t *cap, size_t need, cl_bitfield flags
     return 0;
 }
 
-static int fg_gpu_matvec_raw(cl_mem w, uint32_t type, uint64_t stride,
-                             const float *x, float *out, int cols, int64_t rows) {
+static inline int on_gpu(const tensor_t *t);
+
+// queue y = W·x on the GPU without waiting; x and y are GPU buffers
+static int gpu_enqueue_mv(cl_mem w, uint32_t type, uint64_t stride, cl_mem xb, cl_mem yb,
+                          int cols, int64_t rows) {
     int ki = gpu_kernel_for(type);
     int nb = gpu_nblocks(type, cols);
     if (ki < 0 || nb < 0) return -1;
-    if (gpu_grow_buf(&g_gpu.xbuf, &g_gpu.xcap, (size_t)cols * 4, CL_MEM_READ_ONLY) != 0) return -1;
-    if (gpu_grow_buf(&g_gpu.ybuf, &g_gpu.ycap, (size_t)rows * 4, CL_MEM_WRITE_ONLY) != 0) return -1;
     cl_kernel k = g_gpu.k[ki];
     cl_ulong st = stride;
-    if (cl.EnqueueWriteBuffer(g_gpu.q, g_gpu.xbuf, 0, 0, (size_t)cols * 4, x, 0, NULL, NULL) != CL_SUCCESS) return -1;
     if (cl.SetKernelArg(k, 0, sizeof(cl_mem), &w) != CL_SUCCESS ||
         cl.SetKernelArg(k, 1, sizeof(cl_ulong), &st) != CL_SUCCESS ||
-        cl.SetKernelArg(k, 2, sizeof(cl_mem), &g_gpu.xbuf) != CL_SUCCESS ||
-        cl.SetKernelArg(k, 3, sizeof(cl_mem), &g_gpu.ybuf) != CL_SUCCESS ||
+        cl.SetKernelArg(k, 2, sizeof(cl_mem), &xb) != CL_SUCCESS ||
+        cl.SetKernelArg(k, 3, sizeof(cl_mem), &yb) != CL_SUCCESS ||
         cl.SetKernelArg(k, 4, sizeof(int), &nb) != CL_SUCCESS) return -1;
     size_t gws = (size_t)rows * GPU_WGS, lws = GPU_WGS;
-    if (cl.EnqueueNDRangeKernel(g_gpu.q, k, 1, NULL, &gws, &lws, 0, NULL, NULL) != CL_SUCCESS) return -1;
+    return cl.EnqueueNDRangeKernel(g_gpu.q, k, 1, NULL, &gws, &lws, 0, NULL, NULL) == CL_SUCCESS ? 0 : -1;
+}
+
+static int fg_gpu_matvec_raw(cl_mem w, uint32_t type, uint64_t stride,
+                             const float *x, float *out, int cols, int64_t rows) {
+    if (gpu_kernel_for(type) < 0 || gpu_nblocks(type, cols) < 0) return -1;
+    if (gpu_grow_buf(&g_gpu.xbuf, &g_gpu.xcap, (size_t)cols * 4, CL_MEM_READ_ONLY) != 0) return -1;
+    if (gpu_grow_buf(&g_gpu.ybuf, &g_gpu.ycap, (size_t)rows * 4, CL_MEM_WRITE_ONLY) != 0) return -1;
+    if (cl.EnqueueWriteBuffer(g_gpu.q, g_gpu.xbuf, 0, 0, (size_t)cols * 4, x, 0, NULL, NULL) != CL_SUCCESS) return -1;
+    if (gpu_enqueue_mv(w, type, stride, g_gpu.xbuf, g_gpu.ybuf, cols, rows) != 0) return -1;
     if (cl.EnqueueReadBuffer(g_gpu.q, g_gpu.ybuf, 1, 0, (size_t)rows * 4, out, 0, NULL, NULL) != CL_SUCCESS) return -1;
     return 0;
 }
 
-static int fg_gpu_matvec(tensor_t *t, const float *x, float *out) {
-    int cols = (int)t->ne[0];
+static int64_t tensor_rows(const tensor_t *t) {
     int64_t rows = 1;
     for (int i = 1; i < t->n_dims; i++) rows *= (int64_t)t->ne[i];
-    return fg_gpu_matvec_raw((cl_mem)t->gpu, t->type, row_stride(t->type, (uint64_t)cols),
-                             x, out, cols, rows);
+    return rows;
+}
+
+static int gpu_enqueue_tensor(const tensor_t *t, cl_mem xb, cl_mem yb) {
+    int cols = (int)t->ne[0];
+    return gpu_enqueue_mv((cl_mem)t->gpu, t->type, row_stride(t->type, (uint64_t)cols), xb, yb,
+                          cols, tensor_rows(t));
+}
+
+static int fg_gpu_matvec(tensor_t *t, const float *x, float *out) {
+    return fg_gpu_matvec_raw((cl_mem)t->gpu, t->type, row_stride(t->type, (uint64_t)t->ne[0]),
+                             x, out, (int)t->ne[0], tensor_rows(t));
+}
+
+// Every GPU call ends with the CPU waiting for the result (~50 us on an MX450 under Windows, about
+// as long as a small matvec takes). The two helpers below queue several steps and wait once.
+
+// out[i] = t[i]·x for n (≤ 4) tensors on the GPU that read the same x (Q/K/V, gate/up):
+// one upload of x, one wait. -1: nothing was computed (a tensor is not on the GPU, or an error)
+static int fg_gpu_matvec_multi(int n, tensor_t *const *t, const float *x, float *const *out) {
+    if (n < 2 || n > 4) return -1;
+    int cols = -1;
+    for (int i = 0; i < n; i++) {
+        if (!t[i]) continue;
+        if (!on_gpu(t[i]) || (cols >= 0 && (int)t[i]->ne[0] != cols)) return -1;
+        cols = (int)t[i]->ne[0];
+    }
+    if (cols < 0) return -1;
+    if (gpu_grow_buf(&g_gpu.xbuf, &g_gpu.xcap, (size_t)cols * 4, CL_MEM_READ_ONLY) != 0) return -1;
+    for (int i = 0; i < n; i++)
+        if (t[i] && gpu_grow_buf(&g_gpu.b[i], &g_gpu.bcap[i], (size_t)tensor_rows(t[i]) * 4,
+                                 CL_MEM_READ_WRITE) != 0) return -1;
+    if (cl.EnqueueWriteBuffer(g_gpu.q, g_gpu.xbuf, 0, 0, (size_t)cols * 4, x, 0, NULL, NULL) != CL_SUCCESS)
+        goto fail;
+    for (int i = 0; i < n; i++) {
+        if (!t[i]) continue;
+        if (gpu_enqueue_tensor(t[i], g_gpu.xbuf, g_gpu.b[i]) != 0 ||
+            cl.EnqueueReadBuffer(g_gpu.q, g_gpu.b[i], 0, 0, (size_t)tensor_rows(t[i]) * 4, out[i],
+                                 0, NULL, NULL) != CL_SUCCESS) goto fail;
+    }
+    return cl.Finish(g_gpu.q) == CL_SUCCESS ? 0 : -1;
+fail:
+    cl.Finish(g_gpu.q);   // x and out must not be touched by the queue after we return
+    return -1;
+}
+
+// g = act(g) * u on the GPU (SiLU, or tanh GELU when gelu is set)
+static int gpu_enqueue_act(cl_mem g, cl_mem u, int n, int gelu) {
+    cl_kernel k = gelu ? g_gpu.k_gelu : g_gpu.k_silu;
+    size_t gws = ((size_t)n + 63) / 64 * 64, lws = 64;
+    if (cl.SetKernelArg(k, 0, sizeof(cl_mem), &g) != CL_SUCCESS ||
+        cl.SetKernelArg(k, 1, sizeof(cl_mem), &u) != CL_SUCCESS ||
+        cl.SetKernelArg(k, 2, sizeof(int), &n) != CL_SUCCESS) return -1;
+    return cl.EnqueueNDRangeKernel(g_gpu.q, k, 1, NULL, &gws, &lws, 0, NULL, NULL) == CL_SUCCESS ? 0 : -1;
+}
+
+// out = rmsnorm(in) * w (out may be in); one work-group of 256
+static int gpu_enqueue_rms(cl_mem in, cl_mem w, cl_mem out, int n, float eps) {
+    cl_kernel k = g_gpu.k_rms;
+    size_t gws = 256, lws = 256;
+    if (cl.SetKernelArg(k, 0, sizeof(cl_mem), &in) != CL_SUCCESS ||
+        cl.SetKernelArg(k, 1, sizeof(cl_mem), &w) != CL_SUCCESS ||
+        cl.SetKernelArg(k, 2, sizeof(cl_mem), &out) != CL_SUCCESS ||
+        cl.SetKernelArg(k, 3, sizeof(int), &n) != CL_SUCCESS ||
+        cl.SetKernelArg(k, 4, sizeof(float), &eps) != CL_SUCCESS) return -1;
+    return cl.EnqueueNDRangeKernel(g_gpu.q, k, 1, NULL, &gws, &lws, 0, NULL, NULL) == CL_SUCCESS ? 0 : -1;
+}
+
+// out = a + b (out may be a or b)
+static int gpu_enqueue_add(cl_mem out, cl_mem a, cl_mem b, int n) {
+    cl_kernel k = g_gpu.k_add;
+    size_t gws = ((size_t)n + 63) / 64 * 64, lws = 64;
+    if (cl.SetKernelArg(k, 0, sizeof(cl_mem), &out) != CL_SUCCESS ||
+        cl.SetKernelArg(k, 1, sizeof(cl_mem), &a) != CL_SUCCESS ||
+        cl.SetKernelArg(k, 2, sizeof(cl_mem), &b) != CL_SUCCESS ||
+        cl.SetKernelArg(k, 3, sizeof(int), &n) != CL_SUCCESS) return -1;
+    return cl.EnqueueNDRangeKernel(g_gpu.q, k, 1, NULL, &gws, &lws, 0, NULL, NULL) == CL_SUCCESS ? 0 : -1;
+}
+
+// a float array (a norm weight) on the GPU, uploaded on first use. The cache is keyed by address,
+// length and a hash of the values, so a freed and reused address cannot return old weights
+static cl_mem gpu_const(const float *p, int n) {
+    if (!p || n <= 0) return NULL;
+    uint64_t h = 1469598103934665603ULL;
+    const uint8_t *b = (const uint8_t *)p;
+    int i8 = 0;
+    for (; i8 + 2 <= n; i8 += 2) { uint64_t v; memcpy(&v, b + (size_t)i8 * 4, 8); h = (h ^ v) * 1099511628211ULL; h ^= h >> 32; }
+    if (i8 < n) { uint32_t v; memcpy(&v, b + (size_t)i8 * 4, 4); h = (h ^ v) * 1099511628211ULL; }
+    for (int i = 0; i < g_gpu.ncw; i++)
+        if (g_gpu.cw[i].p == p && g_gpu.cw[i].n == n && g_gpu.cw[i].h == h) return g_gpu.cw[i].m;
+    int slot = g_gpu.ncw;
+    for (int i = 0; i < g_gpu.ncw; i++)
+        if (g_gpu.cw[i].p == p) { cl.ReleaseMemObject(g_gpu.cw[i].m); slot = i; break; }
+    if (slot >= (int)(sizeof(g_gpu.cw) / sizeof(g_gpu.cw[0]))) return NULL;
+    cl_int err = 0;
+    cl_mem m = cl.CreateBuffer(g_gpu.ctx, CL_MEM_READ_ONLY, (size_t)n * 4, NULL, &err);
+    if (!m || err != CL_SUCCESS) { if (slot < g_gpu.ncw) g_gpu.cw[slot] = g_gpu.cw[--g_gpu.ncw]; return NULL; }
+    if (cl.EnqueueWriteBuffer(g_gpu.q, m, 1, 0, (size_t)n * 4, p, 0, NULL, NULL) != CL_SUCCESS) {
+        cl.ReleaseMemObject(m);
+        if (slot < g_gpu.ncw) g_gpu.cw[slot] = g_gpu.cw[--g_gpu.ncw];
+        return NULL;
+    }
+    g_gpu.cw[slot].p = p; g_gpu.cw[slot].n = n; g_gpu.cw[slot].h = h; g_gpu.cw[slot].m = m;
+    if (slot == g_gpu.ncw) g_gpu.ncw++;
+    return m;
+}
+
+// out = down·(act(gate·x) * (up·x)) with all three on the GPU: the ff_dim-wide middle never leaves
+// the GPU. act: SiLU, or tanh GELU when gelu is set. -1: nothing was computed
+static int fg_gpu_ffn(tensor_t *gate, tensor_t *up, tensor_t *down, const float *x, float *out, int gelu) {
+    if (!gate || !up || !down || !on_gpu(gate) || !on_gpu(up) || !on_gpu(down)) return -1;
+    int cols = (int)gate->ne[0];
+    int ff = (int)tensor_rows(gate);
+    if ((int)up->ne[0] != cols || tensor_rows(up) != ff || (int)down->ne[0] != ff) return -1;
+    int64_t rows = tensor_rows(down);
+    if (gpu_grow_buf(&g_gpu.xbuf, &g_gpu.xcap, (size_t)cols * 4, CL_MEM_READ_ONLY) != 0 ||
+        gpu_grow_buf(&g_gpu.b[0], &g_gpu.bcap[0], (size_t)ff * 4, CL_MEM_READ_WRITE) != 0 ||
+        gpu_grow_buf(&g_gpu.b[1], &g_gpu.bcap[1], (size_t)ff * 4, CL_MEM_READ_WRITE) != 0 ||
+        gpu_grow_buf(&g_gpu.b[2], &g_gpu.bcap[2], (size_t)rows * 4, CL_MEM_READ_WRITE) != 0) return -1;
+    if (cl.EnqueueWriteBuffer(g_gpu.q, g_gpu.xbuf, 0, 0, (size_t)cols * 4, x, 0, NULL, NULL) != CL_SUCCESS ||
+        gpu_enqueue_tensor(gate, g_gpu.xbuf, g_gpu.b[0]) != 0 ||
+        gpu_enqueue_tensor(up, g_gpu.xbuf, g_gpu.b[1]) != 0 ||
+        gpu_enqueue_act(g_gpu.b[0], g_gpu.b[1], ff, gelu) != 0 ||
+        gpu_enqueue_tensor(down, g_gpu.b[0], g_gpu.b[2]) != 0 ||
+        cl.EnqueueReadBuffer(g_gpu.q, g_gpu.b[2], 1, 0, (size_t)rows * 4, out, 0, NULL, NULL) != CL_SUCCESS) {
+        cl.Finish(g_gpu.q);
+        return -1;
+    }
+    return 0;
 }
 
 // "Intel(R) Core(TM) i5-1135G7 @ 2.40GHz (8 threads)"
@@ -3024,6 +3204,7 @@ static int matvec(tensor_t *t, const float *x, float *out);
 // in one parallel loop, so x is quantized once, there is one fork/join instead of several, and the
 // small K/V matrices share the threads with Q instead of running alone; the others go through matvec
 static int matvec_multi(int n, tensor_t *const *t, const float *x, float *const *out) {
+    if (fg_gpu_matvec_multi(n, t, x, out) == 0) return 0;
     tensor_t *f[4];
     float *fo[4];
     int nf = 0;
@@ -6116,6 +6297,7 @@ typedef struct {
     int n_ctx, n_vocab;
     int n_expert, n_expert_used, ff_exp;   // MoE — 0 = dense model
     float moe_wscale;                      // expert_weights_scale (0 or 1 = none)
+    int prompt_cpu;                        // 1: the CPU reads prompts, the GPU generates (gpu_prompt_pick)
     struct q4_s *q4;                       // Qwen 4 (qwen4exp) — NULL for every other architecture
 
     tensor_t *tok_embd, *output;
@@ -6185,12 +6367,6 @@ static tensor_t *must_tensor(gguf_t *g, const char *name, int *err) {
     return t;
 }
 
-static int64_t tensor_rows(tensor_t *t) {
-    int64_t r = 1;
-    for (int i = 1; i < t->n_dims; i++) r *= (int64_t)t->ne[i];
-    return r;
-}
-
 // rows r0..r0+n-1 of a 2D matrix as a matrix of its own, pointing into the same data: fused tensors
 // (Phi-3: Q/K/V in attn_qkv, gate/up in ffn_up) become separate matrices without a copy, so every
 // kernel, the repacking and the GPU upload treat them like any other weight. Never freed, like the model
@@ -6215,6 +6391,7 @@ static int exps_shape_ok(const tensor_t *t, int cols, int rows, int n) {
 
 static double now_sec(void);
 static void gpu_auto_pick(model_t *m);
+static void gpu_prompt_pick(model_t *m, double tg);
 static int gpu_fits_ram(uint64_t gpu_bytes);
 static int q4_load(model_t *m, gguf_t *g, const char *arch, int n_ctx);
 static float *q4_forward(model_t *m, int token, int pos);
@@ -6715,6 +6892,7 @@ static int model_load(model_t *m, gguf_t *g, int n_ctx) {
     // the first layers that fit go on the GPU and the rest stay on the CPU.
     // FASTGGUF_GPU_LAYERS=N sets the layer count manually (N > layer count = include the output head)
     fg_gpu_init();
+    int gpu_fits = 0;   // the weights in VRAM also fit in RAM: the CPU can be timed with them
     int gpu_auto = 0;   // time the GPU against the CPU below and keep the faster
     if (g_gpu.state == 1) {
         uint64_t used0 = g_gpu.used;
@@ -6756,7 +6934,8 @@ static int model_load(model_t *m, gguf_t *g, int n_ctx) {
         m->n_gpu = g_gpu.n_offloaded - n0;
         // a GPU asked for explicitly (--device gpu/<n>, FASTGGUF_GPU=on, _DEVICE, _LAYERS) is used as it is
         gpu_auto = m->n_gpu > 0 && !g_gpu.forced && !lenv;
-        if (gpu_auto && !gpu_fits_ram(g_gpu.used - used0)) {
+        gpu_fits = gpu_fits_ram(g_gpu.used - used0);
+        if (gpu_auto && !gpu_fits) {
             printf("[gpu] auto: the model is too large for this PC's RAM - using the GPU without a speed test\n");
             gpu_auto = 0;
         }
@@ -6780,6 +6959,7 @@ static int model_load(model_t *m, gguf_t *g, int n_ctx) {
                    nrp, rbytes / 1048576.0, now_sec() - t0);
     }
     if (gpu_auto) gpu_auto_pick(m);
+    else if (m->n_gpu > 0 && gpu_fits) gpu_prompt_pick(m, 0);
 
     int nswa = 0;
     for (int i = 0; i < m->n_layer; i++) nswa += m->is_swa[i];
@@ -8321,6 +8501,119 @@ static void att_loop(void *ctx, int64_t i0, int64_t i1) {
     }
 }
 
+// -------------------------------------------------------------------------
+// A layer kept on the GPU after attention. Attention itself (RoPE, KV cache, softmax) stays on the
+// CPU; the rest of the layer — output projection, post-norm, residual, FFN norm, gate/up/act/down,
+// post-norm, residual — then the next layer's attention norm and Q/K/V (or, after the last layer,
+// the output norm and the logits) are queued together and the CPU waits once per layer instead of
+// three times. x stays on the GPU between layers.
+// -------------------------------------------------------------------------
+enum { GC_X, GC_ATT, GC_AO, GC_F, GC_GATE, GC_UP, GC_DOWN, GC_CUR, GC_Q, GC_K, GC_V, GC_LOG };
+
+static int gpu_cbuf(int i, int64_t floats) {
+    return gpu_grow_buf(&g_gpu.c[i], &g_gpu.ccap[i], (size_t)floats * 4, CL_MEM_READ_WRITE);
+}
+
+static int gpu_tail_ok(const model_t *m, const layer_t *L) {
+    int E = m->n_embd;
+    return g_gpu.state == 1 && !g_gpu.paused && m->n_ple == 0 && !L->ffn_gate_inp && L->out_scale == 1.0f &&
+           L->ffn_norm && L->wo && L->ffn_gate && L->ffn_up && L->ffn_down &&
+           on_gpu(L->wo) && on_gpu(L->ffn_gate) && on_gpu(L->ffn_up) && on_gpu(L->ffn_down) &&
+           tensor_rows(L->wo) == E && (int)L->ffn_gate->ne[0] == E && (int)L->ffn_up->ne[0] == E &&
+           tensor_rows(L->ffn_gate) == L->ff_dim && tensor_rows(L->ffn_up) == L->ff_dim &&
+           (int)L->ffn_down->ne[0] == L->ff_dim && tensor_rows(L->ffn_down) == E;
+}
+
+// the next layer's Q/K/V can be computed on the GPU (what forward does with matvec_multi)
+static int gpu_qkv_ok(const model_t *m, const layer_t *N, int in) {
+    int E = m->n_embd;
+    return in < m->n_kv_from_start && N->attn_norm && N->wq && N->wk && N->wv &&
+           on_gpu(N->wq) && on_gpu(N->wk) && on_gpu(N->wv) &&
+           (int)N->wq->ne[0] == E && (int)N->wk->ne[0] == E && (int)N->wv->ne[0] == E;
+}
+
+// 0: not done (m->x is valid, the CPU code runs the layer); 1: done, and *next says what is ready:
+// 1 = m->q/k/v of layer il+1, 2 = m->logits, 0 = m->x. *x_gpu: m->x is stale, x is on the GPU.
+// -1: GPU error while m->x was stale (the token cannot be finished)
+static int gpu_layer_tail(model_t *m, int il, int *x_gpu, int *next) {
+    layer_t *L = &m->layers[il];
+    int E = m->n_embd;
+    *next = 0;
+    layer_t *N = il + 1 < m->n_layer ? &m->layers[il + 1] : NULL;
+    int qkv = N && gpu_qkv_ok(m, N, il + 1);
+    int logits = !N && m->output && m->output_norm && on_gpu(m->output) && (int)m->output->ne[0] == E;
+    cl_mem w_ap = NULL, w_fn = NULL, w_fp = NULL, w_next = NULL;
+    int ok = gpu_tail_ok(m, L);
+    if (ok) {
+        w_fn = gpu_const(L->ffn_norm, E);
+        w_ap = L->attn_post_norm ? gpu_const(L->attn_post_norm, E) : NULL;
+        w_fp = L->ffn_post_norm ? gpu_const(L->ffn_post_norm, E) : NULL;
+        ok = w_fn && (!L->attn_post_norm || w_ap) && (!L->ffn_post_norm || w_fp);
+        if (qkv) { w_next = gpu_const(N->attn_norm, E); qkv = w_next != NULL; }
+        if (logits) { w_next = gpu_const(m->output_norm, E); logits = w_next != NULL; }
+    }
+    int att = ok ? (int)L->wo->ne[0] : 0, ff = L->ff_dim;
+    if (ok)
+        ok = gpu_cbuf(GC_X, E) == 0 && gpu_cbuf(GC_ATT, att) == 0 && gpu_cbuf(GC_AO, E) == 0 &&
+             gpu_cbuf(GC_F, E) == 0 && gpu_cbuf(GC_GATE, ff) == 0 && gpu_cbuf(GC_UP, ff) == 0 &&
+             gpu_cbuf(GC_DOWN, E) == 0 && gpu_cbuf(GC_CUR, E) == 0 &&
+             (!qkv || (gpu_cbuf(GC_Q, tensor_rows(N->wq)) == 0 && gpu_cbuf(GC_K, tensor_rows(N->wk)) == 0 &&
+                       gpu_cbuf(GC_V, tensor_rows(N->wv)) == 0)) &&
+             (!logits || gpu_cbuf(GC_LOG, tensor_rows(m->output)) == 0);
+    if (!ok) {
+        if (*x_gpu) {   // the CPU code needs x
+            if (cl.EnqueueReadBuffer(g_gpu.q, g_gpu.c[GC_X], 1, 0, (size_t)E * 4, m->x, 0, NULL, NULL) != CL_SUCCESS)
+                return -1;
+            *x_gpu = 0;
+        }
+        return 0;
+    }
+    cl_mem *c = g_gpu.c;
+    float eps = m->norm_eps;
+    int r = 0;
+    if (!*x_gpu)
+        r |= cl.EnqueueWriteBuffer(g_gpu.q, c[GC_X], 0, 0, (size_t)E * 4, m->x, 0, NULL, NULL) != CL_SUCCESS;
+    r |= cl.EnqueueWriteBuffer(g_gpu.q, c[GC_ATT], 0, 0, (size_t)att * 4, m->attn_out, 0, NULL, NULL) != CL_SUCCESS;
+    r |= gpu_enqueue_tensor(L->wo, c[GC_ATT], c[GC_AO]);
+    if (w_ap) r |= gpu_enqueue_rms(c[GC_AO], w_ap, c[GC_AO], E, eps);
+    r |= gpu_enqueue_add(c[GC_AO], c[GC_AO], c[GC_X], E);              // ao = attention + x
+    r |= gpu_enqueue_rms(c[GC_AO], w_fn, c[GC_F], E, eps);
+    r |= gpu_enqueue_tensor(L->ffn_gate, c[GC_F], c[GC_GATE]);
+    r |= gpu_enqueue_tensor(L->ffn_up, c[GC_F], c[GC_UP]);
+    r |= gpu_enqueue_act(c[GC_GATE], c[GC_UP], ff, m->act_gelu);
+    r |= gpu_enqueue_tensor(L->ffn_down, c[GC_GATE], c[GC_DOWN]);
+    if (w_fp) r |= gpu_enqueue_rms(c[GC_DOWN], w_fp, c[GC_DOWN], E, eps);
+    r |= gpu_enqueue_add(c[GC_X], c[GC_DOWN], c[GC_AO], E);            // x = ffn + ao
+    if (qkv) {
+        r |= gpu_enqueue_rms(c[GC_X], w_next, c[GC_CUR], E, eps);
+        r |= gpu_enqueue_tensor(N->wq, c[GC_CUR], c[GC_Q]);
+        r |= gpu_enqueue_tensor(N->wk, c[GC_CUR], c[GC_K]);
+        r |= gpu_enqueue_tensor(N->wv, c[GC_CUR], c[GC_V]);
+        r |= cl.EnqueueReadBuffer(g_gpu.q, c[GC_Q], 0, 0, (size_t)tensor_rows(N->wq) * 4, m->q, 0, NULL, NULL) != CL_SUCCESS;
+        r |= cl.EnqueueReadBuffer(g_gpu.q, c[GC_K], 0, 0, (size_t)tensor_rows(N->wk) * 4, m->k, 0, NULL, NULL) != CL_SUCCESS;
+        r |= cl.EnqueueReadBuffer(g_gpu.q, c[GC_V], 0, 0, (size_t)tensor_rows(N->wv) * 4, m->v, 0, NULL, NULL) != CL_SUCCESS;
+        *next = 1;
+    } else if (logits) {
+        r |= gpu_enqueue_rms(c[GC_X], w_next, c[GC_CUR], E, eps);
+        r |= gpu_enqueue_tensor(m->output, c[GC_CUR], c[GC_LOG]);
+        r |= cl.EnqueueReadBuffer(g_gpu.q, c[GC_LOG], 0, 0, (size_t)tensor_rows(m->output) * 4, m->logits,
+                                  0, NULL, NULL) != CL_SUCCESS;
+        *next = 2;
+    } else {
+        r |= cl.EnqueueReadBuffer(g_gpu.q, c[GC_X], 0, 0, (size_t)E * 4, m->x, 0, NULL, NULL) != CL_SUCCESS;
+    }
+    r |= cl.Finish(g_gpu.q) != CL_SUCCESS;
+    if (r) {
+        fprintf(stderr, "[gpu] layer %d failed on the GPU - continuing on the CPU\n", il);
+        g_gpu.state = -1;
+        *next = 0;
+        if (*x_gpu) return -1;   // x was only on the GPU
+        return 0;                // m->x is untouched: the CPU code redoes the layer
+    }
+    *x_gpu = *next != 0;
+    return 1;
+}
+
 static float *forward(model_t *m, int token, int pos) {
     if (m->q4) return q4_forward(m, token, pos);
     int n_embd = m->n_embd, n_ple = m->n_ple;
@@ -8348,8 +8641,11 @@ static float *forward(model_t *m, int token, int pos) {
     }
 
     // 3. the layers
+    int x_gpu = 0, ready = 0;   // gpu_layer_tail: x only on the GPU; what it prepared (1 q/k/v, 2 logits)
     for (int il = 0; il < m->n_layer; il++) {
         layer_t *L = &m->layers[il];
+        int pre = ready == 1;   // this layer's q/k/v already came from the GPU
+        ready = 0;
         int swa = m->is_swa[il];
         int hd = L->head_dim;
         int n_rot = swa ? m->n_rot_swa : m->n_rot;
@@ -8360,13 +8656,17 @@ static float *forward(model_t *m, int token, int pos) {
                           ? m->rope_freqs : NULL;
 
         // attn_norm
-        memcpy(m->cur, m->x, n_embd * sizeof(float));
-        rmsnorm_w(m->cur, L->attn_norm, n_embd, m->norm_eps);
+        if (!pre) {
+            memcpy(m->cur, m->x, n_embd * sizeof(float));
+            rmsnorm_w(m->cur, L->attn_norm, n_embd, m->norm_eps);
+        }
 
         // Q → (bias) → per-head norm if present → RoPE (Q, K and V computed together when this layer
         // owns its cache entries)
         int own_kv = il < m->n_kv_from_start, kv_done = 0;
-        if (own_kv && L->wv) {
+        if (pre) {
+            kv_done = 1;
+        } else if (own_kv && L->wv) {
             tensor_t *tq[3] = { L->wq, L->wk, L->wv };
             float *oq[3] = { m->q, m->k, m->v };
             if (matvec_multi(3, tq, m->cur, oq) != 0) return NULL;
@@ -8525,6 +8825,11 @@ static float *forward(model_t *m, int token, int pos) {
                    pos, il, dbg_serr, dbg_smax, sqrtf(oe / (on + 1e-9f)));
         }
 
+        // the rest of the layer on the GPU, with one wait
+        int gt = gpu_layer_tail(m, il, &x_gpu, &ready);
+        if (gt < 0) return NULL;
+        if (gt > 0) continue;
+
         // output projection + post_attention_norm (if present) + residual
         if (matvec(L->wo, m->attn_out, m->ao) != 0) return NULL;
         if (L->attn_post_norm) rmsnorm_w(m->ao, L->attn_post_norm, n_embd, m->norm_eps);
@@ -8535,7 +8840,7 @@ static float *forward(model_t *m, int token, int pos) {
         rmsnorm_w(m->f, L->ffn_norm, n_embd, m->norm_eps);
         if (L->ffn_gate_inp) {
             if (moe_ffn(m, L, m->f, m->ffn_out) != 0) return NULL;
-        } else {
+        } else if (fg_gpu_ffn(L->ffn_gate, L->ffn_up, L->ffn_down, m->f, m->ffn_out, m->act_gelu) != 0) {
             tensor_t *tf[2] = { L->ffn_gate, L->ffn_up };
             float *of[2] = { m->gate, m->up };
             if (matvec_multi(2, tf, m->f, of) != 0) return NULL;
@@ -8564,9 +8869,11 @@ static float *forward(model_t *m, int token, int pos) {
         memcpy(m->x, m->ffn_out, n_embd * sizeof(float));
     }
 
-    // 4. final norm + LM head + softcap
-    rmsnorm_w(m->x, m->output_norm, n_embd, m->norm_eps);
-    if (matvec(m->output, m->x, m->logits) != 0) return NULL;
+    // 4. final norm + LM head (unless the GPU already did both) + softcap
+    if (ready != 2) {
+        rmsnorm_w(m->x, m->output_norm, n_embd, m->norm_eps);
+        if (matvec(m->output, m->x, m->logits) != 0) return NULL;
+    }
     if (m->final_softcap > 0.0f) {
         float cp = m->final_softcap;
         for (int i = 0; i < m->n_vocab; i++)
@@ -8931,6 +9238,8 @@ static int forward_chunk(model_t *m, const int *toks, int nb, int pos0, int want
 // Gemma 4 per-layer embeddings and the KV debug mode go token by token through forward(), and so
 // does everything when FASTGGUF_BATCH=0 (same results, slower — a safety switch). Qwen 4 has its
 // own batched path (q4_forward_chunk).
+#define PROMPT_CPU_MIN 8        // with m->prompt_cpu: shorter batches stay on the GPU
+
 static float *forward_batch(model_t *m, const int *tokens, int n, int pos0) {
     if (n <= 0) return NULL;
     const char *be = getenv("FASTGGUF_BATCH");
@@ -8948,11 +9257,14 @@ static float *forward_batch(model_t *m, const int *tokens, int n, int pos0) {
             if (!(lg = forward(m, tokens[i], pos0 + i))) return NULL;
         return lg;
     }
-    for (int c = 0; c < n; c += FG_BATCH) {
+    int paused = g_gpu.paused, rc = 0;
+    if (m->prompt_cpu && n >= PROMPT_CPU_MIN) g_gpu.paused = 1;
+    for (int c = 0; c < n && rc == 0; c += FG_BATCH) {
         int nb = n - c < FG_BATCH ? n - c : FG_BATCH;
-        if (forward_chunk(m, tokens + c, nb, pos0 + c, c + nb == n) != 0) return NULL;
+        rc = forward_chunk(m, tokens + c, nb, pos0 + c, c + nb == n);
     }
-    return m->logits;
+    g_gpu.paused = paused;
+    return rc == 0 ? m->logits : NULL;
 }
 
 // =========================================================================
@@ -9144,10 +9456,9 @@ static int gen_finish(gen_t *g) {
 
 // =========================================================================
 // --device auto (the default): GPU or CPU, whichever generates faster on this machine.
-// The GPU path sends every matrix product to the card and waits for it (~170 round trips per token
-// for a 24-layer model), and prompts go through it token by token, so a small GPU or a small model
-// can be far slower than the CPU — an MX450 was 3x slower than a 4-core laptop CPU at generation and
-// 8x slower on prompts. model_load uploads the weights, then times a few tokens both ways and keeps
+// Attention runs on the CPU, so the GPU path waits for the card once per layer, and a small GPU or a
+// small model can be slower than the CPU — an MX450 is only 10-20% faster than a 4-core laptop CPU at
+// generation, and 4-10x slower on prompts (see gpu_prompt_pick). model_load uploads the weights, then times a few tokens both ways and keeps
 // the faster; the GPU has to win by a margin (FG_GPU_AUTO_RATIO), because prompts and speculative
 // decoding run better on the CPU. --device gpu skips the test and always uses the GPU.
 // =========================================================================
@@ -9198,6 +9509,29 @@ static void gpu_auto_free(model_t *m, tensor_t *t, int use_gpu) {
     }
 }
 
+// Prompts go through the GPU one token at a time, while the CPU reads each weight once for a whole
+// batch: a small GPU can win at generation and still lose by far on prompts. The KV cache is in RAM
+// either way, so the two can be split. tg: seconds per token on the GPU (<= 0: measured here)
+static void gpu_prompt_pick(model_t *m, double tg) {
+    enum { N = 32 };
+    int toks[N] = { 0 };
+    m->prompt_cpu = 0;
+    if (g_gpu.state != 1 || m->n_gpu == 0 || m->q4 || m->n_ple > 0 || m->kvq == 2 || m->n_ctx < N) return;
+    if (tg <= 0) tg = time_forward(m);
+    if (tg <= 0) return;
+    m->prompt_cpu = 1;
+    double tc = -1;
+    for (int i = 0; i < 2; i++) {       // the first pass reads the weights into the caches
+        double t0 = now_sec();
+        if (!forward_batch(m, toks, N, 0)) { tc = -1; break; }
+        tc = (now_sec() - t0) / N;
+        if (tc * N > 1.0) break;        // a large model: one pass is enough
+    }
+    m->prompt_cpu = tc > 0 && tc < tg;
+    if (m->prompt_cpu)
+        printf("[gpu] prompts are read on the CPU (%.1f ms/token, %.1f on the GPU)\n", tc * 1e3, tg * 1e3);
+}
+
 static void gpu_auto_pick(model_t *m) {
     double tg = time_forward(m);
     g_gpu.paused = 1;               // the same tokens with every matrix on the CPU
@@ -9216,6 +9550,7 @@ static void gpu_auto_pick(model_t *m) {
     }
     gpu_auto_free(m, m->ple_model_proj, use_gpu);
     gpu_auto_free(m, m->output, use_gpu);
+    if (use_gpu) gpu_prompt_pick(m, tg);
 }
 
 // =========================================================================
