@@ -251,7 +251,8 @@ fastgguf chat model.gguf --device ask     # show a menu and choose
 
 Without `--device` (or with `auto`), fastgguf takes the best discrete GPU (most VRAM), times a few tokens
 on it and on the CPU while loading, and keeps the faster one: a small laptop GPU can be slower than the
-CPU. The result is printed at start-up. The test is skipped, and the GPU used, when the part of the model
+CPU. The result is printed at start-up. Prompts are timed separately: when the CPU reads them faster, it
+reads the prompt and the GPU generates the answer. The test is skipped, and the GPU used, when the part of the model
 on the GPU is larger than 60 % of the RAM or `FASTGGUF_GPU_LAYERS` is set. `--device` replaces
 `FASTGGUF_GPU` and `FASTGGUF_GPU_DEVICE`. On Windows, a card whose driver does not answer is named at
 start-up instead of being skipped without a word.
