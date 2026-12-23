@@ -25,6 +25,8 @@ PRESETS = {
     "llama-3.2-1b":   ("llama",  2048,  16,   32,   8,   64,     8192, 128256, True,  False),
     "llama-3.2-3b":   ("llama",  3072,  28,   24,   8,  128,     8192, 128256, True,  False),
     "llama-3.1-8b":   ("llama",  4096,  32,   32,   8,  128,    14336, 128256, False, False),
+    "qwen3-0.6b":     ("qwen3",  1024,  28,   16,   8,  128,     3072, 151936, True,  False),
+    "qwen3-1.7b":     ("qwen3",  2048,  28,   16,   8,  128,     6144, 151936, True,  False),
     "qwen3-4b":       ("qwen3",  2560,  36,   32,   8,  128,     9728, 151936, True,  False),
     "gemma-3-1b":     ("gemma3", 1152,  26,    4,   1,  256,     6912, 262144, True,  False),
     "gemma-3-4b":     ("gemma3", 2560,  34,    8,   4,  256,    10240, 262144, True,  False),
