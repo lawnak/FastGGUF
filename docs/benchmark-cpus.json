@@ -1,0 +1,543 @@
+{
+  "cpu": "Intel Core i5-1135G7 @ 2.40GHz (laptop, 4 cores, 8 threads, on mains power), Windows 11",
+  "date": "2026-12-23",
+  "version": "v0.14.0",
+  "method": {
+    "files": "tools/synth_gguf.py qwen3-0.6b / qwen3-1.7b q4_k_m (real layer sizes, random weights)",
+    "generation": "32 or 48 tokens after a short prompt (portable C: 16), FASTGGUF_SPEC=0, --temp 0",
+    "prompt": "about 512 tokens, after /reset; read by the CPU in every row, also with a GPU (it was faster)",
+    "kept": "all runs are listed; the README shows the best one of each kind, because other programs were running and can only slow a run down"
+  },
+  "rows": [
+    {
+      "model": "qwen3-0.6b-q4_k_m",
+      "device": "cpu",
+      "kernels": "AVX2",
+      "threads": 8,
+      "generation": 69.65,
+      "prompt": 304.96,
+      "generation_after_512": 59.62,
+      "load_percent_just_before": 57
+    },
+    {
+      "model": "qwen3-0.6b-q4_k_m",
+      "device": "cpu",
+      "kernels": "AVX2",
+      "threads": 8,
+      "generation": 80.17,
+      "prompt": 366.43,
+      "generation_after_512": 62.63,
+      "load_percent_just_before": 16
+    },
+    {
+      "model": "qwen3-0.6b-q4_k_m",
+      "device": "cpu",
+      "kernels": "AVX2",
+      "threads": 8,
+      "generation": 81.89,
+      "prompt": 308.18,
+      "generation_after_512": 40.76,
+      "load_percent_just_before": 11
+    },
+    {
+      "model": "qwen3-0.6b-q4_k_m",
+      "device": "cpu",
+      "kernels": "AVX2",
+      "threads": 8,
+      "generation": 74.86,
+      "prompt": 247.68,
+      "generation_after_512": 52.16,
+      "other_load_percent": 24
+    },
+    {
+      "model": "qwen3-0.6b-q4_k_m",
+      "device": "cpu",
+      "kernels": "AVX2",
+      "threads": 8,
+      "generation": 61.45,
+      "prompt": 319.48,
+      "generation_after_512": 51.82,
+      "other_load_percent": 19
+    },
+    {
+      "model": "qwen3-0.6b-q4_k_m",
+      "device": "cpu",
+      "kernels": "AVX-512 VNNI",
+      "threads": 8,
+      "generation": 65.23,
+      "prompt": 404.62,
+      "generation_after_512": 40.16,
+      "load_percent_just_before": 34
+    },
+    {
+      "model": "qwen3-0.6b-q4_k_m",
+      "device": "cpu",
+      "kernels": "AVX-512 VNNI",
+      "threads": 8,
+      "generation": 84.97,
+      "prompt": 564.47,
+      "generation_after_512": 61.05,
+      "load_percent_just_before": 12
+    },
+    {
+      "model": "qwen3-0.6b-q4_k_m",
+      "device": "cpu",
+      "kernels": "AVX-512 VNNI",
+      "threads": 8,
+      "generation": 85.7,
+      "prompt": 616.58,
+      "generation_after_512": 64.03,
+      "load_percent_just_before": 18
+    },
+    {
+      "model": "qwen3-0.6b-q4_k_m",
+      "device": "cpu",
+      "kernels": "AVX-512 VNNI",
+      "threads": 8,
+      "generation": 46.74,
+      "prompt": 523.02,
+      "generation_after_512": 52.41,
+      "other_load_percent": 25
+    },
+    {
+      "model": "qwen3-0.6b-q4_k_m",
+      "device": "cpu",
+      "kernels": "AVX-512 VNNI",
+      "threads": 8,
+      "generation": 54.11,
+      "prompt": 485.37,
+      "generation_after_512": 52.92,
+      "other_load_percent": 26
+    },
+    {
+      "model": "qwen3-0.6b-q4_k_m",
+      "device": "cpu",
+      "kernels": "AVX-512 VNNI",
+      "threads": 8,
+      "generation": 33.45,
+      "prompt": 269.67,
+      "generation_after_512": 39.68,
+      "other_load_percent": 42
+    },
+    {
+      "model": "qwen3-0.6b-q4_k_m",
+      "device": "NVIDIA GeForce MX450",
+      "kernels": "AVX-512 VNNI",
+      "threads": 8,
+      "generation": 78.21,
+      "prompt": 494.29,
+      "generation_after_512": 46.95,
+      "load_percent_just_before": 52
+    },
+    {
+      "model": "qwen3-0.6b-q4_k_m",
+      "device": "NVIDIA GeForce MX450",
+      "kernels": "AVX-512 VNNI",
+      "threads": 8,
+      "generation": 86.08,
+      "prompt": 623.86,
+      "generation_after_512": 60.57,
+      "load_percent_just_before": 12
+    },
+    {
+      "model": "qwen3-0.6b-q4_k_m",
+      "device": "NVIDIA GeForce MX450",
+      "kernels": "AVX-512 VNNI",
+      "threads": 8,
+      "generation": 82.04,
+      "prompt": 472.32,
+      "generation_after_512": 57.25,
+      "load_percent_just_before": 18
+    },
+    {
+      "model": "qwen3-0.6b-q4_k_m",
+      "device": "NVIDIA GeForce MX450",
+      "kernels": "AVX-512 VNNI",
+      "threads": 8,
+      "generation": 40.44,
+      "prompt": 213.5,
+      "generation_after_512": 33.43,
+      "other_load_percent": 62
+    },
+    {
+      "model": "qwen3-0.6b-q4_k_m",
+      "device": "NVIDIA GeForce MX450",
+      "kernels": "AVX-512 VNNI",
+      "threads": 8,
+      "generation": 84.25,
+      "prompt": 536.34,
+      "generation_after_512": 54.32,
+      "other_load_percent": 17
+    },
+    {
+      "model": "qwen3-0.6b-q4_k_m",
+      "device": "Intel Iris Xe",
+      "kernels": "AVX-512 VNNI",
+      "threads": 8,
+      "generation": 16.49,
+      "prompt": 528.15,
+      "generation_after_512": 14.44,
+      "load_percent_just_before": 28
+    },
+    {
+      "model": "qwen3-0.6b-q4_k_m",
+      "device": "Intel Iris Xe",
+      "kernels": "AVX-512 VNNI",
+      "threads": 8,
+      "generation": 16.81,
+      "prompt": 602.59,
+      "generation_after_512": 14.16,
+      "load_percent_just_before": 17
+    },
+    {
+      "model": "qwen3-0.6b-q4_k_m",
+      "device": "Intel Iris Xe",
+      "kernels": "AVX-512 VNNI",
+      "threads": 8,
+      "generation": 15.99,
+      "prompt": 230.19,
+      "generation_after_512": 11.92,
+      "other_load_percent": 36
+    },
+    {
+      "model": "qwen3-0.6b-q4_k_m",
+      "device": "Intel Iris Xe",
+      "kernels": "AVX-512 VNNI",
+      "threads": 8,
+      "generation": 16.51,
+      "prompt": 343.35,
+      "generation_after_512": 12.04,
+      "other_load_percent": 38
+    },
+    {
+      "model": "qwen3-0.6b-q4_k_m",
+      "device": "cpu",
+      "kernels": "generic (no AVX2)",
+      "threads": 8,
+      "generation": 5.87,
+      "prompt": 31.81,
+      "generation_after_512": 3.28,
+      "load_percent_just_before": 17
+    },
+    {
+      "model": "qwen3-0.6b-q4_k_m",
+      "device": "cpu",
+      "kernels": "generic (no AVX2)",
+      "threads": 8,
+      "generation": 4.76,
+      "prompt": 39.28,
+      "generation_after_512": 4.1,
+      "load_percent_just_before": 32
+    },
+    {
+      "model": "qwen3-0.6b-q4_k_m",
+      "device": "cpu",
+      "kernels": "generic (no AVX2)",
+      "threads": 8,
+      "generation": 5.97,
+      "prompt": 24.22,
+      "generation_after_512": 4.18,
+      "other_load_percent": 43
+    },
+    {
+      "model": "qwen3-0.6b-q4_k_m",
+      "device": "cpu",
+      "kernels": "generic (no AVX2)",
+      "threads": 8,
+      "generation": 4.69,
+      "prompt": 30.95,
+      "generation_after_512": 4.91,
+      "other_load_percent": 29
+    },
+    {
+      "model": "qwen3-1.7b-q4_k_m",
+      "device": "cpu",
+      "kernels": "AVX2",
+      "threads": 8,
+      "generation": 25.08,
+      "prompt": 86.44,
+      "generation_after_512": 14.56,
+      "load_percent_just_before": 65
+    },
+    {
+      "model": "qwen3-1.7b-q4_k_m",
+      "device": "cpu",
+      "kernels": "AVX2",
+      "threads": 8,
+      "generation": 18.66,
+      "prompt": 62.16,
+      "generation_after_512": 17.19,
+      "load_percent_just_before": 49
+    },
+    {
+      "model": "qwen3-1.7b-q4_k_m",
+      "device": "cpu",
+      "kernels": "AVX2",
+      "threads": 8,
+      "generation": 27.26,
+      "prompt": 48.08,
+      "generation_after_512": 12.37,
+      "other_load_percent": 51
+    },
+    {
+      "model": "qwen3-1.7b-q4_k_m",
+      "device": "cpu",
+      "kernels": "AVX2",
+      "threads": 8,
+      "generation": 27.81,
+      "prompt": 88.51,
+      "generation_after_512": 27.37,
+      "other_load_percent": 17
+    },
+    {
+      "model": "qwen3-1.7b-q4_k_m",
+      "device": "cpu",
+      "kernels": "AVX2",
+      "threads": 8,
+      "generation": 18.97,
+      "prompt": 70.36,
+      "generation_after_512": 24.88,
+      "other_load_percent": 31
+    },
+    {
+      "model": "qwen3-1.7b-q4_k_m",
+      "device": "cpu",
+      "kernels": "AVX2",
+      "threads": 8,
+      "generation": 28.95,
+      "prompt": 90.2,
+      "generation_after_512": 23.31,
+      "other_load_percent": 16
+    },
+    {
+      "model": "qwen3-1.7b-q4_k_m",
+      "device": "cpu",
+      "kernels": "AVX2",
+      "threads": 8,
+      "generation": 18.41,
+      "prompt": 72.12,
+      "generation_after_512": 19.13,
+      "other_load_percent": 29
+    },
+    {
+      "model": "qwen3-1.7b-q4_k_m",
+      "device": "cpu",
+      "kernels": "AVX-512 VNNI",
+      "threads": 8,
+      "generation": 20.67,
+      "prompt": 172.7,
+      "generation_after_512": 22.04,
+      "load_percent_just_before": 32
+    },
+    {
+      "model": "qwen3-1.7b-q4_k_m",
+      "device": "cpu",
+      "kernels": "AVX-512 VNNI",
+      "threads": 8,
+      "generation": 24.32,
+      "prompt": 146.2,
+      "generation_after_512": 18.74,
+      "load_percent_just_before": 98
+    },
+    {
+      "model": "qwen3-1.7b-q4_k_m",
+      "device": "cpu",
+      "kernels": "AVX-512 VNNI",
+      "threads": 8,
+      "generation": 19.9,
+      "prompt": 149.5,
+      "generation_after_512": 21.85,
+      "other_load_percent": 27
+    },
+    {
+      "model": "qwen3-1.7b-q4_k_m",
+      "device": "cpu",
+      "kernels": "AVX-512 VNNI",
+      "threads": 8,
+      "generation": 25.14,
+      "prompt": 115.54,
+      "generation_after_512": 11.58,
+      "other_load_percent": 46
+    },
+    {
+      "model": "qwen3-1.7b-q4_k_m",
+      "device": "cpu",
+      "kernels": "AVX-512 VNNI",
+      "threads": 8,
+      "generation": 20.59,
+      "prompt": 87.91,
+      "generation_after_512": 13.94,
+      "other_load_percent": 49
+    },
+    {
+      "model": "qwen3-1.7b-q4_k_m",
+      "device": "cpu",
+      "kernels": "AVX-512 VNNI",
+      "threads": 8,
+      "generation": 13.86,
+      "prompt": 70.24,
+      "generation_after_512": 11.25,
+      "other_load_percent": 53
+    },
+    {
+      "model": "qwen3-1.7b-q4_k_m",
+      "device": "cpu",
+      "kernels": "AVX-512 VNNI",
+      "threads": 8,
+      "generation": 17.47,
+      "prompt": 113.32,
+      "generation_after_512": 16.26,
+      "other_load_percent": 36
+    },
+    {
+      "model": "qwen3-1.7b-q4_k_m",
+      "device": "cpu",
+      "kernels": "AVX-512 VNNI",
+      "threads": 8,
+      "generation": 20.18,
+      "prompt": 104.62,
+      "generation_after_512": 19.48,
+      "other_load_percent": 40
+    },
+    {
+      "model": "qwen3-1.7b-q4_k_m",
+      "device": "cpu",
+      "kernels": "AVX-512 VNNI",
+      "threads": 8,
+      "generation": 25.02,
+      "prompt": 123.99,
+      "generation_after_512": 15.06,
+      "other_load_percent": 39
+    },
+    {
+      "model": "qwen3-1.7b-q4_k_m",
+      "device": "cpu",
+      "kernels": "AVX-512 VNNI",
+      "threads": 8,
+      "generation": 29.6,
+      "prompt": 147.17,
+      "generation_after_512": 23.98,
+      "other_load_percent": 23
+    },
+    {
+      "model": "qwen3-1.7b-q4_k_m",
+      "device": "cpu",
+      "kernels": "AVX-512 VNNI",
+      "threads": 8,
+      "generation": 24.03,
+      "prompt": 131.84,
+      "generation_after_512": 19.23,
+      "other_load_percent": 32
+    },
+    {
+      "model": "qwen3-1.7b-q4_k_m",
+      "device": "NVIDIA GeForce MX450",
+      "kernels": "AVX-512 VNNI",
+      "threads": 8,
+      "generation": 46.0,
+      "prompt": 191.29,
+      "generation_after_512": 32.89,
+      "load_percent_just_before": 20
+    },
+    {
+      "model": "qwen3-1.7b-q4_k_m",
+      "device": "NVIDIA GeForce MX450",
+      "kernels": "AVX-512 VNNI",
+      "threads": 8,
+      "generation": 42.23,
+      "prompt": 106.81,
+      "generation_after_512": 25.65,
+      "load_percent_just_before": 27
+    },
+    {
+      "model": "qwen3-1.7b-q4_k_m",
+      "device": "NVIDIA GeForce MX450",
+      "kernels": "AVX-512 VNNI",
+      "threads": 8,
+      "generation": 45.22,
+      "prompt": 169.28,
+      "generation_after_512": 33.03,
+      "other_load_percent": 30
+    },
+    {
+      "model": "qwen3-1.7b-q4_k_m",
+      "device": "NVIDIA GeForce MX450",
+      "kernels": "AVX-512 VNNI",
+      "threads": 8,
+      "generation": 43.73,
+      "prompt": 169.65,
+      "generation_after_512": 21.18,
+      "other_load_percent": 42
+    },
+    {
+      "model": "qwen3-1.7b-q4_k_m",
+      "device": "Intel Iris Xe",
+      "kernels": "AVX-512 VNNI",
+      "threads": 8,
+      "generation": 7.41,
+      "prompt": 159.51,
+      "generation_after_512": 6.7,
+      "load_percent_just_before": 11
+    },
+    {
+      "model": "qwen3-1.7b-q4_k_m",
+      "device": "Intel Iris Xe",
+      "kernels": "AVX-512 VNNI",
+      "threads": 8,
+      "generation": 7.43,
+      "prompt": 164.29,
+      "generation_after_512": 6.24,
+      "load_percent_just_before": 21
+    },
+    {
+      "model": "qwen3-1.7b-q4_k_m",
+      "device": "Intel Iris Xe",
+      "kernels": "AVX-512 VNNI",
+      "threads": 8,
+      "generation": 6.38,
+      "prompt": 158.96,
+      "generation_after_512": 6.93,
+      "other_load_percent": 29
+    },
+    {
+      "model": "qwen3-1.7b-q4_k_m",
+      "device": "Intel Iris Xe",
+      "kernels": "AVX-512 VNNI",
+      "threads": 8,
+      "generation": 5.31,
+      "prompt": 143.28,
+      "generation_after_512": 6.61,
+      "other_load_percent": 50
+    },
+    {
+      "model": "qwen3-1.7b-q4_k_m",
+      "device": "cpu",
+      "kernels": "generic (no AVX2)",
+      "threads": 8,
+      "generation": 1.8,
+      "prompt": 12.61,
+      "generation_after_512": 1.41,
+      "other_load_percent": 25
+    },
+    {
+      "model": "qwen3-1.7b-q4_k_m",
+      "device": "cpu",
+      "kernels": "generic (no AVX2)",
+      "threads": 8,
+      "generation": 1.76,
+      "prompt": 11.87,
+      "generation_after_512": 1.17,
+      "other_load_percent": 30
+    },
+    {
+      "model": "qwen3-1.7b-q4_k_m",
+      "device": "cpu",
+      "kernels": "generic (no AVX2)",
+      "threads": 8,
+      "generation": 1.41,
+      "prompt": 11.05,
+      "generation_after_512": 0.83,
+      "other_load_percent": 40
+    }
+  ]
+}

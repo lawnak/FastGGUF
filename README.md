@@ -212,15 +212,30 @@ Windows 10/11, Linux, macOS. The prebuilt Windows download is a single static `.
 
 ### CPUs
 
-| CPU | Path used | Speed |
-|---|---|---|
-| Intel 12th gen+ (Alder Lake: AVX-VNNI), Intel Ice Lake / Sapphire Rapids, AMD Zen 4/5 (AVX-512 VNNI) | integer kernels with the VNNI dot-product instruction | ★★★+ |
-| Intel 4th gen Core (Haswell, 2013) and newer, AMD Ryzen / EPYC (Zen, 2017) and newer — **any x86-64 with AVX2** | AVX2 integer kernels | ★★★ |
-| Older x86-64 without AVX2 (Sandy/Ivy Bridge, AMD FX, Atom/Celeron) | portable C | ★ |
+Speeds are tokens per second with **Qwen3** Q4_K_M files: **generation / reading the prompt**.
 
-The release downloads contain all three and choose at start-up (`FASTGGUF_CPU=avx512|avxvnni|avx2|sse2`
-forces one). A build made with `make` on your own machine uses `-march=native` instead.
-| ARM: Apple Silicon (M1–M4), Snapdragon, Raspberry Pi 4/5 | portable C (no NEON kernels yet) | ★ |
+| Processors | Kernels (`FASTGGUF_CPU`) | Qwen3 0.6B | Qwen3 1.7B | Qwen3 4B |
+|---|---|---|---|---|
+| **Intel** Core 11th gen and Ice Lake laptops (10th gen), Xeon Ice Lake / Sapphire Rapids and newer; **AMD** Zen 4 / Zen 5 (Ryzen 7000 and newer desktops, EPYC 9004 / 9005) | AVX-512 VNNI (`avx512`) | 85.7 / 617 ¹ | 29.6 / 173 ¹ | 11.8 / 83 ² |
+| **Intel** Core 12th gen (Alder Lake) and newer, Core Ultra | AVX-VNNI (`avxvnni`) | not measured | not measured | not measured |
+| **Intel** Core 4th gen (Haswell, 2013) and newer, **AMD** Zen 1 – Zen 3 (Ryzen 1000 – 5000): any x86-64 with AVX2 | AVX2 (`avx2`) | 81.9 / 366 ¹ | 28.9 / 90 ¹ | not measured |
+| Older x86-64 without AVX2 (Sandy / Ivy Bridge, AMD FX, older Atom / Celeron) | portable C (`sse2`) | 6.0 / 39 ¹ | 1.8 / 13 ¹ | not measured |
+| **ARM**: Apple Silicon, Snapdragon, Raspberry Pi 4 / 5 | portable C, no NEON kernels yet (build it yourself) | not measured | not measured | not measured |
+
+¹ Laptop with an Intel Core i5-1135G7 (4 cores, 8 threads), Windows 11, v0.14.0. All three kernel sets ran
+on this one CPU, chosen with `FASTGGUF_CPU`, so the rows compare the kernels: a processor that really is
+older will be slower than its row. 32 or 48 tokens generated after a short prompt (portable C: 16), then a
+prompt of about 512 tokens; speculative decoding off. Best of 3 to 11 runs, like `tools/bench.py`: other
+programs were using part of the CPU, which can only slow a run down. All runs:
+[`docs/benchmark-cpus.json`](docs/benchmark-cpus.json).
+
+² Intel Xeon @ 2.1 GHz (Sapphire Rapids), cloud VM with 4 vCPUs, from the [Speed](#speed) table.
+
+The model files have Qwen3's exact layer sizes and random weights (`tools/synth_gguf.py`).
+
+The release downloads contain all four x86-64 kernel sets and choose the fastest one your CPU supports at
+start-up (`FASTGGUF_CPU` forces one). A build made with `make` on your own machine uses `-march=native`
+instead.
 
 All cores are used through OpenMP (set `OMP_NUM_THREADS` to change it). Generation speed is
 limited mostly by **memory bandwidth**: dual-channel DDR5 is roughly 1.7× faster than
@@ -238,6 +253,14 @@ ROCm SDK needed. Run `fastgguf gpu` to see what it finds.
 | **Intel** Arc (discrete) | supported, used automatically when faster than the CPU |
 | Intel / AMD **integrated** graphics (Iris Xe, UHD, Radeon 680M/780M) | supported, but only with `--device gpu` (by default integrated GPUs are skipped, since they share RAM with the CPU) |
 | Apple GPUs (Metal) | not supported — runs on the CPU |
+
+Generation speed with the same Qwen3 files on the laptop from the CPU table, in tokens per second (on both
+GPUs, fastgguf let the CPU read the prompt, because that was faster):
+
+| GPU | Qwen3 0.6B | Qwen3 1.7B |
+|---|---|---|
+| NVIDIA GeForce MX450, 2 GB | 86.1 | 46.0 |
+| Intel Iris Xe (integrated) | 16.8 | 7.4 |
 
 **Choosing between CPU and GPU.** `chat.bat` and `server.bat` ask at start-up; on the command line
 use `--device`:
