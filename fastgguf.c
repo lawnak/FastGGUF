@@ -39,6 +39,13 @@ static int omp_get_max_threads(void) { return 1; }
 #include <cpuid.h>
 #endif
 
+// AVX without AVX2 (AMD Jaguar in the PS4 / Xbox One, Intel Ivy Bridge): the integer kernels use
+// 128-bit SSSE3/SSE4.1 instructions and the float math 256-bit AVX. There is no FMA, so mul + add
+#if !defined(__AVX2__) && defined(__AVX__) && defined(__F16C__) && defined(__SSSE3__) && defined(__SSE4_1__)
+#define FG_AVX1 1
+#include <immintrin.h>
+#endif
+
 // which instruction set this build's kernels use (shown at start-up)
 #if defined(__AVX512VNNI__) && defined(__AVX512VL__)
 #define FG_CPU_BUILD "AVX-512 VNNI"
@@ -46,6 +53,8 @@ static int omp_get_max_threads(void) { return 1; }
 #define FG_CPU_BUILD "AVX2 + AVX-VNNI"
 #elif defined(__AVX2__)
 #define FG_CPU_BUILD "AVX2"
+#elif defined(FG_AVX1)
+#define FG_CPU_BUILD "AVX (no AVX2)"
 #else
 #define FG_CPU_BUILD "generic (no AVX2)"
 #endif
@@ -84,6 +93,8 @@ static int omp_get_max_threads(void) { return 1; }
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <io.h>
+#include <fcntl.h>
 #include <shellapi.h>
 #else
 #include <sys/mman.h>
@@ -523,7 +534,9 @@ static uint64_t gguf_scalar_size(uint32_t vt) {
     }
 }
 
-static int gguf_open(gguf_t *g, const char *path) {
+// meta_only: read the metadata and skip the tensor table (enough for the tokenizer,
+// even when the file has tensor types this version cannot run)
+static int gguf_open_ex(gguf_t *g, const char *path, int meta_only) {
     memset(g, 0, sizeof(*g));
     g->alignment = 32;
     if (mmap_open(&g->map, path) != 0) {
@@ -625,6 +638,7 @@ static int gguf_open(gguf_t *g, const char *path) {
             g->alignment = ua;
         }
 
+    if (meta_only) return 0;
     // every tensor entry takes at least 24 bytes (name length, n_dims, type, offset)
     if (n_tensors > (r.size - r.pos) / 24) {
         fprintf(stderr, "corrupt tensor count %llu\n", (unsigned long long)n_tensors);
@@ -702,6 +716,8 @@ static int gguf_open(gguf_t *g, const char *path) {
     free(offsets);
     return 0;
 }
+
+static int gguf_open(gguf_t *g, const char *path) { return gguf_open_ex(g, path, 0); }
 
 static kv_t *kv_find(gguf_t *g, const char *key) {
     for (size_t i = 0; i < g->n_kvs; i++)
@@ -1157,6 +1173,48 @@ static inline __m256i mul_sum_i8(__m256i a, __m256i b) {
 }
 #endif
 
+#if defined(FG_AVX1)
+// 128-bit helpers for the AVX-without-AVX2 kernels
+static inline float hsum128_f(__m128 v) {
+    __m128 sh = _mm_movehdup_ps(v);
+    __m128 s = _mm_add_ps(v, sh);
+    sh = _mm_movehl_ps(sh, s);
+    return _mm_cvtss_f32(_mm_add_ss(s, sh));
+}
+static inline float hsum256_f(__m256 v) {
+    return hsum128_f(_mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1)));
+}
+// four bytes from memory broadcast to all four 32-bit lanes
+static inline __m128i bcast4(const void *p) {
+    int32_t v;
+    memcpy(&v, p, 4);
+    return _mm_set1_epi32(v);
+}
+// int8 dot product of a and b in 4 int32 lanes, |a| via the sign trick so maddubs can be used
+static inline __m128i mul_sum_i8_128(__m128i a, __m128i b) {
+    return _mm_madd_epi16(_mm_maddubs_epi16(_mm_sign_epi8(a, a), _mm_sign_epi8(b, a)), _mm_set1_epi16(1));
+}
+static inline int hsum_i32_128(__m128i v) {
+    v = _mm_hadd_epi32(v, v);
+    return _mm_cvtsi128_si32(_mm_hadd_epi32(v, v));
+}
+// low 16 bits of x → 16 bytes: 0xFF where the bit is set, 0x00 otherwise (byte j = bit j)
+static inline __m128i bytes_from_bits_16(uint32_t x) {
+    const __m128i shuf = _mm_set_epi64x(0x0101010101010101LL, 0x0000000000000000LL);
+    __m128i bytes = _mm_shuffle_epi8(_mm_set1_epi32((int)x), shuf);
+    bytes = _mm_or_si128(bytes, _mm_set1_epi64x(0x7fbfdfeff7fbfdfeLL));
+    return _mm_cmpeq_epi8(bytes, _mm_set1_epi64x(-1));
+}
+// Σ(q·y) of one 32-value block whose 32 unsigned values (≤ 31) are lo (elements 0..15) and hi (16..31)
+static inline int dot32_u8s8(__m128i lo, __m128i hi, const int8_t *y) {
+    __m128i s16 = _mm_add_epi16(_mm_maddubs_epi16(lo, _mm_loadu_si128((const __m128i *)y)),
+                                _mm_maddubs_epi16(hi, _mm_loadu_si128((const __m128i *)(y + 16))));
+    return hsum_i32_128(_mm_madd_epi16(s16, _mm_set1_epi16(1)));   // |pair| ≤ 2·2·31·127 fits int16
+}
+// The row kernels below sum each block in integers and then do the float math in the same order as
+// the plain-C kernels, so their results are bit-identical to those (cheap: once per 32/256 values)
+#endif
+
 // dot(Q4_0 row, Q8-quantized x)
 static float dot_q4_0_q8(const uint8_t *row, const q8_blk_t *xq, int nb) {
 #if defined(__AVX2__)
@@ -1170,6 +1228,21 @@ static float dot_q4_0_q8(const uint8_t *row, const q8_blk_t *xq, int nb) {
         acc = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(s32), acc);
     }
     return hsum_ps(acc);
+#elif defined(FG_AVX1)
+    // nibbles are unsigned 0..15: q·y via maddubs, then the -8 offset as 8·Σy (s16 holds Σy)
+    const __m128i m4 = _mm_set1_epi8(0x0F), one16 = _mm_set1_epi16(1);
+    float sum = 0.0f;
+    for (int b = 0; b < nb; b++) {
+        const uint8_t *p = row + b * 18;
+        float d = FP16(rd_u16(p)) * xq[b].d;
+        __m128i t = _mm_loadu_si128((const __m128i *)(p + 2));
+        __m128i lo = _mm_and_si128(t, m4), hi = _mm_and_si128(_mm_srli_epi16(t, 4), m4);
+        __m128i s16 = _mm_add_epi16(_mm_maddubs_epi16(lo, _mm_loadu_si128((const __m128i *)xq[b].qs)),
+                                    _mm_maddubs_epi16(hi, _mm_loadu_si128((const __m128i *)(xq[b].qs + 16))));
+        int si = hsum_i32_128(_mm_madd_epi16(s16, one16)) - 8 * (xq[b].s16[0] + xq[b].s16[1]);
+        sum += d * (float)si;
+    }
+    return sum;
 #else
     float sum = 0.0f;
     for (int b = 0; b < nb; b++) {
@@ -1228,6 +1301,17 @@ static float dot_q8_0_q8(const uint8_t *row, const q8_blk_t *xq, int nb) {
         acc = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(s32), acc);
     }
     return hsum_ps(acc);
+#elif defined(FG_AVX1)
+    float sum = 0.0f;
+    for (int b = 0; b < nb; b++) {
+        const uint8_t *p = row + b * 34;
+        float d = FP16(rd_u16(p)) * xq[b].d;
+        __m128i s32 = _mm_add_epi32(
+            mul_sum_i8_128(_mm_loadu_si128((const __m128i *)(p + 2)), _mm_loadu_si128((const __m128i *)xq[b].qs)),
+            mul_sum_i8_128(_mm_loadu_si128((const __m128i *)(p + 18)), _mm_loadu_si128((const __m128i *)(xq[b].qs + 16))));
+        sum += d * (float)hsum_i32_128(s32);
+    }
+    return sum;
 #else
     float sum = 0.0f;
     for (int b = 0; b < nb; b++) {
@@ -1284,6 +1368,20 @@ static float dot_q5_0_q8(const uint8_t *row, const q8_blk_t *xq, int nb) {
         acc = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(mul_sum_i8(bx, by)), acc);
     }
     return hsum_ps(acc);
+#elif defined(FG_AVX1)
+    // q5 unsigned (0..31) through maddubs, then the -16 offset as 16·Σy
+    const __m128i m4 = _mm_set1_epi8(0x0F), x10 = _mm_set1_epi8(0x10);
+    float sum = 0.0f;
+    for (int b = 0; b < nb; b++) {
+        const uint8_t *p = row + b * 22;
+        uint32_t qh = rd_u32(p + 2);
+        __m128i t = _mm_loadu_si128((const __m128i *)(p + 6));
+        __m128i lo = _mm_or_si128(_mm_and_si128(t, m4), _mm_and_si128(bytes_from_bits_16(qh), x10));
+        __m128i hi = _mm_or_si128(_mm_and_si128(_mm_srli_epi16(t, 4), m4), _mm_and_si128(bytes_from_bits_16(qh >> 16), x10));
+        int si = dot32_u8s8(lo, hi, xq[b].qs) - 16 * (xq[b].s16[0] + xq[b].s16[1]);
+        sum += FP16(rd_u16(p)) * xq[b].d * (float)si;
+    }
+    return sum;
 #else
     float sum = 0.0f;
     for (int b = 0; b < nb; b++) {
@@ -1314,6 +1412,20 @@ static float dot_q5_1_q8(const uint8_t *row, const q8_blk_t *xq, int nb) {
         macc += FP16(rd_u16(p + 2)) * xd * (float)(xq[b].s16[0] + xq[b].s16[1]);
     }
     return hsum_ps(acc) + macc;
+#elif defined(FG_AVX1)
+    const __m128i m4 = _mm_set1_epi8(0x0F), x10 = _mm_set1_epi8(0x10);
+    float sum = 0.0f;
+    for (int b = 0; b < nb; b++) {
+        const uint8_t *p = row + b * 24;
+        uint32_t qh = rd_u32(p + 4);
+        __m128i t = _mm_loadu_si128((const __m128i *)(p + 8));
+        __m128i lo = _mm_or_si128(_mm_and_si128(t, m4), _mm_and_si128(bytes_from_bits_16(qh), x10));
+        __m128i hi = _mm_or_si128(_mm_and_si128(_mm_srli_epi16(t, 4), m4), _mm_and_si128(bytes_from_bits_16(qh >> 16), x10));
+        int si = dot32_u8s8(lo, hi, xq[b].qs);
+        sum += FP16(rd_u16(p)) * xq[b].d * (float)si +
+               FP16(rd_u16(p + 2)) * xq[b].d * (float)(xq[b].s16[0] + xq[b].s16[1]);
+    }
+    return sum;
 #else
     float sum = 0.0f;
     for (int b = 0; b < nb; b++) {
@@ -1343,6 +1455,17 @@ static float dot_q4_1_q8(const uint8_t *row, const q8_blk_t *xq, int nb) {
         macc += FP16(rd_u16(p + 2)) * xd * (float)(xq[b].s16[0] + xq[b].s16[1]);
     }
     return hsum_ps(acc) + macc;
+#elif defined(FG_AVX1)
+    const __m128i m4 = _mm_set1_epi8(0x0F);
+    float sum = 0.0f;
+    for (int b = 0; b < nb; b++) {
+        const uint8_t *p = row + b * 20;
+        __m128i t = _mm_loadu_si128((const __m128i *)(p + 4));
+        int si = dot32_u8s8(_mm_and_si128(t, m4), _mm_and_si128(_mm_srli_epi16(t, 4), m4), xq[b].qs);
+        sum += FP16(rd_u16(p)) * xq[b].d * (float)si +
+               FP16(rd_u16(p + 2)) * xq[b].d * (float)(xq[b].s16[0] + xq[b].s16[1]);
+    }
+    return sum;
 #else
     float sum = 0.0f;
     for (int b = 0; b < nb; b++) {
@@ -1479,6 +1602,34 @@ static float dot_q4_K_q8k(const uint8_t *row, const q8k_blk_t *y, int nb) {
                             _mm_cvtepi32_ps(k4_min_vec(_mm256_extracti128_si256(ms, 1), &y[b])), macc);
     }
     return hsum_ps(acc) - hsum128_ps(macc);
+#elif defined(FG_AVX1)
+    const __m128i m4 = _mm_set1_epi8(0x0F);
+    float sum = 0.0f;
+    for (int b = 0; b < nb; b++) {
+        const uint8_t *p = row + b * 144, *qs = p + 16;
+        const int8_t *q8 = y[b].qs;
+        uint8_t sm[16];
+        unpack_scales_k4(p + 4, sm);
+        __m128i sumi = _mm_setzero_si128();
+        for (int j = 0; j < 4; j++) {
+            const __m128i sl = _mm_set1_epi16(sm[2 * j]), sh = _mm_set1_epi16(sm[2 * j + 1]);
+            for (int h = 0; h < 2; h++) {     // two 16-byte halves of the 32 bytes of pair j
+                __m128i q4 = _mm_loadu_si128((const __m128i *)(qs + 32 * j + 16 * h));
+                __m128i lo = _mm_and_si128(q4, m4), hi = _mm_and_si128(_mm_srli_epi16(q4, 4), m4);
+                __m128i pl = _mm_maddubs_epi16(lo, _mm_loadu_si128((const __m128i *)(q8 + 64 * j + 16 * h)));
+                __m128i ph = _mm_maddubs_epi16(hi, _mm_loadu_si128((const __m128i *)(q8 + 64 * j + 32 + 16 * h)));
+                sumi = _mm_add_epi32(sumi, _mm_add_epi32(_mm_madd_epi16(pl, sl), _mm_madd_epi16(ph, sh)));
+            }
+        }
+        // min term: Σ_s m_s·Σy_s, the per-16 sums added in pairs with one hadd
+        __m128i q8s = _mm_hadd_epi16(_mm_loadu_si128((const __m128i *)y[b].bsums),
+                                     _mm_loadu_si128((const __m128i *)(y[b].bsums + 8)));
+        __m128i mi = _mm_madd_epi16(_mm_cvtepu8_epi16(_mm_loadl_epi64((const __m128i *)(sm + 8))), q8s);
+        float yd = y[b].d;
+        sum += FP16(rd_u16(p)) * yd * (float)hsum_i32_128(sumi);
+        sum -= FP16(rd_u16(p + 2)) * yd * (float)hsum_i32_128(mi);
+    }
+    return sum;
 #else
     float sum = 0.0f;
     for (int b = 0; b < nb; b++) {
@@ -1536,6 +1687,31 @@ static float dot_q5_K_q8k(const uint8_t *row, const q8k_blk_t *y, int nb) {
         acc = _mm256_fmadd_ps(_mm256_set1_ps(FP16(rd_u16(p)) * yd), _mm256_cvtepi32_ps(sumi), acc);
         __m128i mins16 = _mm_cvtepu8_epi16(_mm_loadl_epi64((const __m128i *)(sm + 8)));
         macc = _mm_fmadd_ps(_mm_set1_ps(FP16(rd_u16(p + 2)) * yd), _mm_cvtepi32_ps(k4_min_vec(mins16, &y[b])), macc);
+#elif defined(FG_AVX1)
+        // like Q4_K plus the 5th bit: sub-block 2j takes bit 2j of qh[l], 2j+1 bit 2j+1 (shift by 2 per j)
+        {
+            const __m128i m4 = _mm_set1_epi8(0x0F), one8 = _mm_set1_epi8(1);
+            __m128i hb[2] = { _mm_loadu_si128((const __m128i *)qh), _mm_loadu_si128((const __m128i *)(qh + 16)) };
+            __m128i sumi = _mm_setzero_si128();
+            for (int j = 0; j < 4; j++) {
+                const __m128i sl = _mm_set1_epi16(sm[2 * j]), sh = _mm_set1_epi16(sm[2 * j + 1]);
+                for (int h = 0; h < 2; h++) {
+                    __m128i q = _mm_loadu_si128((const __m128i *)(ql + 32 * j + 16 * h));
+                    __m128i lo = _mm_or_si128(_mm_and_si128(q, m4), _mm_slli_epi16(_mm_and_si128(hb[h], one8), 4));
+                    __m128i hi = _mm_or_si128(_mm_and_si128(_mm_srli_epi16(q, 4), m4),
+                                              _mm_slli_epi16(_mm_and_si128(_mm_srli_epi16(hb[h], 1), one8), 4));
+                    hb[h] = _mm_srli_epi16(hb[h], 2);
+                    __m128i pl = _mm_maddubs_epi16(lo, _mm_loadu_si128((const __m128i *)(q8 + 64 * j + 16 * h)));
+                    __m128i ph = _mm_maddubs_epi16(hi, _mm_loadu_si128((const __m128i *)(q8 + 64 * j + 32 + 16 * h)));
+                    sumi = _mm_add_epi32(sumi, _mm_add_epi32(_mm_madd_epi16(pl, sl), _mm_madd_epi16(ph, sh)));
+                }
+            }
+            __m128i q8s = _mm_hadd_epi16(_mm_loadu_si128((const __m128i *)y[b].bsums),
+                                         _mm_loadu_si128((const __m128i *)(y[b].bsums + 8)));
+            __m128i mi = _mm_madd_epi16(_mm_cvtepu8_epi16(_mm_loadl_epi64((const __m128i *)(sm + 8))), q8s);
+            sum += FP16(rd_u16(p)) * yd * (float)hsum_i32_128(sumi);
+            sum -= FP16(rd_u16(p + 2)) * yd * (float)hsum_i32_128(mi);
+        }
 #else
         int sumi = 0;
         for (int j = 0; j < 4; j++) {
@@ -1590,6 +1766,43 @@ static float dot_q6_K_q8k(const uint8_t *row, const q8k_blk_t *y, int nb) {
         cacc = _mm_fmadd_ps(_mm_set1_ps(dd * 32.0f), _mm_cvtepi32_ps(q6_corr_vec(sc16, &y[b])), cacc);
     }
     return hsum_ps(acc) - hsum128_ps(cacc);
+#elif defined(FG_AVX1)
+    // the scalar loop below, 16 values at a time: k = 0/1 low nibble of ql[l] / ql[l+32],
+    // k = 2/3 high nibble, plus qh bits 2k..2k+1 as bits 4..5; q ≤ 63, so maddubs cannot saturate
+    const __m128i m4 = _mm_set1_epi8(0x0F), m3 = _mm_set1_epi8(3);
+    float sum = 0.0f;
+    for (int b = 0; b < nb; b++) {
+        const uint8_t *p = row + b * 210;
+        const int8_t *sc = (const int8_t *)(p + 192);
+        float dd = FP16(rd_u16(p + 208)) * y[b].d;
+        __m128i sumi = _mm_setzero_si128();
+        for (int half = 0; half < 2; half++) {
+            const uint8_t *ql = p + half * 64, *qh = p + 128 + half * 32;
+            const int8_t *s = sc + half * 8, *q8 = y[b].qs + half * 128;
+            for (int part = 0; part < 2; part++) {
+                __m128i a0 = _mm_loadu_si128((const __m128i *)(ql + 16 * part));
+                __m128i a1 = _mm_loadu_si128((const __m128i *)(ql + 32 + 16 * part));
+                __m128i hh = _mm_loadu_si128((const __m128i *)(qh + 16 * part));
+                __m128i q[4];
+                q[0] = _mm_or_si128(_mm_and_si128(a0, m4), _mm_slli_epi16(_mm_and_si128(hh, m3), 4));
+                q[1] = _mm_or_si128(_mm_and_si128(a1, m4), _mm_slli_epi16(_mm_and_si128(_mm_srli_epi16(hh, 2), m3), 4));
+                q[2] = _mm_or_si128(_mm_and_si128(_mm_srli_epi16(a0, 4), m4), _mm_slli_epi16(_mm_and_si128(_mm_srli_epi16(hh, 4), m3), 4));
+                q[3] = _mm_or_si128(_mm_and_si128(_mm_srli_epi16(a1, 4), m4), _mm_slli_epi16(_mm_and_si128(_mm_srli_epi16(hh, 6), m3), 4));
+                for (int k = 0; k < 4; k++) {
+                    __m128i dt = _mm_maddubs_epi16(q[k], _mm_loadu_si128((const __m128i *)(q8 + 32 * k + 16 * part)));
+                    sumi = _mm_add_epi32(sumi, _mm_madd_epi16(dt, _mm_set1_epi16(s[2 * k + part])));
+                }
+            }
+        }
+        // the -32 offset: Σ_g sc_g·Σy_g
+        __m128i corr = _mm_add_epi32(
+            _mm_madd_epi16(_mm_cvtepi8_epi16(_mm_loadl_epi64((const __m128i *)sc)),
+                           _mm_loadu_si128((const __m128i *)y[b].bsums)),
+            _mm_madd_epi16(_mm_cvtepi8_epi16(_mm_loadl_epi64((const __m128i *)(sc + 8))),
+                           _mm_loadu_si128((const __m128i *)(y[b].bsums + 8))));
+        sum += dd * (float)(hsum_i32_128(sumi) - 32 * hsum_i32_128(corr));
+    }
+    return sum;
 #else
     float sum = 0.0f;
     for (int b = 0; b < nb; b++) {
@@ -1977,6 +2190,20 @@ static float dot_f32v(const float *a, const float *b, int n) {
     float s = hsum_ps(_mm256_add_ps(s0, s1));
     for (; i < n; i++) s += a[i] * b[i];
     return s;
+#elif defined(FG_AVX1)
+    __m256 s0 = _mm256_setzero_ps(), s1 = _mm256_setzero_ps();
+    int i = 0;
+    for (; i + 16 <= n; i += 16) {
+        s0 = _mm256_add_ps(s0, _mm256_mul_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i)));
+        s1 = _mm256_add_ps(s1, _mm256_mul_ps(_mm256_loadu_ps(a + i + 8), _mm256_loadu_ps(b + i + 8)));
+    }
+    if (i + 8 <= n) {
+        s0 = _mm256_add_ps(s0, _mm256_mul_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i)));
+        i += 8;
+    }
+    float s = hsum256_f(_mm256_add_ps(s0, s1));
+    for (; i < n; i++) s += a[i] * b[i];
+    return s;
 #else
     float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
     int i = 0;
@@ -1998,6 +2225,16 @@ static float dot_f16_row(const uint8_t *row, const float *x, int n) {
         acc = _mm256_fmadd_ps(w, _mm256_loadu_ps(x + i), acc);
     }
     float s = hsum_ps(acc);
+    for (; i < n; i++) s += FP16(rd_u16(row + i * 2)) * x[i];
+    return s;
+#elif defined(FG_AVX1)
+    __m256 acc = _mm256_setzero_ps();
+    int i = 0;
+    for (; i + 8 <= n; i += 8) {
+        __m256 w = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(row + i * 2)));
+        acc = _mm256_add_ps(acc, _mm256_mul_ps(w, _mm256_loadu_ps(x + i)));
+    }
+    float s = hsum256_f(acc);
     for (; i < n; i++) s += FP16(rd_u16(row + i * 2)) * x[i];
     return s;
 #else
@@ -2986,6 +3223,50 @@ static void dot_q4Kx8(const q4kx8_t *B, const q8k_blk_t *y, const int32_t *bsp, 
         macc = _mm256_fmadd_ps(_mm256_mul_ps(dm, yd), _mm256_cvtepi32_ps(mi), macc);
     }
     _mm256_storeu_ps(out, _mm256_sub_ps(acc, macc));
+#elif defined(FG_AVX1)
+    // 128 bits = 4 rows, so rows 0-3 and 4-7 run side by side. The maddubs results are summed in
+    // 16 bits over the 8 steps of a sub-block (|sum| ≤ 8·2·15·127 = 30480) and widened once, by a
+    // madd with the row's scale in both words of its pair
+    const __m128i m4 = _mm_set1_epi8(0x0F), z = _mm_setzero_si128();
+    __m256 acc = _mm256_setzero_ps();
+    for (int b = 0; b < nb; b++, B++) {
+        for (int c = 0; c < (int)sizeof(q4kx8_t); c += 64) __builtin_prefetch((const uint8_t *)B + PF_DIST + c, 0, 3);
+        const int8_t *q8 = y[b].qs;
+        __m128i s0 = z, s1 = z;                       // int32 sums, rows 0-3 / 4-7
+        for (int j = 0; j < 4; j++) {
+            __m128i l0 = z, l1 = z, h0 = z, h1 = z;   // int16: sub-block 2j (low) / 2j+1 (high)
+            for (int s = 0; s < 8; s++) {
+                const __m128i *v = (const __m128i *)B->qs[j][s];
+                __m128i v0 = _mm_loadu_si128(v), v1 = _mm_loadu_si128(v + 1);
+                __m128i a0 = bcast4(q8 + 64 * j + 4 * s), a1 = bcast4(q8 + 64 * j + 32 + 4 * s);
+                l0 = _mm_add_epi16(l0, _mm_maddubs_epi16(_mm_and_si128(v0, m4), a0));
+                l1 = _mm_add_epi16(l1, _mm_maddubs_epi16(_mm_and_si128(v1, m4), a0));
+                h0 = _mm_add_epi16(h0, _mm_maddubs_epi16(_mm_and_si128(_mm_srli_epi16(v0, 4), m4), a1));
+                h1 = _mm_add_epi16(h1, _mm_maddubs_epi16(_mm_and_si128(_mm_srli_epi16(v1, 4), m4), a1));
+            }
+            __m128i scl = _mm_cvtepu8_epi16(_mm_loadl_epi64((const __m128i *)B->sc[2 * j]));
+            __m128i sch = _mm_cvtepu8_epi16(_mm_loadl_epi64((const __m128i *)B->sc[2 * j + 1]));
+            s0 = _mm_add_epi32(s0, _mm_add_epi32(_mm_madd_epi16(l0, _mm_unpacklo_epi16(scl, scl)),
+                                                 _mm_madd_epi16(h0, _mm_unpacklo_epi16(sch, sch))));
+            s1 = _mm_add_epi32(s1, _mm_add_epi32(_mm_madd_epi16(l1, _mm_unpackhi_epi16(scl, scl)),
+                                                 _mm_madd_epi16(h1, _mm_unpackhi_epi16(sch, sch))));
+        }
+        __m128i m0 = z, m1 = z;
+        for (int p = 0; p < 4; p++) {
+            __m128i bs = _mm_set1_epi32(bsp[4 * b + p]);
+            m0 = _mm_add_epi32(m0, _mm_madd_epi16(_mm_cvtepu8_epi16(_mm_loadl_epi64((const __m128i *)B->mn[p][0])), bs));
+            m1 = _mm_add_epi32(m1, _mm_madd_epi16(_mm_cvtepu8_epi16(_mm_loadl_epi64((const __m128i *)B->mn[p][4])), bs));
+        }
+        __m256 yd = _mm256_set1_ps(y[b].d);
+        __m256 d  = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)B->d));
+        __m256 dm = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)B->dmin));
+        __m256 fs = _mm256_cvtepi32_ps(_mm256_insertf128_si256(_mm256_castsi128_si256(s0), s1, 1));
+        __m256 fm = _mm256_cvtepi32_ps(_mm256_insertf128_si256(_mm256_castsi128_si256(m0), m1, 1));
+        // per row exactly the plain-C expression: acc += d·yd·sumi - dmin·yd·mi
+        acc = _mm256_add_ps(acc, _mm256_sub_ps(_mm256_mul_ps(_mm256_mul_ps(d, yd), fs),
+                                               _mm256_mul_ps(_mm256_mul_ps(dm, yd), fm)));
+    }
+    _mm256_storeu_ps(out, acc);
 #else
     float acc[8] = {0};
     for (int b = 0; b < nb; b++, B++)
@@ -3078,6 +3359,32 @@ static void dot_q40x8(const q40x8_t *B, const q8_blk_t *y, int nb, float *out) {
         __m256 d = _mm256_loadu_ps(df);
 #endif
         acc = _mm256_fmadd_ps(_mm256_mul_ps(d, _mm256_set1_ps(y[b].d)), _mm256_cvtepi32_ps(isum), acc);
+    }
+    _mm256_storeu_ps(out, acc);
+#elif defined(FG_AVX1)
+    // rows 0-3 / 4-7 in two 128-bit halves, maddubs sums kept in 16 bits (≤ 4·2·2·15·127 = 30480)
+    const __m128i m4 = _mm_set1_epi8(0x0F), one16 = _mm_set1_epi16(1), z = _mm_setzero_si128();
+    __m256 acc = _mm256_setzero_ps();
+    for (int b = 0; b < nb; b++, B++) {
+        __builtin_prefetch((const uint8_t *)B + PF_DIST, 0, 3);
+        __builtin_prefetch((const uint8_t *)B + PF_DIST + 64, 0, 3);
+        __builtin_prefetch((const uint8_t *)B + PF_DIST + 128, 0, 3);
+        __m128i t0 = z, t1 = z;
+        for (int s = 0; s < 4; s++) {
+            const __m128i *v = (const __m128i *)B->qs[s];
+            __m128i v0 = _mm_loadu_si128(v), v1 = _mm_loadu_si128(v + 1);
+            __m128i a0 = bcast4(y[b].qs + 4 * s), a1 = bcast4(y[b].qs + 16 + 4 * s);
+            t0 = _mm_add_epi16(t0, _mm_add_epi16(_mm_maddubs_epi16(_mm_and_si128(v0, m4), a0),
+                                                 _mm_maddubs_epi16(_mm_and_si128(_mm_srli_epi16(v0, 4), m4), a1)));
+            t1 = _mm_add_epi16(t1, _mm_add_epi16(_mm_maddubs_epi16(_mm_and_si128(v1, m4), a0),
+                                                 _mm_maddubs_epi16(_mm_and_si128(_mm_srli_epi16(v1, 4), m4), a1)));
+        }
+        __m128i corr = _mm_set1_epi32(8 * (y[b].s16[0] + y[b].s16[1]));
+        __m128i i0 = _mm_sub_epi32(_mm_madd_epi16(t0, one16), corr);
+        __m128i i1 = _mm_sub_epi32(_mm_madd_epi16(t1, one16), corr);
+        __m256 d = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)B->d));
+        __m256 fi = _mm256_cvtepi32_ps(_mm256_insertf128_si256(_mm256_castsi128_si256(i0), i1, 1));
+        acc = _mm256_add_ps(acc, _mm256_mul_ps(_mm256_mul_ps(d, _mm256_set1_ps(y[b].d)), fi));
     }
     _mm256_storeu_ps(out, acc);
 #else
@@ -6369,7 +6676,7 @@ static tensor_t *must_tensor(gguf_t *g, const char *name, int *err) {
 
 // rows r0..r0+n-1 of a 2D matrix as a matrix of its own, pointing into the same data: fused tensors
 // (Phi-3: Q/K/V in attn_qkv, gate/up in ffn_up) become separate matrices without a copy, so every
-// kernel, the repacking and the GPU upload treat them like any other weight. Never freed, like the model
+// kernel, the repacking and the GPU upload treat them like any other weight. Freed by model_free
 static tensor_t *tensor_view_rows(const tensor_t *t, int64_t r0, int64_t n) {
     tensor_t *v = (tensor_t *)malloc(sizeof(tensor_t));
     if (!v) return NULL;
@@ -6562,7 +6869,7 @@ static int model_load(model_t *m, gguf_t *g, int n_ctx) {
     kv_t *pat = kv_find(g, key);
     if (pat && pat->kind == KV_INT_ARR && (int)pat->iarr_n >= m->n_layer) {
         for (int i = 0; i < m->n_layer; i++) m->is_swa[i] = pat->iarr[i] != 0;
-    } else if (pat && pat->kind == KV_NUM && pat->num > 0) {
+    } else if (pat && pat->kind == KV_NUM && pat->num >= 1 && pat->num <= INT32_MAX) {
         int p = (int)pat->num;
         for (int i = 0; i < m->n_layer; i++) m->is_swa[i] = ((i + 1) % p) != 0;
     } else if (is_g3 && m->n_swa > 0) {
@@ -6976,6 +7283,10 @@ static int model_load(model_t *m, gguf_t *g, int n_ctx) {
                m->attn_scale, m->rope_scale, m->n_swa);
     return 0;
 }
+
+// ---- unloading (so a program can switch models without restarting) ----
+// Order: model_free, tok_free, gguf_close. The scratch buffers shared by all models
+// (matvec_init_scratch, the GEMM buffers) stay: they only grow and fit any later model.
 
 // read an embedding row + multiply by sqrt(dim)
 static int read_embedding(tensor_t *t, int row, float *out, int n, float scale) {
@@ -8475,6 +8786,109 @@ static int q4_load(model_t *m, gguf_t *g, const char *arch, int n_ctx) {
 }
 
 // =========================================================================
+// Unloading a model: model_free, then tok_free, then gguf_close. The scratch buffers shared by all
+// models (matvec_init_scratch, the GEMM buffers) stay: they only grow and fit any later model
+// =========================================================================
+
+// the copies of one matrix outside the mapped file: repacked for the CPU, or on the GPU
+static void tensor_drop_copies(tensor_t *t) {
+    if (t->rp) { free_weights(t->rp); t->rp = NULL; }
+    if (t->gpu) {
+        cl.ReleaseMemObject((cl_mem)t->gpu);
+        t->gpu = NULL;
+        g_gpu.used -= t->nbytes;
+        g_gpu.n_offloaded--;
+    }
+}
+
+static void free_all(void **p, size_t n) {
+    for (size_t i = 0; i < n; i++) free(p[i]);
+}
+#define FREE_ALL(a) free_all((void **)(a), sizeof(a) / sizeof((a)[0]))
+
+static void q4_free(q4_t *Q, int n_layer) {
+    for (int i = 0; Q->L && i < n_layer; i++) {
+        q4layer_t *l = &Q->L[i];
+        void *lb[] = { l->hc_norm[0], l->hc_norm[1], l->conv_w, l->dt_b, l->ssm_a, l->ssm_norm, l->idx_qn, l->idx_kn,
+                       l->ple_nk, l->ple_nq, l->ple_nc, l->ple_conv, l->shexp_gate,
+                       l->conv_st, l->ssm_st, l->idx_raw, l->idx_pool };
+        FREE_ALL(lb);
+    }
+    if (Q->B) {
+        q4batch_t *B = Q->B;
+        void *bb[] = { B->res, B->xn, B->lo, B->gt, B->mix, B->inj, B->blk, B->proj, B->bab, B->core,
+                       B->qf, B->kk, B->vv, B->iq, B->att, B->pemb, B->pkey, B->pval,
+                       B->prob, B->w, B->xe, B->ge, B->he, B->de, B->dsum, B->sel, B->etok,
+                       B->sg, B->su, B->so, B->logits, B };
+        FREE_ALL(bb);
+    }
+    void *qb[] = { Q->head_norm, Q->L, Q->hist, Q->ple_st, Q->res, Q->xn, Q->lo, Q->gt, Q->mix, Q->inj, Q->blk,
+                   Q->proj, Q->bab, Q->conv, Q->core, Q->qfull, Q->iq, Q->isc, Q->isel, Q->cells,
+                   Q->pemb, Q->pkey, Q->pval, Q->pg, Q->pn, Q->sh_g, Q->sh_u, Q->sh_o, Q };
+    FREE_ALL(qb);
+}
+
+// frees what model_load and the forward passes allocated for m. The tensors belong to the gguf_t,
+// except the views that tensor_view_rows made. Works on a partly loaded model too: model_load zeroes
+// m first. The gguf_t must still be open
+MAYBE_UNUSED static void model_free(model_t *m) {
+    if (!m) return;
+    if (m->q4) q4_free(m->q4, m->n_layer);
+    for (int i = 0; i < MAX_LAYERS; i++) {
+        layer_t *L = &m->layers[i];
+        tensor_t *ts[] = { L->wq, L->wk, L->wv, L->ffn_gate, L->ffn_up };
+        for (size_t j = 0; m->g && j < sizeof(ts) / sizeof(ts[0]); j++) {
+            uintptr_t p = (uintptr_t)ts[j], lo = (uintptr_t)m->g->tensors;
+            if (!p || (p >= lo && p < lo + m->g->n_tensors * sizeof(tensor_t))) continue;
+            tensor_drop_copies(ts[j]);
+            free(ts[j]);
+        }
+        void *lb[] = { L->attn_norm, L->q_norm, L->k_norm, L->attn_post_norm, L->bq, L->bk, L->bv,
+                       L->ffn_norm, L->ffn_post_norm, L->ple_post_norm,
+                       m->cache_k[i], m->cache_v[i], m->cache_kq[i], m->cache_vq[i] };
+        FREE_ALL(lb);
+    }
+    void *bufs[] = {
+        m->output_norm, m->ple_proj_norm, m->rope_freqs, m->dbg_q, m->dbg_o, m->dbg_scores, m->seq_ids,
+        m->x, m->cur, m->q, m->k, m->v, m->attn_out, m->ao, m->f, m->gate, m->up, m->ffn_out, m->scores,
+        m->ple_in, m->ple_t, m->ple_t2, m->logits,
+        m->moe_probs, m->moe_w, m->moe_h, m->moe_sel, m->moe_xq, m->moe_xk, m->cand,
+        m->bx, m->bcur, m->bq, m->bk, m->bv, m->batt, m->bao, m->bf, m->bgate, m->bup, m->bffn,
+        m->bscores, m->ascores, m->blogits,
+    };
+    FREE_ALL(bufs);
+    memset(m, 0, sizeof(*m));
+}
+
+// the tokenizer's own memory (its token strings and scores belong to the gguf_t)
+MAYBE_UNUSED static void tok_free(tok_t *t) {
+    free(t->map);
+    free(t->merges);
+    free(t->ud);
+    memset(t, 0, sizeof(*t));
+}
+
+// closes a file that gguf_open opened successfully: repacked weights, GPU copies, metadata, mapping
+MAYBE_UNUSED static void gguf_close(gguf_t *g) {
+    for (size_t i = 0; g->tensors && i < g->n_tensors; i++) tensor_drop_copies(&g->tensors[i]);
+    for (size_t i = 0; g->kvs && i < g->n_kvs; i++) {
+        kv_t *kv = &g->kvs[i];
+        free(kv->str);
+        free(kv->iarr);
+        free(kv->larr);
+        free(kv->farr);
+        if (kv->sarr) {
+            for (size_t j = 0; j < kv->sarr_n; j++) free(kv->sarr[j]);
+            free(kv->sarr);
+        }
+    }
+    free(g->kvs);
+    free(g->tensors);
+    mmap_close(&g->map);
+    memset(g, 0, sizeof(*g));
+}
+
+// =========================================================================
 // Forward pass — matches llama.cpp gemma4.cpp and the working Go version
 // =========================================================================
 
@@ -9308,9 +9722,11 @@ static int spec_draft(int *h, int n, int maxk) {
 }
 
 // how many tokens to draft per step for this model (0 = speculation off)
+static int g_spec = -1;   // chat --spec N; -1: FASTGGUF_SPEC or the default
+
 static int spec_limit(model_t *m) {
     const char *se = getenv("FASTGGUF_SPEC"), *be = getenv("FASTGGUF_BATCH");
-    int k = se ? atoi(se) : SPEC_DEFAULT;
+    int k = g_spec >= 0 ? g_spec : se ? atoi(se) : SPEC_DEFAULT;
     if (k > SPEC_MAX) k = SPEC_MAX;
     if (k <= 0 || (be && (strcmp(be, "0") == 0 || strcmp(be, "off") == 0))) return 0;
     // the batched path is needed, and it only pays off where small batches are cheap: not on the GPU
@@ -9607,6 +10023,8 @@ static char *read_line(void) {
     if (n == 0) { free(s); return NULL; }
     while (n && (s[n - 1] == '\n' || s[n - 1] == '\r')) n--;
     s[n] = 0;
+    // PowerShell starts text piped into a program with a UTF-8 BOM: it would become extra tokens
+    if (n >= 3 && (uint8_t)s[0] == 0xEF && (uint8_t)s[1] == 0xBB && (uint8_t)s[2] == 0xBF) memmove(s, s + 3, n - 2);
     return s;
 }
 
@@ -9804,6 +10222,49 @@ static int cmd_inspect(const char *path) {
             printf("%llu%s", (unsigned long long)t->ne[j], j + 1 < t->n_dims ? "," : "");
         printf("]\n");
     }
+    return 0;
+}
+
+// the token ids of a text (the arguments from `from` on, or all of stdin), without BOS or template
+MAYBE_UNUSED static int cmd_tokenize(const char *path, int argc, char **argv, int from) {
+    gguf_t g;
+    if (gguf_open_ex(&g, path, 1) != 0) return 2;
+    tok_t tk;
+    if (tok_load(&tk, &g) != 0) return 2;
+    size_t n = 0, cap = 4096;
+    char *text = (char *)malloc(cap);
+    if (from < argc) {
+        for (int i = from; i < argc; i++) {
+            size_t l = strlen(argv[i]);
+            while (n + l + 2 > cap) { cap *= 2; text = (char *)realloc(text, cap); }
+            if (i > from) text[n++] = ' ';
+            memcpy(text + n, argv[i], l);
+            n += l;
+        }
+    } else {
+#ifdef _WIN32
+        _setmode(_fileno(stdin), _O_BINARY); // keep \r\n as it is
+#endif
+        size_t got;
+        while ((got = fread(text + n, 1, cap - n - 1, stdin)) > 0) {
+            n += got;
+            if (cap - n < 2) { cap *= 2; text = (char *)realloc(text, cap); }
+        }
+    }
+    text[n] = 0;
+    const char *s = text;
+    if (n >= 3 && (uint8_t)s[0] == 0xEF && (uint8_t)s[1] == 0xBB && (uint8_t)s[2] == 0xBF) s += 3; // PowerShell's BOM
+    double t0 = now_sec();
+    int k = 0;
+    int *ids = tok_encode(&tk, s, 0, &k);
+    double ms = (now_sec() - t0) * 1e3;
+    printf("%d tokens from %zu bytes in %.2f ms\n", k, strlen(s), ms);
+    for (int i = 0; i < k; i++) printf(i ? " %d" : "%d", ids[i]);
+    printf("\n");
+    free(ids);
+    free(text);
+    tok_free(&tk);
+    gguf_close(&g);
     return 0;
 }
 
@@ -10063,7 +10524,145 @@ static int test_tokenizer(void) {
     return fails;
 }
 
-static int cmd_selftest(void) {
+// with a model (`fastgguf selftest model.gguf`), a few fixed texts must give the token ids llama.cpp
+// gives (taken from bitnet.cpp's llama-completion --verbose-prompt for Llama 3.2 and Qwen2.5)
+static void tt_report(const char *name, int ok, const char *detail, int *fails) {
+    printf("%-28s %s %s\n", name, detail, ok ? "OK" : "FAIL");
+    if (!ok) (*fails)++;
+}
+
+static const char *toktest_texts[5] = {
+    "Transistors aren't magic: they're switches. I'M sure we'll see 3 of them\xe2\x80\x94maybe more! \"Don't\" panic, it's FINE'S end.", // prose
+    "fn main() {\n    let x = vec![1, 2, 3]; // <tool_call> here\n\tif x.len() >= 2 && y != \"a\\n\" { return Ok(()); }\n    x.iter().map(|v| v * 2).sum::<i32>()\n}", // code
+    "In 2024, 1234567 people paid $3.14 (or 12,345.678\xe2\x82\xac) each; call 555-0199 at 10:30pm. 0.5% of 1e-9 is 3x less than v2.0.1", // numbers
+    "Caf\xc3\xa9 na\xc3\xafve \xe2\x80\x94 \xe2\x80\x9cquotes\xe2\x80\x9d \xe2\x80\xa6 \xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e\xe3\x81\xae\xe3\x83\x86\xe3\x82\xad\xe3\x82\xb9\xe3\x83\x88, \xe4\xb8\xad\xe6\x96\x87, \xed\x95\x9c\xea\xb5\xad\xec\x96\xb4, \xd0\x9f\xd1\x80\xd0\xb8\xd0\xb2\xd0\xb5\xd1\x82 \xd0\xbc\xd0\xb8\xd1\x80! \xd9\x85\xd8\xb1\xd8\xad\xd8\xa8\xd8\xa7 \xf0\x9f\x99\x82\xf0\x9f\x91\x8d\xf0\x9f\x8f\xbd x\xc2\xb2 \xc2\xbd \xd9\xa2\xd9\xa0\xd9\xa2\xd9\xa4 \xc2\xa0nbsp", // unicode
+    "a  b   c\t\td\n\n\ne  \n  f   \r\n g     \n\n   end   ", // spaces
+};
+static const int toktest_llama3_prose[] = {
+    3246, 380, 1105, 7784, 956, 11204, 25, 814, 2351, 32267, 13, 358, 28703, 2771, 584, 3358,
+    1518, 220, 18, 315, 1124, 2345, 37860, 810, 0, 330, 8161, 956, 1, 22743, 11, 433,
+    596, 435, 4069, 13575, 842, 13,
+    -1};
+static const int toktest_llama3_code[] = {
+    8998, 1925, 368, 341, 262, 1095, 865, 284, 7638, 21362, 16, 11, 220, 17, 11, 220,
+    18, 5378, 443, 366, 14506, 13735, 29, 1618, 198, 748, 865, 19970, 368, 2669, 220, 17,
+    1024, 379, 976, 330, 64, 1734, 1, 314, 471, 7777, 5175, 1237, 457, 262, 865, 20036,
+    1020, 2235, 23236, 85, 91, 348, 353, 220, 17, 570, 1264, 28738, 72, 843, 19485, 92,
+    -1};
+static const int toktest_llama3_numbers[] = {
+    644, 220, 2366, 19, 11, 220, 4513, 10961, 22, 1274, 7318, 400, 18, 13, 975, 320,
+    269, 220, 717, 11, 12901, 13, 17458, 15406, 8, 1855, 26, 1650, 220, 14148, 12, 18089,
+    24, 520, 220, 605, 25, 966, 5298, 13, 220, 15, 13, 20, 4, 315, 220, 16,
+    68, 12, 24, 374, 220, 18, 87, 2753, 1109, 348, 17, 13, 15, 13, 16,
+    -1};
+static const int toktest_llama3_unicode[] = {
+    34, 2642, 978, 95980, 588, 2001, 1054, 54382, 863, 4696, 105180, 102158, 16144, 57933, 62903, 71634,
+    11, 73958, 17161, 11, 104008, 32179, 11, 80584, 28089, 8341, 115388, 0, 111895, 103645, 28584, 9468,
+    239, 235, 9468, 237, 121, 865, 30556, 220, 27154, 220, 110546, 109321, 110546, 124079, 220, 4194,
+    5792,
+    -1};
+static const int toktest_llama3_spaces[] = {
+    64, 220, 293, 256, 272, 197, 2765, 1432, 68, 2355, 220, 282, 20959, 342, 75625, 256,
+    842, 262,
+    -1};
+static const int toktest_qwen2_prose[] = {
+    3167, 380, 1087, 7629, 944, 10963, 25, 807, 2299, 31167, 13, 358, 27603, 2704, 582, 3278,
+    1490, 220, 18, 315, 1105, 2293, 36760, 803, 0, 330, 8002, 944, 1, 21975, 11, 432,
+    594, 434, 3981, 13272, 835, 13,
+    -1};
+static const int toktest_qwen2_code[] = {
+    8822, 1887, 368, 341, 262, 1077, 856, 284, 7486, 20703, 16, 11, 220, 17, 11, 220,
+    18, 5265, 442, 220, 151657, 1588, 198, 743, 856, 19406, 368, 2604, 220, 17, 1009, 379,
+    961, 330, 64, 1699, 1, 314, 470, 7622, 5065, 1215, 456, 262, 856, 19471, 1005, 2186,
+    22428, 85, 91, 348, 353, 220, 17, 568, 1242, 27638, 72, 18, 17, 18949, 92,
+    -1};
+static const int toktest_qwen2_numbers[] = {
+    641, 220, 17, 15, 17, 19, 11, 220, 16, 17, 18, 19, 20, 21, 22, 1251,
+    7171, 400, 18, 13, 16, 19, 320, 269, 220, 16, 17, 11, 18, 19, 20, 13,
+    21, 22, 23, 15056, 8, 1817, 26, 1618, 220, 20, 20, 20, 12, 15, 16, 24,
+    24, 518, 220, 16, 15, 25, 18, 15, 5187, 13, 220, 15, 13, 20, 4, 315,
+    220, 16, 68, 12, 24, 374, 220, 18, 87, 2686, 1091, 348, 17, 13, 15, 13,
+    16,
+    -1};
+static const int toktest_qwen2_unicode[] = {
+    34, 2577, 963, 94880, 586, 1959, 1036, 53282, 854, 4593, 75402, 21894, 102819, 15767, 56833, 61803,
+    70534, 11, 72858, 16744, 11, 130092, 31079, 11, 79484, 26991, 8178, 137144, 0, 23364, 126860, 124671,
+    27484, 144349, 145375, 856, 29456, 220, 26062, 220, 149, 95, 149, 254, 149, 95, 149, 97,
+    220, 4102, 5674,
+    -1};
+static const int toktest_qwen2_spaces[] = {
+    64, 220, 293, 256, 272, 197, 2698, 1406, 68, 2303, 220, 282, 20338, 342, 74525, 256,
+    835, 262,
+    -1};
+static const int *const toktest_llama3[5] = { toktest_llama3_prose, toktest_llama3_code, toktest_llama3_numbers, toktest_llama3_unicode, toktest_llama3_spaces };
+static const int *const toktest_qwen2[5] = { toktest_qwen2_prose, toktest_qwen2_code, toktest_qwen2_numbers, toktest_qwen2_unicode, toktest_qwen2_spaces };
+
+// fixed texts → llama.cpp's ids, for the vocabularies they were taken from
+static void toktest_model(const char *path, int *fails) {
+    static const struct {
+        const char *name;
+        int pre;
+        int probe_id[2];
+        const char *probe[2]; // tokens that tell the vocabulary apart (GPT-2 characters)
+        const int *const *ids;
+    } sets[2] = {
+        { "Llama 3", PRE_LLAMA3, { 1380, 3246 }, { "\xc4\xa0trans", "Trans" }, toktest_llama3 },
+        { "Qwen2", PRE_QWEN2, { 3167, 151657 }, { "Trans", "<tool_call>" }, toktest_qwen2 },
+    };
+    static const char *labels[5] = { "prose", "code", "numbers", "unicode", "spaces" };
+    gguf_t g;
+    tok_t tk;
+    if (gguf_open_ex(&g, path, 1) != 0) { tt_report("tokenizer", 0, path, fails); return; }
+    if (tok_load(&tk, &g) != 0) { tt_report("tokenizer", 0, path, fails); gguf_close(&g); return; }
+    int si = -1;
+    for (int s = 0; s < 2 && si < 0; s++) {
+        if (tk.mode != TOK_BPE || tk.pre != sets[s].pre) continue;
+        int ok = 1;
+        for (int j = 0; j < 2; j++)
+            ok &= sets[s].probe_id[j] < tk.n_tokens && strcmp(tk.tokens[sets[s].probe_id[j]], sets[s].probe[j]) == 0;
+        if (ok) si = s;
+    }
+    if (si < 0) {
+        printf("tokenizer %s: no reference ids for this vocabulary\n", path);
+    } else {
+        for (int i = 0; i < 5; i++) {
+            const int *want = sets[si].ids[i];
+            int nw = 0;
+            while (want[nw] >= 0) nw++;
+            int n = 0;
+            int *got = tok_encode(&tk, toktest_texts[i], 0, &n);
+            int at = 0;
+            while (at < n && at < nw && got[at] == want[at]) at++;
+            char name[64], d[96];
+            snprintf(name, sizeof(name), "tokens %s %s", sets[si].name, labels[i]);
+            if (at == n && n == nw) snprintf(d, sizeof(d), "%d tokens = llama.cpp", n);
+            else snprintf(d, sizeof(d), "%d tokens, llama.cpp %d; first difference at %d", n, nw, at);
+            tt_report(name, at == n && n == nw, d, fails);
+            free(got);
+        }
+        // speed: all the texts 30 times over (~4000 tokens)
+        size_t len = 0;
+        for (int i = 0; i < 5; i++) len += strlen(toktest_texts[i]) + 1;
+        char *big = (char *)malloc(len * 30 + 1), *p = big;
+        for (int r = 0; r < 30; r++)
+            for (int i = 0; i < 5; i++) { size_t l = strlen(toktest_texts[i]); memcpy(p, toktest_texts[i], l); p += l; *p++ = ' '; }
+        *p = 0;
+        double t0 = now_sec();
+        int n = 0;
+        int *ids = tok_encode(&tk, big, 0, &n);
+        double ms = (now_sec() - t0) * 1e3;
+        char name[64], d[96];
+        snprintf(name, sizeof(name), "tokenize speed %s", sets[si].name);
+        snprintf(d, sizeof(d), "%d tokens in %.1f ms", n, ms);
+        tt_report(name, ms < 200.0, d, fails);
+        free(ids);
+        free(big);
+    }
+    tok_free(&tk);
+    gguf_close(&g);
+}
+
+static int cmd_selftest(int argc, char **argv, int from) {
     printf("kernels: %s\n", FG_CPU_BUILD);
     srand(42);
     int n = 1024, nb = n / 32;
@@ -10795,6 +11394,8 @@ static int cmd_selftest(void) {
                (e8 < 0.01f && d8err < 0.005f) ? "OK" : "FAIL");
         if (e8 >= 0.01f || d8err >= 0.005f) fails++;
     }
+
+    for (int i = from; i < argc; i++) toktest_model(argv[i], &fails);
 
     printf(fails == 0 ? "\nALL TESTS PASSED\n" : "\n%d TESTS FAILED\n", fails);
     return fails ? 1 : 0;
@@ -12059,6 +12660,7 @@ MAYBE_UNUSED static int parse_chat_args(char **argv, int from, int argc, int *ct
         else if (strcmp(a, "--repeat-last-n") == 0)  smp->repeat_last_n = atoi(v);
         else if (strcmp(a, "--max-tokens") == 0)     *max_tokens = atoi(v);
         else if (strcmp(a, "--seed") == 0)           smp->rng = strtoull(v, NULL, 10);
+        else if (strcmp(a, "--spec") == 0)           g_spec = atoi(v) < 0 ? 0 : atoi(v);
         else { printf("unknown option %s\n", a); return 1; }
     }
     if (*ctx < 64) *ctx = 64;
@@ -12068,7 +12670,8 @@ MAYBE_UNUSED static int parse_chat_args(char **argv, int from, int argc, int *ct
 #define CHAT_OPTIONS_HELP \
     "chat options: --temp 1.0 (0 = greedy)  --top-k 64 (0 = off)  --top-p 0.95\n" \
     "              --repeat-penalty 1.0 (1 = off)  --repeat-last-n 64\n" \
-    "              --max-tokens 512 (0 = until stop)  --seed N\n"
+    "              --max-tokens 512 (0 = until stop)  --seed N\n" \
+    "              --spec 8 (most tokens guessed per step from the conversation, 0 = off)\n"
 
 // defaults = Google's recommendation for Gemma (temp 1.0, top_k 64, top_p 0.95)
 #define CHAT_SAMPLER_DEFAULTS { 1.0f, 0.95f, 1.0f, 64, 64, 0, NULL }
@@ -12090,10 +12693,23 @@ static int parse_serve_args(char **argv, int from, int argc,
     return n_models;
 }
 
+// Windows + OpenMP: when a command is done, flush its output and end the process right here
+// instead of returning to the C runtime. While libgomp's worker threads still wait for work, the
+// runtime's exit sometimes fails fast (exit code 0xC0000409 after "ALL TESTS PASSED"): 10 of 15
+// self-tests on GitHub's Windows runners with mingw-w64 crt / winpthreads r777, 0 of 15 with
+// OMP_NUM_THREADS=1 or with this. Nothing here registers atexit handlers, so nothing is skipped
+static int fg_finish(int rc) {
+#if defined(_WIN32) && defined(_OPENMP)
+    fflush(NULL);
+    TerminateProcess(GetCurrentProcess(), (UINT)rc);
+#endif
+    return rc;
+}
+
 #if defined(FG_BUILD_SERVER)
 
 // server-only build: fastgguf-server.exe <model.gguf> [model2.gguf ...] [port] [ctx]
-int FG_MAIN_SERVER(int argc, char **argv) {
+static int fg_body_server(int argc, char **argv) {
     common_init(&argc, &argv);
     if (device_arg(&argc, argv) != 0 || think_arg(&argc, argv) != 0) return 1;
     char *paths[MAX_MODELS];
@@ -12128,14 +12744,15 @@ int FG_MAIN_SERVER(int argc, char **argv) {
 #if defined(FG_BUILD_CONSOLE)
 
 // console build: fastgguf-console.exe <model.gguf> [ctx]  (or inspect/dump/selftest)
-int FG_MAIN_CONSOLE(int argc, char **argv) {
+static int fg_body_console(int argc, char **argv) {
     common_init(&argc, &argv);
     if (device_arg(&argc, argv) != 0 || think_arg(&argc, argv) != 0) return 1;
     if (argc < 2) {
         printf("Usage: fastgguf-console <model.gguf> [ctx] [options]   terminal chat\n"
                "       fastgguf-console inspect <model.gguf>\n"
                "       fastgguf-console dump    <model.gguf>\n"
-               "       fastgguf-console selftest\n"
+               "       fastgguf-console tokenize <model.gguf> [text]   token ids of the text (or stdin), no BOS\n"
+               "       fastgguf-console selftest [model.gguf ...]      kernels; with models also their tokenizer\n"
                "       fastgguf-console gpu                    list GPUs / check OpenCL support\n"
                DEVICE_HELP
                THINK_HELP
@@ -12149,10 +12766,11 @@ int FG_MAIN_CONSOLE(int argc, char **argv) {
                CHAT_OPTIONS_HELP);
         return 1;
     }
-    if (strcmp(argv[1], "selftest") == 0) return cmd_selftest();
+    if (strcmp(argv[1], "selftest") == 0) return cmd_selftest(argc, argv, 2);
     if (strcmp(argv[1], "gpu") == 0) return cmd_gpuinfo();
     if (strcmp(argv[1], "inspect") == 0 && argc > 2) return cmd_inspect(argv[2]);
     if (strcmp(argv[1], "dump") == 0 && argc > 2) return cmd_dump(argv[2]);
+    if (strcmp(argv[1], "tokenize") == 0 && argc > 2) return cmd_tokenize(argv[2], argc, argv, 3);
     int ctx = 2048, max_tokens = 512;
     sampler_t smp = CHAT_SAMPLER_DEFAULTS;
     if (parse_chat_args(argv, 2, argc, &ctx, &max_tokens, &smp) != 0) return 1;
@@ -12162,14 +12780,16 @@ int FG_MAIN_CONSOLE(int argc, char **argv) {
 #endif
 #if defined(FG_BUILD_FULL)
 
-int FG_MAIN_FULL(int argc, char **argv) {
+static int fg_body_full(int argc, char **argv) {
     common_init(&argc, &argv);
     if (device_arg(&argc, argv) != 0 || think_arg(&argc, argv) != 0) return 1;
 
     if (argc < 2) {
-        printf("Usage: fastgguf <chat|serve|inspect|dump|gpu|selftest> <model.gguf> [...]\n"
+        printf("Usage: fastgguf <chat|serve|inspect|dump|tokenize|gpu|selftest> <model.gguf> [...]\n"
                "  chat:  fastgguf chat model.gguf [ctx] [options]\n"
                "  serve: fastgguf serve model1.gguf [model2.gguf ...] [port 8080] [ctx 4096]\n"
+               "  tokenize: fastgguf tokenize model.gguf [text]   token ids of the text (or stdin), no BOS\n"
+               "  selftest: fastgguf selftest [model.gguf ...]    kernels; with models also their tokenizer\n"
                CHAT_OPTIONS_HELP
                DEVICE_HELP
                THINK_HELP
@@ -12178,7 +12798,7 @@ int FG_MAIN_FULL(int argc, char **argv) {
                "  KV:  FASTGGUF_KV=turbo|turbo8|turbo4|turbo2   TurboQuant KV cache\n");
         return 1;
     }
-    if (strcmp(argv[1], "selftest") == 0) return cmd_selftest();
+    if (strcmp(argv[1], "selftest") == 0) return cmd_selftest(argc, argv, 2);
     if (strcmp(argv[1], "gpu") == 0) return cmd_gpuinfo();
     if (argc < 3) { printf("missing model path\n"); return 1; }
 
@@ -12197,8 +12817,20 @@ int FG_MAIN_FULL(int argc, char **argv) {
     }
     if (strcmp(argv[1], "inspect") == 0) return cmd_inspect(argv[2]);
     if (strcmp(argv[1], "dump") == 0) return cmd_dump(argv[2]);
+    if (strcmp(argv[1], "tokenize") == 0) return cmd_tokenize(argv[2], argc, argv, 3);
     printf("unknown command %s\n", argv[1]);
     return 1;
 }
 
+#endif
+
+// the entry points (main, or fg_main_*_<variant> in the portable build) end through fg_finish
+#if defined(FG_BUILD_SERVER)
+int FG_MAIN_SERVER(int argc, char **argv) { return fg_finish(fg_body_server(argc, argv)); }
+#endif
+#if defined(FG_BUILD_CONSOLE)
+int FG_MAIN_CONSOLE(int argc, char **argv) { return fg_finish(fg_body_console(argc, argv)); }
+#endif
+#if defined(FG_BUILD_FULL)
+int FG_MAIN_FULL(int argc, char **argv) { return fg_finish(fg_body_full(argc, argv)); }
 #endif
